@@ -219,6 +219,9 @@ struct MacRecentlyDeleted: View {
         }
         .padding(24)
         .frame(minWidth: 420, minHeight: 320)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Recently deleted")
+        .accessibilityIdentifier("shell.recently-deleted")
     }
 }
 
