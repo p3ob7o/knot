@@ -82,7 +82,7 @@ struct MacSettings: View {
             case .exportAll:
                 MacNotesExport(environment: shell.environment)
             case .recentlyDeleted:
-                RecentlyDeleted()
+                MacRecentlyDeleted(model: shell.recentlyDeleted)
             case .about:
                 MacAbout(app: shell.composition, prepareRestore: shell.prepareRestore)
             default:

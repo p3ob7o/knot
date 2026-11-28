@@ -55,7 +55,7 @@ struct MainWindow: View {
             }
             .background(theme.colors[.background])
         }
-        .environment(\.knotTheme, windowTheme)
+        .environment(\.knotTheme, theme.macWindow)
         .transaction { transaction in
             if shell.isTestLaunch {
                 transaction.animation = nil
@@ -105,7 +105,9 @@ struct MainWindow: View {
             }
         }
         .onChange(of: shell.detail) { noteActionsPresented = false }
-        .sheet(isPresented: $shell.showsRecentlyDeleted) { RecentlyDeleted() }
+        .sheet(isPresented: $shell.showsRecentlyDeleted) {
+            MacRecentlyDeleted(model: shell.recentlyDeleted)
+        }
         .sheet(item: $sharedFile) { file in
             VStack(spacing: 16) {
                 ShareLink(item: file.url) { Label("Share file", systemImage: "square.and.arrow.up") }
@@ -161,29 +163,6 @@ struct MainWindow: View {
         .padding(12)
     }
 
-    private var windowTheme: Theme {
-        var result = theme
-        // Keep small labels and notices readable in both columns.
-        result.colors = ColorPalette(
-            Dictionary(
-                uniqueKeysWithValues: ColorRole.allCases.map { role in
-                    let color =
-                        switch role {
-                        case .textPrimary, .textSecondary, .labelSecondary, .pending, .quietMark:
-                            theme.colors[.accent]
-                        case .surface: theme.colors[.background]
-                        default: theme.colors[role]
-                        }
-                    return (role, color)
-                }))
-        result.type = TypeRamp(
-            Dictionary(
-                uniqueKeysWithValues: TypeRole.allCases.map { role in
-                    (role, role == .notice || role == .banner ? .headline : theme.type[role])
-                }))
-        return result
-    }
-
     private func shareSegment(_ id: SegmentID) {
         let note = shell.detailModel
         Task {
@@ -223,15 +202,48 @@ struct MainWindow: View {
     }
 }
 
-struct RecentlyDeleted: View {
+struct MacRecentlyDeleted: View {
+    let model: RecentlyDeletedViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.knotTheme) private var theme
 
     var body: some View {
-        VStack {
-            ContentUnavailableView("Recently deleted", systemImage: "trash")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recently deleted")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            RecentlyDeletedView(model: model)
+                .environment(\.knotTheme, theme.macWindow)
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(24)
+        .frame(minWidth: 420, minHeight: 320)
+    }
+}
+
+extension Theme {
+    fileprivate var macWindow: Theme {
+        var result = self
+        // Keep small labels and notices readable in both columns and the Recently Deleted list.
+        result.colors = ColorPalette(
+            Dictionary(
+                uniqueKeysWithValues: ColorRole.allCases.map { role in
+                    let color =
+                        switch role {
+                        case .textPrimary, .textSecondary, .labelSecondary, .pending, .quietMark:
+                            colors[.accent]
+                        case .surface: colors[.background]
+                        default: colors[role]
+                        }
+                    return (role, color)
+                }))
+        result.type = TypeRamp(
+            Dictionary(
+                uniqueKeysWithValues: TypeRole.allCases.map { role in
+                    (role, role == .notice || role == .banner ? .headline : type[role])
+                }))
+        return result
     }
 }
 

@@ -98,13 +98,14 @@ private final class MacNotesExportModel {
 }
 
 struct MacAbout: View {
-    let app: AppComposition
-    let prepareRestore: () async -> Bool
     @Environment(\.dismiss) private var dismiss
-    @State private var message: String?
-    @State private var busy = false
+    @State private var actions: MacAboutActions
     @State private var restoreCopy: URL?
     @State private var confirmRestore = false
+
+    init(app: AppComposition, prepareRestore: @escaping @MainActor () async -> Bool) {
+        _actions = State(initialValue: MacAboutActions(app: app, prepareRestore: prepareRestore))
+    }
 
     var body: some View {
         VStack(alignment: .leading) {
@@ -118,15 +119,15 @@ struct MacAbout: View {
                 {
                     Link("Source code", destination: source)
                 }
-                if let live = app.live, showsTestActions {
+                if actions.showsTestActions {
                     Section {
                         Button("Export diagnostics…", action: exportDiagnostics)
                         Button("Export store…", action: exportStore)
-                        Button("Restore a kept copy…", action: chooseCopy).disabled(live.mustBeOpenedAgain)
+                        Button("Restore a kept copy…", action: chooseCopy).disabled(!actions.canRestore)
                     }
-                    .disabled(busy)
-                    if busy { ProgressView() }
-                    if let message { Text(message) }
+                    .disabled(actions.busy)
+                    if actions.busy { ProgressView() }
+                    if let message = actions.message { Text(message) }
                 }
             }
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -141,31 +142,13 @@ struct MacAbout: View {
         }
     }
 
-    private var showsTestActions: Bool {
-        #if DEBUG
-            true
-        #else
-            app.live?.configuration.milestoneLevel != nil
-        #endif
-    }
-
     private func exportDiagnostics() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "Knot Diagnostics.json"
         panel.begin { answer in
             guard answer == .OK, let url = panel.url else { return }
-            busy = true
-            Task {
-                defer { busy = false }
-                guard let data = await app.diagnosticsData() else { return }
-                do {
-                    try data.write(to: url, options: .atomic)
-                    message = String(localized: "Diagnostics exported.")
-                } catch {
-                    message = String(localized: "Couldn’t export diagnostics.")
-                }
-            }
+            Task { await actions.exportDiagnostics(to: url) }
         }
     }
 
@@ -177,27 +160,7 @@ struct MacAbout: View {
         panel.prompt = "Export"
         panel.begin { response in
             guard response == .OK, let folder = panel.url else { return }
-            busy = true
-            message = nil
-            Task {
-                let accessed = folder.startAccessingSecurityScopedResource()
-                defer {
-                    if accessed { folder.stopAccessingSecurityScopedResource() }
-                    busy = false
-                }
-                do {
-                    guard let report = try await app.exportStore(into: folder) else {
-                        message = String(localized: "The store is unavailable for export.")
-                        return
-                    }
-                    message =
-                        report.usedDatabaseBackup
-                        ? String(localized: "A copy of the store was exported to the selected folder.")
-                        : String(localized: "The store files were exported as-is to the selected folder.")
-                } catch {
-                    message = String(localized: "Couldn’t export the store. Check the folder and try again.")
-                }
-            }
+            Task { await actions.exportStore(into: folder) }
         }
     }
 
@@ -212,30 +175,88 @@ struct MacAbout: View {
     }
 
     private func restore() {
-        guard let copy = restoreCopy, let live = app.live else { return }
+        guard let copy = restoreCopy else { return }
         restoreCopy = nil
+        Task { await actions.restore(copy) }
+    }
+}
+
+@MainActor
+@Observable
+final class MacAboutActions {
+    private let app: AppComposition
+    private let prepareRestore: @MainActor () async -> Bool
+    private(set) var message: String?
+    private(set) var busy = false
+
+    init(app: AppComposition, prepareRestore: @escaping @MainActor () async -> Bool) {
+        self.app = app
+        self.prepareRestore = prepareRestore
+    }
+
+    var showsTestActions: Bool {
+        #if DEBUG
+            app.live != nil
+        #else
+            app.live?.configuration.milestoneLevel != nil
+        #endif
+    }
+
+    var canRestore: Bool { app.live?.mustBeOpenedAgain == false }
+
+    func exportDiagnostics(to url: URL) async {
+        guard !busy else { return }
         busy = true
-        Task {
-            guard await prepareRestore() else {
-                message = String(localized: "Knot couldn’t save the open text. The store was not restored.")
-                busy = false
+        defer { busy = false }
+        guard let data = await app.diagnosticsData() else { return }
+        do {
+            try data.write(to: url, options: .atomic)
+            message = String(localized: "Diagnostics exported.")
+        } catch {
+            message = String(localized: "Couldn’t export diagnostics.")
+        }
+    }
+
+    func exportStore(into folder: URL) async {
+        guard !busy else { return }
+        busy = true
+        message = nil
+        defer { busy = false }
+        let accessed = folder.startAccessingSecurityScopedResource()
+        defer { if accessed { folder.stopAccessingSecurityScopedResource() } }
+        do {
+            guard let report = try await app.exportStore(into: folder) else {
+                message = String(localized: "The store is unavailable for export.")
                 return
             }
-            let accessed = copy.startAccessingSecurityScopedResource()
-            defer {
-                if accessed { copy.stopAccessingSecurityScopedResource() }
-                busy = false
-            }
-            do {
-                let report = try await live.restore(copy)
-                message = String(
-                    localized: "Restored the copy. \(report.missingAssets.count) files are missing. Open Knot again.")
-            } catch {
-                message =
-                    live.mustBeOpenedAgain
-                    ? String(localized: "Couldn’t restore the copy. Open Knot again.")
-                    : String(localized: "Couldn’t restore the copy.")
-            }
+            message =
+                report.usedDatabaseBackup
+                ? String(localized: "A copy of the store was exported to the selected folder.")
+                : String(localized: "The store files were exported as-is to the selected folder.")
+        } catch {
+            message = String(localized: "Couldn’t export the store. Check the folder and try again.")
+        }
+    }
+
+    func restore(_ copy: URL) async {
+        guard !busy, let live = app.live, !live.mustBeOpenedAgain else { return }
+        busy = true
+        defer { busy = false }
+        guard await prepareRestore() else {
+            message = String(localized: "Knot couldn’t save the open text. The store was not restored.")
+            return
+        }
+        let accessed = copy.startAccessingSecurityScopedResource()
+        defer { if accessed { copy.stopAccessingSecurityScopedResource() } }
+        do {
+            let report = try await live.restore(copy)
+            message = String(
+                localized: "Restored the copy. \(report.missingAssets.count) files are missing. Open Knot again.")
+        } catch {
+            message =
+                live.mustBeOpenedAgain
+                ? String(localized: "Couldn’t restore the copy. Open Knot again.")
+                : String(localized: "Couldn’t restore the copy.")
         }
     }
 }

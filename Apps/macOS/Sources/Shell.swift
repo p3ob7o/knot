@@ -26,6 +26,7 @@ final class Shell {
     let capture: NoteViewModel
     let stream: StreamViewModel
     let search: SearchViewModel
+    let recentlyDeleted: RecentlyDeletedViewModel
     let player: PlayerViewModel
     let panel: CapturePanel
     let recording: MacCaptureCoordinator
@@ -64,6 +65,7 @@ final class Shell {
             environment: environment, context: context, surface: .macWindow, announcer: VoiceOverAnnouncer())
         stream = StreamViewModel(environment: environment, context: context)
         search = SearchViewModel(environment: environment, context: context)
+        recentlyDeleted = RecentlyDeletedViewModel(environment: environment, announcer: VoiceOverAnnouncer())
         player = PlayerViewModel(player: environment.player)
         let panelModel = NoteViewModel(
             environment: environment, context: context, surface: .macPanel, announcer: VoiceOverAnnouncer())
@@ -109,10 +111,17 @@ final class Shell {
 
     func start() {
         guard launch == nil else { return }
+        let storeChanges = environment.notes.changeSignals()
         observers = [
             Task { [recording] in await recording.observeStates() },
             Task { [recording] in await recording.observeOutcome() },
             Task { [panel] in await panel.model.observeRecordings(announceStart: false) },
+            Task { [weak self, environment] in
+                for await _ in storeChanges {
+                    await self?.capture.dismissRestoredDeletionUndo(in: environment.notes)
+                    await self?.openNote?.dismissRestoredDeletionUndo(in: environment.notes)
+                }
+            },
             Task { [weak self, environment] in
                 for await _ in environment.notifier.storeChanges() {
                     await self?.checkStore()
