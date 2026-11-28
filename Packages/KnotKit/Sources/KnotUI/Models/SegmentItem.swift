@@ -77,6 +77,7 @@ public struct SegmentItem: Hashable, Sendable, Identifiable {
     public var state: VisibleState
     public var attachment: AttachmentState
     public var duration: Duration?
+    public var recordingEnding: RecordingEndReason?
     public var originMark: OriginMark?
     /// The copy of a segment edited on two devices (docs/product-spec.md §9).
     public var isConflictCopy: Bool
@@ -88,7 +89,7 @@ public struct SegmentItem: Hashable, Sendable, Identifiable {
     public init(
         id: SegmentID, kind: SegmentKind, text: String, rawTranscript: String?, state: VisibleState,
         attachment: AttachmentState, duration: Duration?, originMark: OriginMark?, isConflictCopy: Bool,
-        hasArrived: Bool, actions: [SegmentAction]
+        hasArrived: Bool, actions: [SegmentAction], recordingEnding: RecordingEndReason? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -97,6 +98,7 @@ public struct SegmentItem: Hashable, Sendable, Identifiable {
         self.state = state
         self.attachment = attachment
         self.duration = duration
+        self.recordingEnding = recordingEnding
         self.originMark = originMark
         self.isConflictCopy = isConflictCopy
         self.hasArrived = hasArrived
@@ -119,11 +121,16 @@ public struct SegmentItem: Hashable, Sendable, Identifiable {
         return state.label
     }
 
+    public var recordingEndingExplanation: String? {
+        kind == .voice ? recordingEnding?.explanation : nil
+    }
+
     /// What VoiceOver reads for the segment.
     public var accessibilityLabel: String {
         var parts: [String] = [kind.label]
         if !CaptureText.isEmpty(text) { parts.append(text) }
         if let stateLabel { parts.append(stateLabel) }
+        if let recordingEndingExplanation { parts.append(recordingEndingExplanation) }
         if let duration, kind == .voice { parts.append(ClockText.of(duration)) }
         if case .missing = attachment { parts.append(localized("Recording missing")) }
         if let originMark { parts.append(originMark.label) }
@@ -193,7 +200,8 @@ public enum SegmentPresenter {
             state: visible,
             attachment: attachment, duration: segment.duration, originMark: originMark,
             isConflictCopy: segment.conflictOf != nil, hasArrived: segment.arrivedAt != nil,
-            actions: actions(segment, state: visible, attachment: attachment, noteCaptures: noteCaptures))
+            actions: actions(segment, state: visible, attachment: attachment, noteCaptures: noteCaptures),
+            recordingEnding: segment.recordingEnding)
     }
 
     /// What a segment offers, in order.

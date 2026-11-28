@@ -106,7 +106,8 @@ import Testing
         await settled(model)
         #expect(model.fieldAcceptsTyping)
         #expect(model.offersNewNote)
-        #expect(rig.announcer.heard == [.recordingStarted, .recordingStopped])
+        #expect(model.recordingEnding == .limitReached)
+        #expect(rig.announcer.heard == [.recordingStarted, .recordingEnded(.limitReached, saved: true)])
         // The next press starts a new recording; it does not stop the one that ended.
         model.press(.holdStart)
         await settled(model)

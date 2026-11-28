@@ -65,6 +65,21 @@ extension SegmentKind {
     }
 }
 
+extension RecordingEndReason {
+    /// Why the recording stopped, in words shared by the capture notice and the segment.
+    var explanation: String? {
+        switch self {
+        case .limitReached: localized("Recording reached the 30-minute limit.")
+        case .interrupted: localized("Recording was interrupted.")
+        case .inputLost: localized("Recording stopped because the microphone became unavailable.")
+        case .diskFull: localized("Recording stopped because storage was full.")
+        case .writeFailed: localized("Recording stopped because Knot couldn’t write more audio.")
+        case .recovered: localized("Recording was recovered after Knot closed unexpectedly.")
+        case .unknown: nil
+        }
+    }
+}
+
 /// The append caption uses the region’s clock without a day period.
 func appendCaptionTime(_ date: Date, calendar: Calendar, locale: Locale) -> String {
     let formatter = DateFormatter()
