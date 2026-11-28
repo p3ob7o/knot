@@ -1,10 +1,11 @@
+import AppIntents
 import Foundation
-import KnotApp
 import KnotCore
 import KnotFakes
 import Testing
 
 @testable import Knot
+@testable import KnotApp
 
 @Test @MainActor func notesExportWritesTheMarkdownAndPublishesTheReport() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -25,7 +26,7 @@ import Testing
 }
 
 @Test @MainActor func aboutExportsABackupWhileOpenAndRawFilesAfterItClosesForRestore() async throws {
-    try await withAboutStore { live, destination in
+    try await withTemporaryStore { live, destination in
         let launch = await live.runLaunchSequence()
         try #require(launch.outcome(of: .openStore) == .done)
         let actions = AboutActions(live: live)
@@ -53,7 +54,7 @@ import Testing
 }
 
 @Test @MainActor func aboutExportsRawFilesAfterTheStoreFailsToOpen() async throws {
-    try await withAboutStore { live, destination in
+    try await withTemporaryStore { live, destination in
         let locations = try #require(live.locations)
         try FileManager.default.createDirectory(at: locations.storeRoot, withIntermediateDirectories: true)
         try Data("Synthetic damaged database".utf8).write(to: locations.database)
@@ -69,12 +70,56 @@ import Testing
     }
 }
 
+@Test @MainActor func shellClearsDeletionUndoWhenTheNoteLeavesRecentlyDeletedAndReadsThenFail() async throws {
+    try await withTemporaryStore { live, destination in
+        let launch = await live.runLaunchSequence()
+        try #require(launch.outcome(of: .openStore) == .done)
+        let environment = live.environment
+        let now = environment.clock.now()
+        let receipt = try await environment.notes.record(
+            NewCapture(
+                id: environment.ids.make(), kind: .typed,
+                origin: CaptureOrigin(source: .device(environment.ids.make()), surface: .app),
+                launchID: environment.ids.make(), placement: .window,
+                startedAt: now, endedAt: now, body: .text("Synthetic deleted note")))
+        let target = RestoreTarget.note(receipt.noteID)
+        let shell = Shell(
+            app: AppComposition(environment: environment, live: live, context: live.uiContext),
+            intentDependencies: AppDependencyManager())
+        let note = shell.noteModel(receipt.noteID)
+        await note.refresh()
+        note.deleteNote()
+        await note.settle()
+        try #require(note.undoOffer == .deletedNote(receipt.noteID))
+        shell.noteDeleted(note)
+        await shell.recentlyDeleted.refresh()
+        let previousItems = shell.recentlyDeleted.items
+        try #require(previousItems.contains(where: { $0.id == target }))
+        shell.reconcileDeletedNote(previousItems: previousItems)
+        #expect(shell.deletedNote === note)
+
+        await shell.recentlyDeleted.restore(target)
+        try #require(shell.recentlyDeleted.items.isEmpty)
+        // A failed restore of a kept copy closes the store and makes note reads fail.
+        await #expect(throws: KnotError.self) {
+            _ = try await live.restore(destination.appending(path: "missing"))
+        }
+        try #require(live.mustBeOpenedAgain)
+        await #expect(throws: KnotError.self) {
+            _ = try await environment.notes.note(receipt.noteID)
+        }
+
+        shell.reconcileDeletedNote(previousItems: previousItems)
+        #expect(shell.deletedNote == nil)
+    }
+}
+
 @MainActor
-private func withAboutStore(_ run: (LiveComposition, URL) async throws -> Void) async throws {
+private func withTemporaryStore(_ run: (LiveComposition, URL) async throws -> Void) async throws {
     let root = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
     let destination = root.appending(path: "Exports", directoryHint: .isDirectory)
     let appContainer = root.appending(path: "App", directoryHint: .isDirectory)
-    let suite = "knot.ios.about.\(UUID().uuidString)"
+    let suite = "knot.ios.store-test.\(UUID().uuidString)"
     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
     defer {
         try? FileManager.default.removeItem(at: root)

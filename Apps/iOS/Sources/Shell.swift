@@ -55,7 +55,10 @@ final class Shell {
     var environment: AppEnvironment { app.environment }
     var context: UIContext { app.context }
 
-    init(app: AppComposition = EnvironmentFactory.app(shell: ShellPorts(cues: cues, surfaces: surfaces))) {
+    init(
+        app: AppComposition = EnvironmentFactory.app(shell: ShellPorts(cues: cues, surfaces: surfaces)),
+        intentDependencies: AppDependencyManager = .shared
+    ) {
         self.app = app
         let environment = app.environment
         let context = app.context
@@ -84,7 +87,7 @@ final class Shell {
         #else
             player = PlayerViewModel(player: environment.player)
         #endif
-        KnotIntentEnvironment.register(environment, in: .shared)
+        KnotIntentEnvironment.register(environment, in: intentDependencies)
         #if DEBUG
             // Every UI test's launch (KnotLauncher). UIKit's keyboard animations can start and never
             // report their end, and XCTest then waits a minute for them on every interaction.
@@ -236,14 +239,12 @@ final class Shell {
         if !search.query.isEmpty { search.setQuery(search.query) }
     }
 
-    func reconcileDeletedNote(previousItems: [DeletedItemRow]) async {
-        guard let deletedNote, case .deletedNote(let id) = deletedNote.undoOffer,
+    func reconcileDeletedNote(previousItems: [DeletedItemRow]) {
+        guard case .deletedNote(let id) = deletedNote?.undoOffer,
             previousItems.contains(where: { $0.id == .note(id) }),
-            !recentlyDeleted.items.contains(where: { $0.id == .note(id) }),
-            let restored = try? await environment.notes.note(id), restored.note.deletedAt == nil,
-            self.deletedNote === deletedNote
+            !recentlyDeleted.items.contains(where: { $0.id == .note(id) })
         else { return }
-        self.deletedNote = nil
+        deletedNote = nil
     }
 
     func undoNoteDeletion() {
@@ -357,7 +358,7 @@ struct ShellView: View {
         }
         .task { await shell.observeSync() }
         .onChange(of: shell.recentlyDeleted.items) { previousItems, _ in
-            Task { await shell.reconcileDeletedNote(previousItems: previousItems) }
+            shell.reconcileDeletedNote(previousItems: previousItems)
         }
         .task { await shell.capture.observeRecordings(announceStart: false) }
         .sensoryFeedback(trigger: Shell.cues.pulse) { _, pulse in Shell.cues.feedback(for: pulse) }
