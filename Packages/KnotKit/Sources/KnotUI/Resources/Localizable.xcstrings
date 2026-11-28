@@ -1,7 +1,18 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-
+    "Knot couldn’t finish saving the recording. %@" : {
+      "comment" : "The recording could not be saved. The argument is a sentence explaining why it stopped."
+    },
+    "Recording reached the 30-minute limit." : {},
+    "Recording stopped because Knot couldn’t write more audio." : {},
+    "Recording stopped because storage was full." : {},
+    "Recording stopped because the microphone became unavailable." : {},
+    "Recording was interrupted." : {},
+    "Recording was recovered after Knot closed unexpectedly." : {},
+    "Saved. %@" : {
+      "comment" : "The recording was saved. The argument is a sentence explaining why it stopped."
+    }
   },
   "version" : "1.0"
 }

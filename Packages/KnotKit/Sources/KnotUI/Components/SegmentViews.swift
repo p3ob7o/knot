@@ -174,6 +174,12 @@ public struct SegmentView: View {
                 #endif
             }
             if let mark = item.originMark { OriginMarkView(mark) }
+            if let explanation = item.recordingEndingExplanation {
+                Text(explanation)
+                    .font(theme.type[.stateLine])
+                    .foregroundStyle(theme.colors[.textSecondary])
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if item.isConflictCopy {
                 Label {
                     Text("Edited on another device at the same time", bundle: .module)

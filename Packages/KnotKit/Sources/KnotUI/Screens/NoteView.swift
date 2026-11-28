@@ -189,7 +189,7 @@
             if model.recording.isRecording || model.recording == .stopping {
                 LiveCaptureSegment(
                     transcript: model.liveTranscript, levels: model.surface == .macPanel ? [] : model.liveLevels,
-                    isLive: model.recording.isRecording)
+                    isLive: model.recording.isRecording && model.recordingElapsed != nil)
             } else {
                 CaptureField(
                     text: model.fieldText, acceptsTyping: model.fieldAcceptsTyping, isFocused: $fieldFocused,
@@ -283,7 +283,7 @@
                         .monospacedDigit()
                         .accessibilityHidden(true)
                 }
-                if model.recordingOutcome == .saved {
+                if model.recordingOutcome == .saved, model.recordingEnding == nil {
                     Text("Saved", bundle: .module)
                         .font(theme.type[.body])
                         .foregroundStyle(theme.colors[.textPrimary])
@@ -317,7 +317,12 @@
                 Banner(
                     String(localized: "Too short. Nothing was kept.", bundle: .module), symbol: "mic")
             }
-            if model.recordingOutcome == .saveFailed {
+            if let message = model.recordingEndingMessage {
+                let failed = model.recordingEndNotice?.saved == false
+                Banner(
+                    message, symbol: failed ? "exclamationmark.triangle" : "mic",
+                    role: failed ? .failed : .textPrimary, dismiss: model.dismissRecordingOutcome)
+            } else if model.recordingOutcome == .saveFailed {
                 Banner(
                     Announcement.recordingSaveFailed.text,
                     symbol: "exclamationmark.triangle", role: .failed, dismiss: model.dismissRecordingOutcome)
