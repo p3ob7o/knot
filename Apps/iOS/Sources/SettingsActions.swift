@@ -233,7 +233,10 @@ struct AboutScreen: View {
                 .font(theme.type[.body])
                 .foregroundStyle(theme.colors[enabled ? .textPrimary : .textSecondary])
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: theme.sizes.hitTarget, alignment: .leading)
+                .contentShape(.rect)
         }
+        .buttonStyle(.plain)
         .disabled(!enabled)
     }
 
