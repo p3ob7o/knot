@@ -210,13 +210,24 @@ struct MacRecentlyDeleted: View {
 
     private var listBackground: Color { colorScheme == .dark ? .black : .white }
 
+    private var sheetTheme: Theme {
+        var result = theme.macWindow
+        let type = result.type
+        result.type = TypeRamp(
+            Dictionary(
+                uniqueKeysWithValues: TypeRole.allCases.map { role in
+                    (role, role == .metaLine ? .headline : type[role])
+                }))
+        return result
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Recently deleted")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
             RecentlyDeletedView(model: model)
-                .environment(\.knotTheme, theme.macWindow)
+                .environment(\.knotTheme, sheetTheme)
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(listBackground)
