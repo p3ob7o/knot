@@ -135,7 +135,7 @@ private let endingExplanations: [(RecordingEndReason?, String?)] = [
         #expect(model.recordingElapsed == nil)
     }
 
-    @Test func startingHasNoTimerAndAFutureLiveTimestampStartsAtZero() async {
+    @Test func anOpenCaptureWaitsForALiveTimestampAndClampsClockSkew() async {
         let rig = StoreRig()
         let timer = ManualRecordingClock()
         let engine = RecordingStateEngine()
@@ -143,7 +143,7 @@ private let endingExplanations: [(RecordingEndReason?, String?)] = [
         let id: CaptureID = rig.ids.make()
         engine.publish([voiceState(id)])
         await model.observeRecordings()
-        #expect(model.recording == .starting)
+        #expect(model.recording == .recording(id))
         #expect(model.recordingElapsed == nil)
         #expect(rig.announcer.heard.isEmpty)
 
@@ -166,6 +166,54 @@ private let endingExplanations: [(RecordingEndReason?, String?)] = [
         #expect(rig.announcer.heard == [.recordingStarted, .recordingStopped, .recordingStarted])
     }
 
+    @Test(arguments: [false, true])
+    func anOpenCaptureWithAStoppedMicrophoneCanBeRetried(previouslyLive: Bool) async {
+        let rig = StoreRig()
+        let timer = ManualRecordingClock()
+        let id: CaptureID = rig.ids.make()
+        let engine = RecordingStateEngine(presses: [.stopped(voiceState(id, outcome: .stored))])
+        let model = recordingModel(rig, engine: engine, timer: timer)
+        if previouslyLive {
+            engine.publish([voiceState(id, liveSince: rig.clock.now())])
+            await model.observeRecordings()
+            timer.advance(by: .seconds(10))
+            #expect(model.recordingElapsed == .seconds(10))
+        }
+
+        engine.publish([voiceState(id)])
+        await model.observeRecordings()
+        #expect(model.recording == .recording(id))
+        #expect(model.recordingElapsed == nil)
+        timer.advance(by: .seconds(10))
+        #expect(model.recordingElapsed == nil)
+        #expect(rig.announcer.heard == (previouslyLive ? [.recordingStarted] : []))
+
+        model.toggleRecording()
+        #expect(model.recording == .stopping)
+        await model.settle()
+        #expect(model.recording == .idle)
+        #expect(model.recordingOutcome == .saved)
+    }
+
+    @Test func theLocalRecordingWatchLearnsThatTheMicrophoneStopped() async {
+        let rig = StoreRig()
+        let timer = ManualRecordingClock()
+        let id: CaptureID = rig.ids.make()
+        let live = voiceState(id, liveSince: rig.clock.now())
+        let engine = RecordingStateEngine(presses: [.started(live), .stopped(voiceState(id, outcome: .stored))])
+        let model = recordingModel(rig, engine: engine, timer: timer)
+        engine.publish([live, voiceState(id)])
+        model.toggleRecording()
+        await model.settle()
+        await waitForRecordingUpdate { model.recordingElapsed == nil }
+        #expect(model.recordingElapsed == nil)
+        #expect(model.recording == .recording(id))
+        #expect(rig.announcer.heard == [.recordingStarted])
+        model.toggleRecording()
+        await model.settle()
+        #expect(model.recordingOutcome == .saved)
+    }
+
     @Test(arguments: endingExplanations)
     func anObservedEndingExplainsAndAnnouncesWhy(_ reason: RecordingEndReason?, _ explanation: String?) async {
         let rig = StoreRig()
@@ -184,12 +232,16 @@ private let endingExplanations: [(RecordingEndReason?, String?)] = [
         #expect(model.recordingEndingMessage == expected)
         #expect(rig.announcer.heard.map(\.text) == ["Recording", expected ?? "Saved"])
         if explanation != nil {
-            timer.advance(by: .seconds(3))
-            #expect(model.recordingEndingMessage == expected)
-            #expect(timer.deadline == nil)
-            model.dismissRecordingOutcome()
+            await waitForRecordingUpdate { timer.deadline != nil }
+            #expect(timer.deadline == .seconds(1))
+            timer.advance(by: .seconds(1))
+            await waitForRecordingUpdate { model.recordingOutcome == nil }
             #expect(model.recordingOutcome == nil)
+            #expect(model.recordingEnding == reason)
+            #expect(model.recordingEndingMessage == expected)
+            model.dismissRecordingOutcome()
             #expect(model.recordingEnding == nil)
+            #expect(model.recordingEndingMessage == nil)
         }
     }
 

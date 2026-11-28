@@ -116,7 +116,7 @@ public final class NoteViewModel {
     public private(set) var recording: RecordingPhase = .idle
     public private(set) var recordingOutcome: RecordingOutcome?
     /// A known reason for the last recording's ending, shown until dismissed or replaced.
-    public private(set) var recordingEnding: RecordingEndReason?
+    public var recordingEnding: RecordingEndReason? { recordingEndNotice?.reason }
     public var recordingEndingMessage: String? { recordingEndingAnnouncement?.text }
     public private(set) var liveTranscript = LiveTranscript(final: "", volatile: "")
     public private(set) var liveLevels: [Float] = []
@@ -183,6 +183,7 @@ public final class NoteViewModel {
     private var frozenElapsed: Duration?
     private var recordingLive: Task<Void, Never>?
     private var recordingOutcomeExpiry: Task<Void, Never>?
+    private(set) var recordingEndNotice: (reason: RecordingEndReason, saved: Bool)?
     /// The ends of the typed capture asked and not yet answered.
     private var endsAsked = 0
     /// The revision of each segment when the person began editing it, which the edit carries.
@@ -586,7 +587,8 @@ public final class NoteViewModel {
         showRecordingOutcome(nil)
         activeRecording = state.captureID
         isHeldRecording = startedHere == .holdStart
-        recording = .starting
+        // A stopped microphone can leave an open capture that the record control must retry.
+        recording = .recording(state.captureID)
         recordingLiveSince = nil
         recordingStartedAt = nil
         frozenElapsed = nil
@@ -595,20 +597,35 @@ public final class NoteViewModel {
         capturePath = state.path
         isNewNote = false
         if case .couldNotStartRecording = problem { problem = nil }
-        updateRecordingTiming(state, announceStart: announceStart)
+        if state.liveSince == nil, startedHere != nil {
+            // A local start can succeed on an engine that doesn't report its live timestamp.
+            recordingStartedAt = recordingClock.now()
+            followLiveRecording(state.captureID)
+            if announceStart { announcer.announce(.recordingStarted) }
+        } else {
+            updateRecordingTiming(state, announceStart: announceStart)
+        }
         if mode == .capture, let id = state.noteID { await show(id) }
     }
 
     private func updateRecordingTiming(_ state: CaptureState, announceStart: Bool) {
-        guard recording != .stopping, let liveSince = state.liveSince, liveSince != recordingLiveSince else {
+        guard let liveSince = state.liveSince else {
+            if recordingLiveSince != nil {
+                recordingLive?.cancel()
+                recordingLive = nil
+                recordingLiveSince = nil
+                recordingStartedAt = nil
+                frozenElapsed = nil
+            }
             return
         }
+        guard recording == .recording(state.captureID), liveSince != recordingLiveSince else { return }
         // Read wall time once for this timestamp. Ticks after that use only the monotonic clock.
+        let becomesLive = recordingStartedAt == nil
         recordingLiveSince = liveSince
         let elapsed = max(0, environment.clock.now().timeIntervalSince(liveSince))
         recordingStartedAt = recordingClock.now() - .seconds(elapsed)
-        if recording == .starting {
-            recording = .recording(state.captureID)
+        if becomesLive {
             followLiveRecording(state.captureID)
             if announceStart { announcer.announce(.recordingStarted) }
         }
@@ -631,7 +648,7 @@ public final class NoteViewModel {
                     acceptRecordingEnd(state)
                     return
                 }
-                if recording == .starting { updateRecordingTiming(state, announceStart: true) }
+                updateRecordingTiming(state, announceStart: true)
             }
         }
     }
@@ -687,14 +704,14 @@ public final class NoteViewModel {
     }
 
     private var recordingEndingAnnouncement: Announcement? {
-        recordingEnding.map { .recordingEnded($0, saved: recordingOutcome == .saved) }
+        recordingEndNotice.map { .recordingEnded($0.reason, saved: $0.saved) }
     }
 
     private func showRecordingOutcome(_ outcome: RecordingOutcome?, ending: RecordingEndReason? = nil) {
         recordingOutcomeExpiry?.cancel()
         recordingOutcome = outcome
-        recordingEnding = ending.flatMap { $0.isUnknown ? nil : $0 }
-        guard recordingEnding == nil, outcome == .saved || outcome == .discarded else { return }
+        recordingEndNotice = ending.flatMap { $0.isUnknown ? nil : ($0, outcome == .saved) }
+        guard outcome == .saved || outcome == .discarded else { return }
         let clock = recordingClock
         let deadline = clock.now() + (outcome == .saved ? .seconds(1) : .seconds(3))
         recordingOutcomeExpiry = Task { [weak self] in
