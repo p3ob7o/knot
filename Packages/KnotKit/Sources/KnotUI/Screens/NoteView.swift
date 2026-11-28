@@ -283,7 +283,7 @@
                         .monospacedDigit()
                         .accessibilityHidden(true)
                 }
-                if model.recordingOutcome == .saved {
+                if model.recordingOutcome == .saved, model.recordingEnding == nil {
                     Text("Saved", bundle: .module)
                         .font(theme.type[.body])
                         .foregroundStyle(theme.colors[.textPrimary])
@@ -317,7 +317,12 @@
                 Banner(
                     String(localized: "Too short. Nothing was kept.", bundle: .module), symbol: "mic")
             }
-            if model.recordingOutcome == .saveFailed {
+            if let message = model.recordingEndingMessage {
+                let failed = model.recordingOutcome == .saveFailed
+                Banner(
+                    message, symbol: failed ? "exclamationmark.triangle" : "mic",
+                    role: failed ? .failed : .textPrimary, dismiss: model.dismissRecordingOutcome)
+            } else if model.recordingOutcome == .saveFailed {
                 Banner(
                     Announcement.recordingSaveFailed.text,
                     symbol: "exclamationmark.triangle", role: .failed, dismiss: model.dismissRecordingOutcome)

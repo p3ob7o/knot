@@ -115,6 +115,9 @@ public final class NoteViewModel {
     public private(set) var isNewNote = false
     public private(set) var recording: RecordingPhase = .idle
     public private(set) var recordingOutcome: RecordingOutcome?
+    /// A known reason for the last recording's ending, shown until dismissed or replaced.
+    public private(set) var recordingEnding: RecordingEndReason?
+    public var recordingEndingMessage: String? { recordingEndingAnnouncement?.text }
     public private(set) var liveTranscript = LiveTranscript(final: "", volatile: "")
     public private(set) var liveLevels: [Float] = []
     public private(set) var lastRecording: CaptureID?
@@ -175,6 +178,7 @@ public final class NoteViewModel {
     private var typedWatch: Task<Void, Never>?
     private var pressInFlight = false
     private let recordingClock: RecordingClock
+    private var recordingLiveSince: Date?
     private var recordingStartedAt: Duration?
     private var frozenElapsed: Duration?
     private var recordingLive: Task<Void, Never>?
@@ -508,7 +512,7 @@ public final class NoteViewModel {
 
     /// A press of the record control, or of the Mac hotkey's hold.
     public func press(_ kind: PressKind) {
-        guard !pressInFlight else { return }
+        guard !pressInFlight, recording != .starting, recording != .stopping else { return }
         pressInFlight = true
         let press = Press(kind, at: environment.clock.now())
         let before = recording
@@ -538,7 +542,7 @@ public final class NoteViewModel {
             case .ignored:
                 recording = before
             case .started(let state):
-                watchRecordingEnd(state.captureID, in: states)
+                watchRecording(state.captureID, in: states)
                 await adoptRecording(state, startedHere: press.kind)
             case .stopped(let state):
                 await finishRecording(state)
@@ -561,10 +565,15 @@ public final class NoteViewModel {
     public func observeRecordings(announceStart: Bool = true) async {
         for await state in environment.engine.states() where state.kind == .voice {
             if state.outcome == .open {
-                guard recording == .idle, !pressInFlight else { continue }
-                await adoptRecording(state, startedHere: nil, announceStart: announceStart)
-            } else {
+                if activeRecording == state.captureID {
+                    updateRecordingTiming(state, announceStart: announceStart)
+                } else if recording == .idle, !pressInFlight {
+                    await adoptRecording(state, startedHere: nil, announceStart: announceStart)
+                }
+            } else if activeRecording == state.captureID {
                 acceptRecordingEnd(state)
+                // Finish this recording before considering the next open state.
+                await settle()
             }
         }
     }
@@ -577,16 +586,32 @@ public final class NoteViewModel {
         showRecordingOutcome(nil)
         activeRecording = state.captureID
         isHeldRecording = startedHere == .holdStart
-        recording = .recording(state.captureID)
-        recordingStartedAt = startedHere == nil ? nil : recordingClock.now()
+        recording = .starting
+        recordingLiveSince = nil
+        recordingStartedAt = nil
+        frozenElapsed = nil
         liveTranscript = LiveTranscript(final: "", volatile: "")
         liveLevels = []
         capturePath = state.path
         isNewNote = false
         if case .couldNotStartRecording = problem { problem = nil }
-        followLiveRecording(state.captureID)
-        if announceStart { announcer.announce(.recordingStarted) }
+        updateRecordingTiming(state, announceStart: announceStart)
         if mode == .capture, let id = state.noteID { await show(id) }
+    }
+
+    private func updateRecordingTiming(_ state: CaptureState, announceStart: Bool) {
+        guard recording != .stopping, let liveSince = state.liveSince, liveSince != recordingLiveSince else {
+            return
+        }
+        // Read wall time once for this timestamp. Ticks after that use only the monotonic clock.
+        recordingLiveSince = liveSince
+        let elapsed = max(0, environment.clock.now().timeIntervalSince(liveSince))
+        recordingStartedAt = recordingClock.now() - .seconds(elapsed)
+        if recording == .starting {
+            recording = .recording(state.captureID)
+            followLiveRecording(state.captureID)
+            if announceStart { announcer.announce(.recordingStarted) }
+        }
     }
 
     private func acceptRecordingEnd(_ state: CaptureState) {
@@ -597,12 +622,16 @@ public final class NoteViewModel {
         }
     }
 
-    private func watchRecordingEnd(_ id: CaptureID, in states: AsyncStream<CaptureState>) {
+    private func watchRecording(_ id: CaptureID, in states: AsyncStream<CaptureState>) {
         recordingWatch?.cancel()
         recordingWatch = Task { [weak self] in
-            for await state in states where state.captureID == id && state.outcome != .open {
-                self?.acceptRecordingEnd(state)
-                return
+            for await state in states where state.captureID == id {
+                guard let self, activeRecording == id else { return }
+                if state.outcome != .open {
+                    acceptRecordingEnd(state)
+                    return
+                }
+                if recording == .starting { updateRecordingTiming(state, announceStart: true) }
             }
         }
     }
@@ -638,29 +667,34 @@ public final class NoteViewModel {
         switch state.outcome {
         case .stored:
             lastRecording = state.captureID
-            showRecordingOutcome(.saved)
-            announcer.announce(.recordingStopped)
+            showRecordingOutcome(.saved, ending: state.recordingEnding)
+            announcer.announce(recordingEndingAnnouncement ?? .recordingStopped)
             if mode == .capture, let note = state.noteID { await show(note) }
         case .discardedEmpty:
             showRecordingOutcome(.discarded)
             announcer.announce(.recordingDiscarded)
         case .failed:
-            announceFailedStop()
+            announceFailedStop(ending: state.recordingEnding)
         case .open:
             break
         }
         await refresh()
     }
 
-    private func announceFailedStop() {
-        showRecordingOutcome(.saveFailed)
-        announcer.announce(.recordingSaveFailed)
+    private func announceFailedStop(ending: RecordingEndReason? = nil) {
+        showRecordingOutcome(.saveFailed, ending: ending)
+        announcer.announce(recordingEndingAnnouncement ?? .recordingSaveFailed)
     }
 
-    private func showRecordingOutcome(_ outcome: RecordingOutcome?) {
+    private var recordingEndingAnnouncement: Announcement? {
+        recordingEnding.map { .recordingEnded($0, saved: recordingOutcome == .saved) }
+    }
+
+    private func showRecordingOutcome(_ outcome: RecordingOutcome?, ending: RecordingEndReason? = nil) {
         recordingOutcomeExpiry?.cancel()
         recordingOutcome = outcome
-        guard outcome == .saved || outcome == .discarded else { return }
+        recordingEnding = ending.flatMap { $0.isUnknown ? nil : $0 }
+        guard recordingEnding == nil, outcome == .saved || outcome == .discarded else { return }
         let clock = recordingClock
         let deadline = clock.now() + (outcome == .saved ? .seconds(1) : .seconds(3))
         recordingOutcomeExpiry = Task { [weak self] in

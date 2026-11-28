@@ -1,12 +1,14 @@
 import Foundation
+import KnotCore
 import SwiftUI
 
 /// What VoiceOver says without moving focus. It announces the start and stop of a recording and
 /// the outcome of a restore (docs/product-spec.md §13).
-public enum Announcement: String, Hashable, Sendable, CaseIterable {
+public enum Announcement: Hashable, Sendable {
     case recordingStarted
     case recordingStopped
     case recordingSaveFailed
+    case recordingEnded(RecordingEndReason, saved: Bool)
     /// A tap-started recording stopped within a second: nothing was kept.
     case recordingDiscarded
     case recordingCouldNotStart
@@ -18,6 +20,14 @@ public enum Announcement: String, Hashable, Sendable, CaseIterable {
         case .recordingStarted: localized("Recording")
         case .recordingStopped: localized("Saved")
         case .recordingSaveFailed: localized("Knot couldn’t finish saving the recording.")
+        case .recordingEnded(let reason, let saved):
+            if let explanation = reason.explanation {
+                saved
+                    ? localized("Saved. \(explanation)")
+                    : localized("Knot couldn’t finish saving the recording. \(explanation)")
+            } else {
+                saved ? Self.recordingStopped.text : Self.recordingSaveFailed.text
+            }
         case .recordingDiscarded: localized("Too short. Nothing was kept.")
         case .recordingCouldNotStart: localized("Couldn’t start.")
         case .itemRestored: localized("Restored.")

@@ -325,10 +325,15 @@ import Testing
             Issue.record("No second recording")
             return
         }
+        #expect(model.recordingEnding == nil)
         model.press(.holdRelease)
         await settled(model)
         #expect(model.recording == .idle)
-        #expect(rig.announcer.heard == [.recordingStarted, .recordingStopped, .recordingStarted, .recordingStopped])
+        #expect(
+            rig.announcer.heard == [
+                .recordingStarted, .recordingEnded(.limitReached, saved: true),
+                .recordingStarted, .recordingStopped,
+            ])
         #expect(try await rig.environment.notes.capture(second)?.outcome == .stored)
     }
 }
