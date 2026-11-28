@@ -39,9 +39,13 @@
                     "A synthetic late arrival", at: past, placement: .newNote,
                     arrival: .late, device: environment.ids.make())
             } else if scenario == "recently-deleted" {
-                guard let receipt = try? await seedLine("A synthetic deleted note", at: now, placement: .newNote)
+                guard
+                    (try? await seedLine(
+                        "A synthetic note in the stream", at: now.addingTimeInterval(-1), placement: .newNote)) != nil,
+                    let receipt = try? await seedLine("A synthetic deleted note", at: now, placement: .newNote),
+                    (try? await environment.notes.delete(.note(receipt.noteID))) != nil
                 else { return }
-                _ = try? await environment.notes.delete(.note(receipt.noteID))
+                await stream.load()
                 showsRecentlyDeleted = true
             } else if scenario == "move" || scenario == "undo-move" {
                 guard let first = try? await seedLine("The first synthetic segment", at: now, placement: .newNote),

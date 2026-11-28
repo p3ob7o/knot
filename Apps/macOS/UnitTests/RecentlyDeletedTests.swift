@@ -9,13 +9,12 @@ import Testing
     @MainActor
     struct RecentlyDeletedTests {
         @Test(arguments: [false, true])
-        func restoringAnItemClearsOnlyItsUndoOffer(deleteSegment: Bool) async throws {
+        func restoringAnItemClearsOnlyItsUndoOfferEvenWhenRefreshFails(deleteSegment: Bool) async throws {
             let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
             defer { try? FileManager.default.removeItem(at: root) }
             let environment = AppEnvironment.makePreview(root: root)
             let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
             let announcer = RecordingAnnouncer()
-            let deleted = RecentlyDeletedViewModel(environment: environment, announcer: announcer)
 
             let receipt = try await record("Synthetic item to restore", in: environment, context: context)
             let otherReceipt = try await record("Synthetic item to leave deleted", in: environment, context: context)
@@ -43,15 +42,20 @@ import Testing
             otherNote.deleteNote()
             await note.settle()
             await otherNote.settle()
+
+            var restoreEnvironment = environment
+            restoreEnvironment.notes = RestoreThenFailReadStore(notes: environment.notes)
+            let deleted = RecentlyDeletedUndo.makeModel(environment: restoreEnvironment, announcer: announcer) {
+                [note, otherNote]
+            }
             await deleted.refresh()
             try #require(note.undoOffer == offer)
+            try #require(deleted.items.contains { $0.id == target })
 
-            await note.dismissRestoredDeletionUndo(in: environment.notes)
-            #expect(note.undoOffer == offer)
             await deleted.restore(target)
             #expect(deleted.notice == .restored)
-            await note.dismissRestoredDeletionUndo(in: environment.notes)
-            await otherNote.dismissRestoredDeletionUndo(in: environment.notes)
+            #expect(deleted.problem?.code == KnotError.portUnavailable.code)
+            #expect(!deleted.items.contains { $0.id == target })
             #expect(note.undoOffer == nil)
             #expect(otherNote.undoOffer == .deletedNote(otherReceipt.noteID))
         }
@@ -67,5 +71,76 @@ import Testing
                     launchID: environment.ids.make(), placement: .newNote, startedAt: now, endedAt: now,
                     body: .text(text)))
         }
+    }
+
+    /// The restore commits, then the list and individual item reads are unavailable.
+    private actor RestoreThenFailReadStore: NoteStore {
+        private let notes: any NoteStore
+        private var didRestore = false
+        private var missing: KnotError { .portUnavailable }
+
+        init(notes: any NoteStore) { self.notes = notes }
+
+        func recentlyDeleted() async throws(KnotError) -> [DeletedItem] {
+            guard !didRestore else { throw missing }
+            return try await notes.recentlyDeleted()
+        }
+
+        func restore(_ target: RestoreTarget) async throws(KnotError) -> StoreCursor {
+            let cursor = try await notes.restore(target)
+            didRestore = true
+            return cursor
+        }
+
+        func cursor() async throws(KnotError) -> StoreCursor { throw missing }
+        nonisolated func changeSignals() -> AsyncStream<StoreCursor> { AsyncStream { $0.finish() } }
+        func predictPlacement(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+            async throws(KnotError) -> AppendDecision
+        { throw missing }
+        func ingest(_ capture: NewCapture) async throws(KnotError) -> IngestResult { throw missing }
+        func recordKeptItem(_ item: KeptInboxItem) async throws(KnotError) -> IngestResult { throw missing }
+        func record(_ capture: NewCapture) async throws(KnotError) -> CaptureReceipt { throw missing }
+        func checkpoint(_ checkpoint: CaptureCheckpoint) async throws(KnotError) -> CheckpointResult {
+            throw missing
+        }
+        func end(_ end: CaptureEnd) async throws(KnotError) -> CaptureReceipt { throw missing }
+        func openCaptures() async throws(KnotError) -> [Capture] { throw missing }
+        func capture(_ id: CaptureID) async throws(KnotError) -> Capture? { throw missing }
+        func note(_ id: NoteID) async throws(KnotError) -> NoteRecord? { throw missing }
+        func segment(_ id: SegmentID) async throws(KnotError) -> SegmentRead? { throw missing }
+        func asset(_ id: AssetID) async throws(KnotError) -> Asset? { throw missing }
+        func stream(after position: StreamPosition?, limit: Int) async throws(KnotError) -> StreamPage {
+            throw missing
+        }
+        func search(_ query: String, limit: Int) async throws(KnotError) -> [NoteID] { throw missing }
+        func changes(after cursor: StoreCursor?, limit: Int) async throws(KnotError) -> ChangePage {
+            throw missing
+        }
+        func replaceText(_ replacement: TextReplacement) async throws(KnotError) -> TextReplacementResult {
+            throw missing
+        }
+        func setTitle(_ title: String?, of note: NoteID, ifRevision: StampedRevision?) async throws(KnotError)
+            -> NoteRead
+        { throw missing }
+        func delete(_ target: StoreTarget) async throws(KnotError) -> StoreCursor { throw missing }
+        func clearArrivalMarks(in note: NoteID) async throws(KnotError) { throw missing }
+        func move(_ segment: SegmentID, from note: NoteID) async throws(KnotError) -> MoveResult { throw missing }
+        func returnToFormerNote(_ segment: SegmentID, from note: NoteID) async throws(KnotError) -> MoveOutcome {
+            throw missing
+        }
+        func setState(_ state: SegmentState, of segment: SegmentID) async throws(KnotError) -> SegmentRead {
+            throw missing
+        }
+        func appendTranscript(_ run: TranscriptionRun, to segment: SegmentID, job: JobID) async throws(KnotError)
+            -> SegmentRead
+        { throw missing }
+        func applyCleanup(_ result: CleanupResult, to segment: SegmentID) async throws(KnotError)
+            -> CleanupApplied
+        { throw missing }
+        @discardableResult
+        func saveJob(_ job: Job) async throws(KnotError) -> Job { throw missing }
+        func jobs(for segment: SegmentID?) async throws(KnotError) -> [Job] { throw missing }
+        func purge(before date: Date) async throws(KnotError) -> PurgeResult { throw missing }
+        func removeRecording(of segment: SegmentID) async throws(KnotError) -> Asset { throw missing }
     }
 #endif
