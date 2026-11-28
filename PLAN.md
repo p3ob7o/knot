@@ -279,6 +279,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-32 | 3 | The complication families beyond the first and the Smart Stack widget. Held until the keep-gate ruling. | the ruling |
 | WP-33 | 1 | A skeleton that does not depend on the design direction: a line typed on the Mac is found in the stream after relaunch | WP-21 PR 1 |
 | WP-33 | 2 | The Mac app, built from the direction's structure sheet: the hotkey, the panel, hold-to-record, the menu bar item, the main window and Settings | the design direction; SP-5; WP-21 PR 2; WP-22 PR 1 |
+| WP-33 | 33a | Wire `RecentlyDeletedView` from both Mac entry points with synchronous Undo reconciliation and move `MacAbout` storage actions behind `MacAboutActions` | WP-33 PR 2; WP-21d; WP-22g |
 | WP-34 | 1 | `status`, `add`, `list`, the error contract and the access switch | WP-05 |
 | WP-34 | 2 | The other commands | WP-10 PR 2; WP-20; the contract pull request for what the tool shows that KnotCore gives no source for |
 | WP-34 | 3 | The MCP server, and the embedding of the tool in the Mac app | WP-34 PR 2; SP-3 for the embedding |
