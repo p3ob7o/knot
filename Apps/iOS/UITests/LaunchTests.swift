@@ -278,9 +278,11 @@ final class KnotIOSLaunchTests: XCTestCase {
         XCTAssertFalse(app.buttons["Export all notes…"].isEnabled)
         about.tap()
         XCTAssertTrue(app.navigationBars["About Knot"].waitForExistence(timeout: limit))
-        let export = app.buttons["Export store…"]
-        XCTAssertTrue(export.exists)
-        XCTAssertTrue(export.isEnabled)
+        for title in ["Export diagnostics…", "Export store…", "Restore a kept copy…"] {
+            let action = app.buttons[title]
+            XCTAssertTrue(action.exists, title)
+            XCTAssertTrue(action.isEnabled, title)
+        }
         try app.auditAccessibility()
     }
 

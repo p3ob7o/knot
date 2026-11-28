@@ -180,28 +180,34 @@ struct AboutScreen: View {
         List {
             LabeledContent(
                 "Version",
-                value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+                value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+            )
+            .font(theme.type[.body])
             Text("GNU General Public License v3 or later")
+                .font(theme.type[.body])
+                .fixedSize(horizontal: false, vertical: true)
             if let text = Bundle.main.object(forInfoDictionaryKey: "KnotSourceURL") as? String,
                 let source = URL(string: text)
             {
                 Link(destination: source) {
                     Text("Source code")
+                        .font(theme.type[.body])
                         .underline()
                         .foregroundStyle(theme.colors[.textPrimary])
                 }
             }
             if actions.showsTestActions {
                 Section {
-                    Button("Export diagnostics…", action: makeDiagnostics)
-                        .disabled(actions.isBusy)
-                    Button("Export store…") { choose(.exportStore) }
-                        .disabled(!actions.canExportStore)
-                    Button("Restore a kept copy…") { choose(.restoreCopy) }
-                        .disabled(!actions.canRestore)
+                    actionRow("Export diagnostics…", enabled: !actions.isBusy, action: makeDiagnostics)
+                    actionRow("Export store…", enabled: actions.canExportStore) { choose(.exportStore) }
+                    actionRow("Restore a kept copy…", enabled: actions.canRestore) { choose(.restoreCopy) }
                 }
                 if actions.isBusy { ProgressView() }
-                if let message = actions.message { Text(message) }
+                if let message = actions.message {
+                    Text(message)
+                        .font(theme.type[.body])
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
         .navigationTitle("About Knot")
@@ -219,6 +225,16 @@ struct AboutScreen: View {
         ) { result in
             actions.finishDiagnostics(result)
         }
+    }
+
+    private func actionRow(_ title: LocalizedStringKey, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(theme.type[.body])
+                .foregroundStyle(theme.colors[enabled ? .textPrimary : .textSecondary])
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .disabled(!enabled)
     }
 
     private func makeDiagnostics() {
