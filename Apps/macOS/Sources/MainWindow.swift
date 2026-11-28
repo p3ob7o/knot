@@ -219,9 +219,46 @@ struct MacRecentlyDeleted: View {
         }
         .padding(24)
         .frame(minWidth: 420, minHeight: 320)
+        .background(RecentlyDeletedSheetHostLabel())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Recently deleted")
         .accessibilityIdentifier("shell.recently-deleted")
+    }
+}
+
+/// AppKit exposes the sheet's hosting group separately from the SwiftUI content.
+private struct RecentlyDeletedSheetHostLabel: NSViewRepresentable {
+    func makeNSView(context: Context) -> HostLabelView { HostLabelView() }
+
+    func updateNSView(_ view: HostLabelView, context: Context) {}
+
+    final class HostLabelView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didUpdateNotification, object: nil)
+            guard let window else { return }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowDidUpdate), name: NSWindow.didUpdateNotification, object: window)
+            DispatchQueue.main.async { [weak self] in self?.labelHost() }
+        }
+
+        @objc private func windowDidUpdate(_ notification: Notification) {
+            labelHost()
+        }
+
+        private func labelHost() {
+            guard let window, window.sheetParent != nil, let content = window.contentView else { return }
+            let title = String(localized: "Recently deleted")
+            if content.accessibilityLabel() != title {
+                content.setAccessibilityLabel(title)
+            }
+            for case let group as any NSAccessibilityProtocol in window.accessibilityChildren() ?? []
+            where group.accessibilityRole() == .group && group.accessibilityFrame() == content.accessibilityFrame()
+                && (group.accessibilityLabel() ?? "").isEmpty
+            {
+                group.setAccessibilityLabel(title)
+            }
+        }
     }
 }
 
