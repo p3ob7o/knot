@@ -206,6 +206,9 @@ struct MacRecentlyDeleted: View {
     let model: RecentlyDeletedViewModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.knotTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var listBackground: Color { colorScheme == .dark ? .black : .white }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -214,6 +217,9 @@ struct MacRecentlyDeleted: View {
                 .accessibilityAddTraits(.isHeader)
             RecentlyDeletedView(model: model)
                 .environment(\.knotTheme, theme.macWindow)
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(listBackground)
                 .accessibilityLabel("Recoverable items")
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
                 .frame(maxWidth: .infinity, alignment: .trailing)
