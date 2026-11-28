@@ -214,20 +214,21 @@ struct MacRecentlyDeleted: View {
                 .accessibilityAddTraits(.isHeader)
             RecentlyDeletedView(model: model)
                 .environment(\.knotTheme, theme.macWindow)
+                .accessibilityLabel("Recoverable items")
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(24)
         .frame(minWidth: 420, minHeight: 320)
-        .background(RecentlyDeletedSheetHostLabel())
+        .background(RecentlyDeletedSheetAccessibility())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Recently deleted")
         .accessibilityIdentifier("shell.recently-deleted")
     }
 }
 
-/// AppKit exposes the sheet's hosting group separately from the SwiftUI content.
-private struct RecentlyDeletedSheetHostLabel: NSViewRepresentable {
+/// AppKit exposes the sheet's hosting group and outline separately from the SwiftUI content.
+private struct RecentlyDeletedSheetAccessibility: NSViewRepresentable {
     func makeNSView(context: Context) -> HostLabelView { HostLabelView() }
 
     func updateNSView(_ view: HostLabelView, context: Context) {}
@@ -239,14 +240,14 @@ private struct RecentlyDeletedSheetHostLabel: NSViewRepresentable {
             guard let window else { return }
             NotificationCenter.default.addObserver(
                 self, selector: #selector(windowDidUpdate), name: NSWindow.didUpdateNotification, object: window)
-            DispatchQueue.main.async { [weak self] in self?.labelHost() }
+            DispatchQueue.main.async { [weak self] in self?.labelSheet() }
         }
 
         @objc private func windowDidUpdate(_ notification: Notification) {
-            labelHost()
+            labelSheet()
         }
 
-        private func labelHost() {
+        private func labelSheet() {
             guard let window, window.sheetParent != nil, let content = window.contentView else { return }
             let title = String(localized: "Recently deleted")
             if content.accessibilityLabel() != title {
@@ -258,6 +259,18 @@ private struct RecentlyDeletedSheetHostLabel: NSViewRepresentable {
             {
                 group.setAccessibilityLabel(title)
             }
+            labelOutline(in: content)
+        }
+
+        private func labelOutline(in view: NSView) {
+            if let outline = view as? NSOutlineView {
+                let label = String(localized: "Recoverable items")
+                if (outline.accessibilityLabel() ?? "").isEmpty {
+                    outline.setAccessibilityLabel(label)
+                }
+                return
+            }
+            for child in view.subviews { labelOutline(in: child) }
         }
     }
 }
