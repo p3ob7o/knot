@@ -245,6 +245,41 @@ private let endingExplanations: [(RecordingEndReason?, String?)] = [
         }
     }
 
+    @Test(arguments: [false, true])
+    func aFailedStartKeepsThePreviousEndNotice(dismiss: Bool) async {
+        let rig = StoreRig()
+        let id: CaptureID = rig.ids.make()
+        let next: CaptureID = rig.ids.make()
+        let engine = RecordingStateEngine(
+            presses: [.started(voiceState(next, liveSince: rig.clock.now()))],
+            firstPressError: .microphonePermissionRefused)
+        let model = recordingModel(rig, engine: engine, timer: ManualRecordingClock())
+        engine.publish([
+            voiceState(id, liveSince: rig.clock.now()), voiceState(id, outcome: .stored, ending: .inputLost),
+        ])
+        await model.observeRecordings()
+        let message = model.recordingEndingMessage
+
+        model.toggleRecording()
+        await model.settle()
+        #expect(model.recordingOutcome == .couldNotStart)
+        #expect(model.recordingEnding == .inputLost)
+        #expect(model.recordingEndingMessage == message)
+        #expect(rig.announcer.heard.last == .recordingCouldNotStart)
+        model.dismissProblem()
+        #expect(model.recordingEnding == .inputLost)
+
+        if dismiss {
+            model.dismissRecordingOutcome()
+        } else {
+            model.toggleRecording()
+            await model.settle()
+            #expect(model.recording == .recording(next))
+        }
+        #expect(model.recordingEnding == nil)
+        #expect(model.recordingEndingMessage == nil)
+    }
+
     @Test func anObservedFailureAnnouncesTheEndReasonAndTheSaveFailure() async {
         let rig = StoreRig()
         let engine = RecordingStateEngine()
@@ -458,9 +493,13 @@ private func voiceState(
 /// Supplies finite batches of states so a test can await their consumption without polling.
 private final class RecordingStateEngine: CaptureEngine {
     private let nextStates = Mutex<[CaptureState]>([])
-    private let presses: Mutex<[RecordingPressOutcome]>
+    private let presses: Mutex<[Result<RecordingPressOutcome, KnotError>]>
 
-    init(presses: [RecordingPressOutcome] = []) { self.presses = Mutex(presses) }
+    init(presses: [RecordingPressOutcome] = [], firstPressError: KnotError? = nil) {
+        var results = presses.map { Result<RecordingPressOutcome, KnotError>.success($0) }
+        if let firstPressError { results.insert(.failure(firstPressError), at: 0) }
+        self.presses = Mutex(results)
+    }
 
     func publish(_ states: [CaptureState]) { nextStates.withLock { $0 = states } }
 
@@ -483,7 +522,8 @@ private final class RecordingStateEngine: CaptureEngine {
     func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
 
     func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
-        presses.withLock { $0.isEmpty ? .ignored : $0.removeFirst() }
+        let result = presses.withLock { $0.isEmpty ? .success(.ignored) : $0.removeFirst() }
+        return try result.get()
     }
 }
 

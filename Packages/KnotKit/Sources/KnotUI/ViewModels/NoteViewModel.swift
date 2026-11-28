@@ -585,6 +585,7 @@ public final class NoteViewModel {
             return
         }
         showRecordingOutcome(nil)
+        recordingEndNotice = nil
         activeRecording = state.captureID
         isHeldRecording = startedHere == .holdStart
         // A stopped microphone can leave an open capture that the record control must retry.
@@ -681,36 +682,36 @@ public final class NoteViewModel {
         isHeldRecording = false
         recording = .idle
         capturePath = state.path
+        recordingEndNotice = state.recordingEnding.flatMap { $0.isUnknown ? nil : ($0, state.outcome == .stored) }
         switch state.outcome {
         case .stored:
             lastRecording = state.captureID
-            showRecordingOutcome(.saved, ending: state.recordingEnding)
+            showRecordingOutcome(.saved)
             announcer.announce(recordingEndingAnnouncement ?? .recordingStopped)
             if mode == .capture, let note = state.noteID { await show(note) }
         case .discardedEmpty:
             showRecordingOutcome(.discarded)
             announcer.announce(.recordingDiscarded)
         case .failed:
-            announceFailedStop(ending: state.recordingEnding)
+            announceFailedStop(recordingEndingAnnouncement ?? .recordingSaveFailed)
         case .open:
             break
         }
         await refresh()
     }
 
-    private func announceFailedStop(ending: RecordingEndReason? = nil) {
-        showRecordingOutcome(.saveFailed, ending: ending)
-        announcer.announce(recordingEndingAnnouncement ?? .recordingSaveFailed)
+    private func announceFailedStop(_ announcement: Announcement = .recordingSaveFailed) {
+        showRecordingOutcome(.saveFailed)
+        announcer.announce(announcement)
     }
 
     private var recordingEndingAnnouncement: Announcement? {
         recordingEndNotice.map { .recordingEnded($0.reason, saved: $0.saved) }
     }
 
-    private func showRecordingOutcome(_ outcome: RecordingOutcome?, ending: RecordingEndReason? = nil) {
+    private func showRecordingOutcome(_ outcome: RecordingOutcome?) {
         recordingOutcomeExpiry?.cancel()
         recordingOutcome = outcome
-        recordingEndNotice = ending.flatMap { $0.isUnknown ? nil : ($0, outcome == .saved) }
         guard outcome == .saved || outcome == .discarded else { return }
         let clock = recordingClock
         let deadline = clock.now() + (outcome == .saved ? .seconds(1) : .seconds(3))
@@ -1060,7 +1061,10 @@ public final class NoteViewModel {
         return try await environment.drawingImages.image(of: InkDrawingData(bytes: bytes), scale: scale)
     }
 
-    public func dismissRecordingOutcome() { showRecordingOutcome(nil) }
+    public func dismissRecordingOutcome() {
+        showRecordingOutcome(nil)
+        recordingEndNotice = nil
+    }
 
     public func dismissProblem() {
         if recordingOutcome == .couldNotStart { showRecordingOutcome(nil) }
