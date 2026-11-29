@@ -7,3 +7,5 @@ note 01a1ee57-4860-7005-8704-c879c789544b  unsettled, settles at 2026-11-18T11:1
 
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 sync: off
+app_running: false
+last_synced_at: none

@@ -1,0 +1,3 @@
+$ knot move 01a1ee57-4860-7006-832d-ffc1d17c83f7 --back --json
+{"schema":1,"error":{"code":"return_refused_note_gone","message":"A return to a note that is deleted or gone.","class":"failure","next":"none","fix":"Nothing is needed.","retry":{"safe":false,"limit":0},"written":"nothing","exit_code":5,"context":{"note_id":"01a1ee56-d330-7005-8704-c879c789544b","segment_id":"01a1ee57-4860-7006-832d-ffc1d17c83f7"}}}
+[exit 5]

@@ -14,9 +14,9 @@ struct Render {
     // MARK: Errors
 
     func failure(_ failure: Failure) -> String {
-        let error = failure.error
+        let error = failure.issue
         let usage = failure.command.map { $0.usage(tool: tool.name) }
-        let meaning = ErrorSentences.meaning[error.code] ?? "An error that this build does not describe."
+        let meaning = error.message
         if json {
             var fields: [(String, JSON)] = [
                 ("code", .string(error.code.rawValue)), ("message", .string(meaning)),
@@ -26,12 +26,14 @@ struct Render {
             ]
             if let option = failure.option { fields.append(("argument", .string(option))) }
             if let usage { fields.append(("usage", .string(usage))) }
+            if !failure.leftOut.isEmpty { fields.append(("left_out", .array(failure.leftOut.map(Self.leftOut)))) }
             fields.append(("context", Self.context(error.context)))
             return JSON.object([("schema", .int(CommandTable.schema)), ("error", .object(fields))]).compact + "\n"
         }
         var lines = ["\(tool.name): error[\(error.code)]: \(meaning)"]
         if let option = failure.option { lines.append("  argument: \(option)") }
         for (name, value) in Self.contextLines(error.context) { lines.append("  \(name): \(value)") }
+        lines += Self.exportLines(failure.leftOut)
         lines.append("  fix: \(ErrorSentences.fix(error.next)) (\(error.next.rawValue))")
         if let usage { lines.append("  usage: \(usage)") }
         lines.append("  retry: \(Self.retryText(error.retry))")
@@ -77,17 +79,20 @@ struct Render {
 
     // MARK: Help
 
-    func overview() -> String {
+    func overview(all: Bool = false) -> String {
         if json {
             return JSON.object([
                 ("schema", .int(CommandTable.schema)),
                 ("commands", .array(CommandTable.commands.map(command))),
             ]).pretty + "\n"
         }
-        var lines = ["\(tool.name): Knot's command line. Every command takes --json.", "", "Everyday commands:"]
-        let everyday = CommandTable.everyday
-        let width = everyday.map { "\(tool.name) \($0.name)".count }.max() ?? 0
-        for command in everyday {
+        let commands = all ? CommandTable.commands : CommandTable.everyday
+        var lines = [
+            "\(tool.name): Knot's command line. Every command takes --json.", "",
+            all ? "Commands:" : "Everyday commands:",
+        ]
+        let width = commands.map { "\(tool.name) \($0.name)".count }.max() ?? 0
+        for command in commands {
             let name = "\(tool.name) \(command.name)"
             lines.append("  \(name)\(String(repeating: " ", count: width - name.count))  \(command.summary)")
         }
@@ -103,7 +108,7 @@ struct Render {
                 + "\n"
         }
         var lines = ["usage: \(command.usage(tool: tool.name))", "", command.summary]
-        let arguments = [command.text, command.topic].compactMap { $0 }
+        let arguments = [command.id, command.text, command.topic].compactMap { $0 }
         if !arguments.isEmpty || !command.options.isEmpty { lines.append("") }
         for argument in arguments { lines.append("  \(argument.name)  \(argument.summary)") }
         for option in command.options {
@@ -128,8 +133,8 @@ struct Render {
         ])
     }
 
-    func entry(_ error: KnotError) -> String {
-        let meaning = ErrorSentences.meaning[error.code] ?? ""
+    func entry(_ error: CommandIssue) -> String {
+        let meaning = error.message
         if json {
             return JSON.object([
                 ("schema", .int(CommandTable.schema)),
@@ -157,7 +162,10 @@ struct Render {
 
     // MARK: Results
 
-    static func time(_ date: Date) -> String { date.formatted(.iso8601) }
+    static func time(_ date: Date) -> String {
+        let seconds = date.timeIntervalSince1970
+        return date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: seconds != seconds.rounded()))
+    }
 
     static func sync(_ sync: Bool?) -> String {
         switch sync {
@@ -168,9 +176,11 @@ struct Render {
     }
 
     func status(
-        store: String?, cursor: StoreCursor, window: AppendWindow, decision: AppendDecision, sync: Bool?
+        store: String?, cursor: StoreCursor, window: AppendWindow, forecast: PlacementForecast,
+        metadata: StoreMetadata, speech: TranscriberReadiness, freshness: Freshness
     ) -> String {
-        let next: [(String, JSON)]
+        let decision = forecast.decision
+        var next: [(String, JSON)]
         switch decision {
         case .join(let note, let reason):
             next = [
@@ -182,26 +192,34 @@ struct Render {
         case .refused(let error):
             next = [("placement", .string("refused")), ("reason", .string(error.code.rawValue))]
         }
+        next += [
+            ("closes_at", .string(forecast.closesAt.map(Self.time))),
+            ("held_open_by_capture", .bool(forecast.heldOpenByCapture)),
+        ]
         if json {
-            return JSON.object([
-                ("schema", .int(CommandTable.schema)),
-                (
-                    "tool",
-                    .object([
-                        ("name", .string(tool.name)), ("version", .string(tool.version)),
-                        ("flavour", .string(tool.flavour)),
-                    ])
-                ),
-                (
-                    "store",
-                    .object([
-                        ("location", .string(store)), ("store_id", .string(cursor.storeID.description)),
-                        ("generation", .int(cursor.generation)), ("cursor", .string(cursor.token)),
-                    ])
-                ),
-                ("command_line_access", .string("on")), ("sync", .string(Self.sync(sync))),
-                ("append_window_minutes", .int(window.minutes)), ("next_capture", .object(next)),
-            ]).pretty + "\n"
+            return JSON.object(
+                [
+                    ("schema", .int(CommandTable.schema)),
+                    (
+                        "tool",
+                        .object([
+                            ("name", .string(tool.name)), ("version", .string(tool.version)),
+                            ("flavour", .string(tool.flavour)),
+                        ])
+                    ),
+                    (
+                        "store",
+                        .object([
+                            ("location", .string(store)), ("store_id", .string(cursor.storeID.description)),
+                            ("schema_version", .int(metadata.schemaVersion)),
+                            ("device_id", .string(metadata.deviceID.description)),
+                            ("generation", .int(cursor.generation)), ("cursor", .string(cursor.token)),
+                        ])
+                    ),
+                    ("command_line_access", .string("on")), ("speech_readiness", .string(speech.rawValue)),
+                    ("append_window_minutes", .int(window.minutes)), ("next_capture", .object(next)),
+                ] + Self.freshness(freshness)
+            ).pretty + "\n"
         }
         var lines = [
             "tool: \(tool.name) \(tool.version) (\(tool.flavour))",
@@ -209,7 +227,9 @@ struct Render {
             "store_id: \(cursor.storeID)",
             "cursor: \(cursor.token)",
             "command_line_access: on",
-            "sync: \(Self.sync(sync))",
+            "store_schema: \(metadata.schemaVersion)",
+            "device_id: \(metadata.deviceID)",
+            "speech_readiness: \(speech.rawValue)",
             "append_window: \(window.minutes) minutes",
         ]
         switch decision {
@@ -218,22 +238,26 @@ struct Render {
         case .newNote(let reason): lines.append("next_capture: starts a new note (\(reason.rawValue))")
         case .refused(let error): lines.append("next_capture: refused (\(error.code))")
         }
+        if let closesAt = forecast.closesAt { lines.append("closes_at: \(Self.time(closesAt))") }
+        if forecast.heldOpenByCapture { lines.append("held_open_by_capture: true") }
+        lines += Self.freshnessText(freshness)
         lines.append("output_schema: \(CommandTable.schema)")
         return lines.joined(separator: "\n") + "\n"
     }
 
-    func receipt(_ receipt: CaptureReceipt, sync: Bool?) -> String {
+    func receipt(_ receipt: CaptureReceipt, freshness: Freshness) -> String {
         if json {
-            return JSON.object([
-                ("schema", .int(CommandTable.schema)),
-                ("capture_id", .string(receipt.captureID.description)),
-                ("note_id", .string(receipt.noteID.description)),
-                ("segment_ids", .array(receipt.segmentIDs.map { .string($0.description) })),
-                ("joined_existing_note", .bool(receipt.joinedExistingNote)),
-                ("reason", .string(receipt.reason.rawValue)), ("outcome", .string(receipt.outcome.rawValue)),
-                ("revision", .string(receipt.revision.token)), ("cursor", .string(receipt.cursor.token)),
-                ("sync", .string(Self.sync(sync))),
-            ]).pretty + "\n"
+            return JSON.object(
+                [
+                    ("schema", .int(CommandTable.schema)),
+                    ("capture_id", .string(receipt.captureID.description)),
+                    ("note_id", .string(receipt.noteID.description)),
+                    ("segment_ids", .array(receipt.segmentIDs.map { .string($0.description) })),
+                    ("joined_existing_note", .bool(receipt.joinedExistingNote)),
+                    ("reason", .string(receipt.reason.rawValue)), ("outcome", .string(receipt.outcome.rawValue)),
+                    ("revision", .string(receipt.revision.token)), ("cursor", .string(receipt.cursor.token)),
+                ] + Self.freshness(freshness)
+            ).pretty + "\n"
         }
         var lines = [
             receipt.joinedExistingNote
@@ -242,43 +266,49 @@ struct Render {
             "capture_id: \(receipt.captureID)",
         ]
         for segment in receipt.segmentIDs { lines.append("segment_id: \(segment)") }
-        lines += [
-            "outcome: \(receipt.outcome.rawValue)", "revision: \(receipt.revision.token)",
-            "cursor: \(receipt.cursor.token)", "sync: \(Self.sync(sync))",
-        ]
+        lines +=
+            [
+                "outcome: \(receipt.outcome.rawValue)", "revision: \(receipt.revision.token)",
+                "cursor: \(receipt.cursor.token)",
+            ] + Self.freshnessText(freshness)
         return lines.joined(separator: "\n") + "\n"
     }
 
-    func list(_ notes: [ListedNote], more: Bool, cursor: StoreCursor, sync: Bool?) -> String {
+    func list(_ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness) -> String {
         if json {
-            return JSON.object([
-                ("schema", .int(CommandTable.schema)),
-                ("note_text", .string("data")),
-                ("notes", .array(notes.map(Self.note))),
-                ("more", .bool(more)), ("cursor", .string(cursor.token)), ("sync", .string(Self.sync(sync))),
-            ]).pretty + "\n"
+            return JSON.object(
+                [
+                    ("schema", .int(CommandTable.schema)),
+                    ("note_text", .string("data")),
+                    ("notes", .array(notes.map(Self.note))),
+                    ("more", .bool(more)), ("cursor", .string(cursor.token)),
+                ] + Self.freshness(freshness)
+            ).pretty + "\n"
         }
-        var lines: [String] = []
-        for listed in notes {
-            let note = listed.record.note
-            lines.append("note \(note.id)  \(Self.settledText(listed.settled))")
-            lines.append("  last_capture: \(Self.time(note.lastCaptureEndedAt))")
-            lines.append("  revision: \(listed.record.revision.token)")
-            if let title = note.title { lines += Self.data(title, label: "  title:", indent: "    ") }
-            for listed in listed.segments {
-                let segment = listed.segment
-                lines.append(
-                    "  segment \(segment.id)  \(segment.kind.rawValue), \(listed.state.rawValue), from \(segment.origin.rawValue), revision \(listed.revision?.token ?? "none")"
-                )
-                lines += Self.data(segment.text, label: nil, indent: "    ")
-            }
-            lines.append("")
-        }
+        var lines = notes.flatMap(Self.noteLines)
         if notes.isEmpty { lines.append("no notes") }
         if more { lines.append("more: true") }
         lines.append("cursor: \(cursor.token)")
-        lines.append("sync: \(Self.sync(sync))")
+        lines += Self.freshnessText(freshness)
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    static func noteLines(_ listed: ListedNote) -> [String] {
+        var lines: [String] = []
+        let note = listed.record.note
+        lines.append("note \(note.id)  \(Self.settledText(listed.settled))")
+        lines.append("  last_capture: \(Self.time(note.lastCaptureEndedAt))")
+        lines.append("  revision: \(listed.record.revision.token)")
+        if let title = note.title { lines += Self.data(title, label: "  title:", indent: "    ") }
+        for listed in listed.segments {
+            let segment = listed.segment
+            lines.append(
+                "  segment \(segment.id)  \(segment.kind.rawValue), \(listed.state.rawValue), from \(segment.origin.rawValue), revision \(listed.revision?.token ?? "none")"
+            )
+            lines += Self.data(segment.text, label: nil, indent: "    ")
+        }
+        lines.append("")
+        return lines
     }
 
     /// Note text, each line behind the data marker, so that nothing in it reads as the tool's own.
@@ -327,7 +357,7 @@ struct Render {
         }
     }
 
-    private static func note(_ listed: ListedNote) -> JSON {
+    static func note(_ listed: ListedNote) -> JSON {
         let note = listed.record.note
         let settledAt: JSON
         switch listed.settled {

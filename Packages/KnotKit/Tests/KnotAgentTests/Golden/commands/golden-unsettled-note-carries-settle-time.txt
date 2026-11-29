@@ -1,0 +1,62 @@
+$ knot list --json
+{
+  "schema": 1,
+  "note_text": "data",
+  "notes": [
+    {
+      "note_id": "01a1ee56-d330-7005-8704-c879c789544b",
+      "title": null,
+      "created_at": "2026-11-18T11:07:10Z",
+      "last_capture_ended_at": "2026-11-18T11:07:10Z",
+      "settled": false,
+      "settles_at": "2026-11-18T11:12:10Z",
+      "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+      "segments": [
+        {
+          "segment_id": "01a1ee56-d330-7004-b77b-fa39b2a42b6f",
+          "kind": "typed",
+          "state": "ready",
+          "origin": "cli",
+          "text_origin": "typed",
+          "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+          "text": "Synthetic capture"
+        }
+      ]
+    }
+  ],
+  "more": false,
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+$ knot status --json
+{
+  "schema": 1,
+  "tool": {
+    "name": "knot",
+    "version": "1.0",
+    "flavour": "dev"
+  },
+  "store": {
+    "location": "test store",
+    "store_id": "01a1ee56-5e00-7003-8724-6d77eff2ad7f",
+    "schema_version": 6,
+    "device_id": "01a1ee56-5e00-7001-8246-dcbb920a93b6",
+    "generation": 0,
+    "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1"
+  },
+  "command_line_access": "on",
+  "speech_readiness": "ready",
+  "append_window_minutes": 5,
+  "next_capture": {
+    "placement": "joins_note",
+    "note_id": "01a1ee56-d330-7005-8704-c879c789544b",
+    "reason": "inside_window",
+    "closes_at": "2026-11-18T11:12:10Z",
+    "held_open_by_capture": false
+  },
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}

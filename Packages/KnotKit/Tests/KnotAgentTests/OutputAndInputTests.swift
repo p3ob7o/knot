@@ -97,8 +97,7 @@ import Testing
 @Suite struct ListStatesTests {
     /// A store that holds each state `list` must tell apart, made through the fake store's own
     /// operations.
-    static func storeOfStates() async throws -> TestSession {
-        let session = TestSession()
+    static func populateStates(_ session: TestSession) async throws {
         let notes = session.notes
         // A deleted note: not listed.
         await session.run(["add", "--new", "Gone by now"])
@@ -135,20 +134,22 @@ import Testing
             launchID: session.ids.make(), placement: .newNote, startedAt: session.clock.now(), endedAt: nil,
             body: .text("Still typing"))
         _ = try await notes.record(open)
-        return session
     }
 
-    @Test func listTellsEveryStateApart() async throws {
-        let session = try await Self.storeOfStates()
-        let text = await session.run(["list"])
-        let json = await session.run(["list", "--json"])
-        #expect(text.status == .done && json.status == .done)
-        #expect(!text.output.contains("Gone by now") && !text.output.contains("Deleted line"))
-        #expect(text.output.contains("needs_you"))
-        #expect(text.output.contains("kept_no_text"))
-        try Golden.check(
-            "$ knot list\n" + text.output + "\n$ knot list --json\n" + json.output,
-            against: Golden.folder.appending(path: "list/states.txt"))
+    @Test(arguments: StoreBackend.allCases)
+    func listTellsEveryStateApart(_ backend: StoreBackend) async throws {
+        try await TestSession.withStore(backend) { session in
+            try await Self.populateStates(session)
+            let text = await session.run(["list"])
+            let json = await session.run(["list", "--json"])
+            #expect(text.status == .done && json.status == .done)
+            #expect(!text.output.contains("Gone by now") && !text.output.contains("Deleted line"))
+            #expect(text.output.contains("needs_you"))
+            #expect(text.output.contains("kept_no_text"))
+            try Golden.check(
+                "$ knot list\n" + text.output + "\n$ knot list --json\n" + json.output,
+                against: Golden.folder.appending(path: "list/states.txt"), on: backend)
+        }
     }
 }
 
@@ -166,15 +167,17 @@ import Testing
         #expect(status.output.contains("next_capture: joins note \(receipt.noteID) (inside_window)\n"))
         #expect(!status.output.contains("closes"), "An open capture holds the window open: no time closes it.")
         let json = await session.run(["status", "--json"])
-        #expect(!json.output.contains("closes"))
+        #expect(json.output.contains(#""closes_at": null"#))
+        #expect(json.output.contains(#""held_open_by_capture": true"#))
     }
 
-    @Test func statusNamesNoClosingTimeItWouldHaveToWorkOut() async throws {
+    @Test func statusNamesTheWindowClosingTime() async throws {
         let session = TestSession()
         await session.run(["add", "Water the plants"])
+        let closes = session.clock.now().addingTimeInterval(AppendWindow.default.length).formatted(.iso8601)
         let status = await session.run(["status"])
         #expect(status.output.contains("(inside_window)\n"))
-        #expect(!status.output.contains("closes"), "KnotCore's decision gives no closing time.")
+        #expect(status.output.contains("closes_at: \(closes)\n"))
     }
 }
 
@@ -297,6 +300,7 @@ import Testing
         expected.insert(Golden.folder.appending(path: "errors/every-error.txt").path)
         expected.insert(Golden.folder.appending(path: "errors/every-error.jsonl").path)
         expected.insert(Golden.folder.appending(path: "list/states.txt").path)
+        expected.formUnion(StoreCommandGoldens.cases.map { StoreCommandGoldens.file($0).path })
         var found: Set<String> = []
         let files = FileManager.default.enumerator(at: Golden.folder, includingPropertiesForKeys: [.isRegularFileKey])
         while let url = files?.nextObject() as? URL {

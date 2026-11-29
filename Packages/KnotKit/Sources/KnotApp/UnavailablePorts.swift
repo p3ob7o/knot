@@ -44,7 +44,10 @@ public enum UnavailablePorts {
         mark(.cues, environment.cues is UnavailableCueEmitter)
         mark(.freeSpace, environment.freeSpace is UnavailableFreeSpaceProbe)
         mark(.installIdentity, environment.installIdentity is UnavailableInstallIdentity)
-        mark(.notifier, environment.notifier is UnavailableProcessNotifier)
+        mark(
+            .notifier,
+            environment.notifier is UnavailableProcessNotifier
+                || (environment.notifier as? GatedProcessNotifier)?.isUnavailable == true)
         mark(.lifecycle, environment.lifecycle is UnavailableLifecycle)
         return ports
     }

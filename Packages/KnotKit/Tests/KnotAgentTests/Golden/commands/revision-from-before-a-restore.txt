@@ -1,0 +1,6 @@
+$ knot edit 01a1ee56-d330-7004-b77b-fa39b2a42b6f Replacement --if-revision 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1 --json
+{"schema":1,"error":{"code":"revision_foreign","message":"A revision from another store, or from before a restore of this one.","class":"failure","next":"read_again","fix":"Read the note or segment again and use its current revision.","retry":{"safe":false,"limit":0},"written":"nothing","exit_code":5,"context":{}}}
+[exit 5]
+$ knot title 01a1ee56-d330-7005-8704-c879c789544b Replacement --if-revision 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1 --json
+{"schema":1,"error":{"code":"revision_foreign","message":"A revision from another store, or from before a restore of this one.","class":"failure","next":"read_again","fix":"Read the note or segment again and use its current revision.","retry":{"safe":false,"limit":0},"written":"nothing","exit_code":5,"context":{}}}
+[exit 5]

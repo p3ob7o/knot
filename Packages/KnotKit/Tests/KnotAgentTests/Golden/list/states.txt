@@ -27,6 +27,8 @@ note 01a1ee60-7020-7007-8226-40675f51d85f  settled
 
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.12
 sync: off
+app_running: false
+last_synced_at: none
 
 $ knot list --json
 {
@@ -125,5 +127,7 @@ $ knot list --json
   ],
   "more": false,
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.12",
-  "sync": "off"
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
 }

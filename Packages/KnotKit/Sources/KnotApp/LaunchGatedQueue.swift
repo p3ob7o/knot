@@ -11,43 +11,81 @@ import Synchronization
 /// the store wrote the job, and the release wakes the queue for every job it finds. A drain
 /// that a caller asks for meanwhile runs nothing and ends yielded, since work may wait.
 final class LaunchGatedQueue: ProcessingQueue {
-    let inner: StandardProcessingQueue
-    private let released = Mutex(false)
-
-    init(_ inner: StandardProcessingQueue) {
-        self.inner = inner
+    private struct State {
+        var queue: StandardProcessingQueue?
+        var released = false
+        var listeners: [UUID: AsyncStream<Job>.Continuation] = [:]
+        var relay: Task<Void, Never>?
     }
 
-    var isReleased: Bool { released.withLock { $0 } }
+    private let state = Mutex(State())
+
+    deinit {
+        let (relay, listeners) = state.withLock { ($0.relay, Array($0.listeners.values)) }
+        relay?.cancel()
+        for listener in listeners { listener.finish() }
+    }
+
+    var isReleased: Bool { state.withLock { $0.released } }
+
+    private var releasedQueue: StandardProcessingQueue? {
+        state.withLock { $0.released ? $0.queue : nil }
+    }
+
+    /// Installs the queue for the opened store. Subscribe before recovery can resume jobs,
+    /// including for callers that asked for the job stream before launch.
+    func install(_ queue: StandardProcessingQueue) {
+        let jobs = queue.jobs()
+        state.withLock { state in
+            state.queue = queue
+            state.relay = Task { [weak self] in
+                for await job in jobs {
+                    guard let self else { return }
+                    let listeners = self.state.withLock { Array($0.listeners.values) }
+                    for listener in listeners { listener.yield(job) }
+                }
+            }
+        }
+    }
 
     func resume() async throws(KnotError) {
-        try await inner.resume()
+        guard let queue = state.withLock({ $0.queue }) else { throw KnotError.storeNotOpen }
+        try await queue.resume()
     }
 
     func enqueue(_ segment: SegmentID) async throws(KnotError) {
-        guard isReleased else { return }
-        try await inner.enqueue(segment)
+        try await releasedQueue?.enqueue(segment)
     }
 
     func drain(using runner: any BackgroundRunner, progress: @escaping @Sendable (BackgroundProgress) -> Void) async
         -> DrainResult
     {
-        guard isReleased else { return .yielded }
-        return await inner.drain(using: runner, progress: progress)
+        guard let queue = releasedQueue else { return .yielded }
+        return await queue.drain(using: runner, progress: progress)
     }
 
-    func jobs() -> AsyncStream<Job> { inner.jobs() }
+    func jobs() -> AsyncStream<Job> {
+        let (stream, continuation) = AsyncStream.makeStream(of: Job.self)
+        let id = UUID()
+        state.withLock { $0.listeners[id] = continuation }
+        continuation.onTermination = { [weak self] _ in
+            _ = self?.state.withLock { $0.listeners.removeValue(forKey: id) }
+        }
+        return stream
+    }
 
     /// Lets jobs run, and wakes the queue for those that wait.
     func release() async {
-        released.withLock { $0 = true }
-        await inner.wake()
+        let queue = state.withLock { state in
+            state.released = true
+            return state.queue
+        }
+        await queue?.wake()
     }
 
     /// Wakes the queue once it is released, as when the speech model arrives.
     func wake() async {
-        guard isReleased else { return }
-        await inner.wake()
+        await releasedQueue?.wake()
     }
 }
 

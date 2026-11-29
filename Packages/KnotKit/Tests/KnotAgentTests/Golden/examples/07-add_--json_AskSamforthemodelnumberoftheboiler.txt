@@ -11,5 +11,7 @@ $ knot add --json 'Ask Sam for the model number of the boiler'
   "outcome": "stored",
   "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.3",
-  "sync": "off"
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
 }

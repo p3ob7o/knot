@@ -1,5 +1,5 @@
 $ knot help add
-usage: knot add [--new] [--capture-id <id>] [--json] <text> | -
+usage: knot add [--new] [--capture-id <id>] [--json] (<text> | -)
 
 Captures text, following the append window. `--new` forces a new note.
 
