@@ -139,10 +139,14 @@ public final class NoteRepository: NoteStore {
 
     public func storeMetadata() async throws(KnotError) -> StoreMetadata {
         try await read { tx in
+            guard
+                let storedDeviceID = try String.fetchOne(
+                    tx.db, sql: "SELECT device_id FROM store_meta WHERE singleton = 1")
+            else { throw KnotError.storeDamaged }
             let control = try SyncControl(tx.db)
             let lastSyncAt: Double? = control.signedIn ? try control.state()?["last_sync_at"] : nil
             return StoreMetadata(
-                schemaVersion: try StoreDatabase.userVersion(tx.db), deviceID: tx.store.deviceID,
+                schemaVersion: try StoreDatabase.userVersion(tx.db), deviceID: try Stored.id(storedDeviceID),
                 lastSyncedAt: Stored.date(lastSyncAt))
         }
     }

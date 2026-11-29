@@ -268,7 +268,14 @@ extension StoreTransaction {
                 if !predicting {
                     _ = try save(ended, .asItStands, revision: 0, endingAt: nil, mode: .end)
                 }
-                return PlacementForecast(decision: .join(note, .openCaptureOnDevice), heldOpenByCapture: true)
+                // Rule 15 has already selected the open capture's note over the requested placement.
+                // The open-capture step decides before the append window is used.
+                var followingOpenCapture = request
+                followingOpenCapture.placement = .window
+                let prior = PriorCapture(
+                    segmentID: SegmentID(ended), noteID: note, startedAt: open.startedAt, endedAt: nil)
+                return AppendRule.forecast(
+                    followingOpenCapture, in: AppendContext(window: .default, captures: [], openCapture: prior))
             case .continueOpen(let id), .recordingPress(let id):
                 throw KnotError.segmentCaptureOpen.about(capture: id)
             case .refused(let error):

@@ -144,6 +144,7 @@ import Testing
             #expect(Self.unindexedScans(in: plan).isEmpty, "A query with no index:\n\(sql)\n\(plan)")
         }
         for (sqlFragment, index) in [
+            ("FROM store_meta WHERE singleton =", "INTEGER PRIMARY KEY"),
             ("FROM sync_control WHERE singleton =", "INTEGER PRIMARY KEY"),
             ("FROM sync_state WHERE account_digest =", "PRIMARY KEY"),
             ("FROM note WHERE id =", "sqlite_autoindex_note_1"),

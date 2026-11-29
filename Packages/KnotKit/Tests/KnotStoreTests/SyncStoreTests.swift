@@ -64,7 +64,8 @@ import Testing
         }
     }
 
-    @Test func storeMetadataReportsLastSyncOfTheSignedInPartition() async throws {
+    @Test(arguments: [false, true])
+    func storeMetadataReportsLastSyncOfTheSignedInPartition(switchEnvironment: Bool) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
@@ -86,8 +87,34 @@ import Testing
         #expect(try await replica.notes.storeMetadata().lastSyncedAt == Captures.base)
 
         _ = try await replica.sync.transitionAccount(
-            "synthetic-second", environment: .development, generation: signedIn)
+            switchEnvironment ? "synthetic-first" : "synthetic-second",
+            environment: switchEnvironment ? .production : .development, generation: signedIn)
         #expect(try await replica.notes.storeMetadata().lastSyncedAt == nil)
+    }
+
+    @Test func openToolReadsDeviceIDRotatedByTheApp() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make(), installIdentity: StoreInstallIdentity(id: UUID()))
+        defer { try? replica.db.close() }
+        try await replica.fetchReady()
+        let locations = replica.db.locations
+        let tool = try StoreDatabase.open(locations: locations, role: .tool)
+        defer { try? tool.close() }
+        let notes = NoteRepository(database: tool)
+        let original = try await notes.storeMetadata()
+        #expect(original.deviceID == replica.db.deviceID)
+        #expect(original.lastSyncedAt == Captures.base)
+        try replica.db.close()
+
+        let app = try StoreDatabase.open(
+            locations: locations, role: .app, installIdentity: StoreInstallIdentity(id: UUID()))
+        defer { try? app.close() }
+        #expect(app.didRotateDeviceID)
+        let rotated = try await notes.storeMetadata()
+        #expect(rotated.deviceID == app.deviceID)
+        #expect(rotated.deviceID != original.deviceID)
+        #expect(rotated.lastSyncedAt == nil)
     }
 
     @Test func replayKeepsCursorQueueAndProvenanceStable() async throws {

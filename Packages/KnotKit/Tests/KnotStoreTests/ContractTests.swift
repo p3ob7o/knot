@@ -45,6 +45,27 @@ private func check(_ name: String) async throws {
         folders.expectEveryStoreConsistent()
     }
 
+    @Test func placementForecastFollowsTheOpenCaptureForADifferentKind() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let clock = FakeClock(Captures.base)
+        let ids = SeededIDGenerator(seed: 98, clock: clock)
+        let database = try openStore(in: folders.make(), clock: clock, ids: ids)
+        defer { try? database.close() }
+        let notes = NoteRepository(database: database)
+        let captures = Captures(clock: clock, ids: ids, device: database.deviceID)
+        let draft = captures.draft("Synthetic draft", at: 0)
+        let receipt = try await notes.record(draft)
+        let request = AppendRequest(
+            startedAt: captures.at(1), placement: .newNote, source: .device(database.deviceID))
+        let forecast = try await notes.predictPlacementForecast(request, kind: .voice, surface: .app)
+        #expect(
+            forecast
+                == PlacementForecast(
+                    decision: .join(receipt.noteID, .openCaptureOnDevice), heldOpenByCapture: true))
+        #expect(try await notes.openCaptures().map(\.id) == [draft.id])
+    }
+
     @Test("checkpoint-from-inbox-older-than-stored-text-real", .tags(.named, .contract))
     func checkpointFromInboxOlderThanStoredTextReal() async throws { try await check("checkpoint") }
 
