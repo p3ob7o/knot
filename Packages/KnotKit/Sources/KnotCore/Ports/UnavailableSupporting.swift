@@ -168,3 +168,15 @@ public struct UnavailableFeatureGates: FeatureGates {
 
     public func isOpen(_ feature: Feature) -> Bool { false }
 }
+
+public struct UnavailableAppPresence: AppPresence {
+    public init() {}
+
+    public var isAppRunning: Bool { false }
+}
+
+public struct UnavailableSpeechReadinessProbe: SpeechReadinessProbe {
+    public init() {}
+
+    public func readiness() async -> TranscriberReadiness { .unavailable }
+}

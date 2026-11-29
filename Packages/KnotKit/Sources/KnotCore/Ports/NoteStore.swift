@@ -22,6 +22,10 @@ public protocol NoteStore: Sendable {
     /// The store's ID, its generation and its counter now.
     func cursor() async throws(KnotError) -> StoreCursor
 
+    /// The store's schema and device identity, plus when it last synced.
+    /// The default implementation answers `port_unavailable`.
+    func storeMetadata() async throws(KnotError) -> StoreMetadata
+
     /// A signal after each committed write, with the cursor it reached. Several writes may
     /// arrive as one signal, so a reader reads `changes(after:limit:)` from its last cursor.
     /// When the consumer goes away, its subscription ends; the store is not affected.
@@ -36,6 +40,11 @@ public protocol NoteStore: Sendable {
     /// that rule refuses comes back as `.refused`. It writes nothing.
     func predictPlacement(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface) async throws(KnotError)
         -> AppendDecision
+
+    /// The same read-only prediction, with the lifetime of the window it would join.
+    /// The default implementation answers `port_unavailable`.
+    func predictPlacementForecast(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+        async throws(KnotError) -> PlacementForecast
 
     /// Records a capture in one transaction: checks the captures open on this device (rule 15),
     /// applies the append rule, and writes the capture row and its segment, or its segments
@@ -189,6 +198,16 @@ public protocol NoteStore: Sendable {
     ///
     /// The default implementation answers `port_unavailable`.
     func recentlyDeleted() async throws(KnotError) -> [DeletedItem]
+
+    /// Matches a full ID or canonical ID suffix, case-insensitively, including soft-deleted
+    /// notes that still have a row. Invalid and unmatched queries return `.notFound`.
+    /// The default implementation answers `port_unavailable`.
+    func findNote(endingWith suffix: String) async throws(KnotError) -> IDMatch<NoteID>
+
+    /// As for `findNote(endingWith:)`, including soft-deleted segments and segments in
+    /// soft-deleted notes while their rows still exist.
+    /// The default implementation answers `port_unavailable`.
+    func findSegment(endingWith suffix: String) async throws(KnotError) -> IDMatch<SegmentID>
 
     /// The shown notes whose title or live segments hold every word of `query`, each as a
     /// whole word or the start of one, in the order of the stream. Query syntax is text.
@@ -361,6 +380,24 @@ public protocol NoteStore: Sendable {
 }
 
 extension NoteStore {
+    public func storeMetadata() async throws(KnotError) -> StoreMetadata {
+        throw KnotError.portUnavailable
+    }
+
+    public func predictPlacementForecast(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+        async throws(KnotError) -> PlacementForecast
+    {
+        throw KnotError.portUnavailable
+    }
+
+    public func findNote(endingWith suffix: String) async throws(KnotError) -> IDMatch<NoteID> {
+        throw KnotError.portUnavailable
+    }
+
+    public func findSegment(endingWith suffix: String) async throws(KnotError) -> IDMatch<SegmentID> {
+        throw KnotError.portUnavailable
+    }
+
     /// The default of an operation added after the second pull request.
     public func recentlyDeleted() async throws(KnotError) -> [DeletedItem] {
         throw KnotError.portUnavailable
