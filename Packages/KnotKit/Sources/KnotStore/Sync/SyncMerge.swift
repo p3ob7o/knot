@@ -57,7 +57,8 @@ extension SyncMerge {
                                 THEN sync_record.opaque_fields ELSE excluded.opaque_fields END,
                             opaque_fields_floor = CASE WHEN excluded.server_modified_at <= sync_record.opaque_fields_floor
                                 THEN sync_record.opaque_fields_floor ELSE excluded.opaque_fields_floor END,
-                            keep_local_at = NULL,
+                            keep_local_at = CASE WHEN sync_record.declined_delete_at >= excluded.server_modified_at
+                                THEN sync_record.keep_local_at END,
                             declined_delete_at = CASE WHEN sync_record.declined_delete_at >= excluded.server_modified_at
                                 THEN sync_record.declined_delete_at END,
                             server_modified_at = excluded.server_modified_at, held_live_digest = excluded.held_live_digest

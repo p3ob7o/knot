@@ -8,6 +8,54 @@ import Testing
 @testable import KnotStore
 
 extension SyncStoreTests {
+    @Test(arguments: [false, true])
+    func expiredConsentAllowsLaterDeletionInContinuingOrRestartedInventory(restart: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let sync = replica.sync
+        let generation = replica.generation
+        let first = try makeReviewPair(in: replica)
+        let second = try makeReviewPair(in: replica)
+        try await fetchKnownRecords(first + second, sync: sync, generation: generation)
+        try await fetchReviewDeletes([first[0], second[0]], in: replica, minute: 5)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await sync.question() == question)
+        try await sync.answer(question, .upload, generation: generation)
+
+        replica.captures.clock.advance(by: 30 * 86_400)
+        let firstSoft = try reviewSoftDelete(first[0], in: replica, minute: 3)
+        let secondSoft = try reviewSoftDelete(second[0], in: replica, minute: 3)
+        var fetch = try await sync.beginFetch(fullInventory: true, generation: generation)
+        _ = try await sync.applyFetchedBatch([firstSoft], fetch: fetch, generation: generation)
+        var records = [secondSoft, first[1], second[1]]
+        var deletions: [SyncRemoteDeletion] = []
+        let newFields = Data([77])
+        if restart {
+            fetch = try await sync.beginFetch(fullInventory: true, restartInventory: true, generation: generation)
+            let later = try reviewSoftDelete(first[0], in: replica, minute: 4)
+            records.append(
+                SyncFetchedRecord(
+                    value: later.value, systemFields: later.systemFields, opaqueFields: newFields,
+                    serverDate: later.serverDate))
+        } else {
+            deletions.append(SyncRemoteDeletion(key: first[0].value.key, serverDate: replica.captures.at(5)))
+        }
+        _ = try await sync.applyFetchedBatch(records, deletions: deletions, fetch: fetch, generation: generation)
+        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        #expect(try await sync.question() == question)
+        try await sync.answer(question, .upload, generation: generation)
+
+        let pending = try await reviewPending(in: replica, generation: generation)
+        let offered = try #require(pending.first { $0.key == first[0].value.key })
+        let value = try #require(offered.value)
+        #expect(value.deletedAt == nil)
+        #expect(offered.systemFields == (restart ? Data([4]) : nil))
+        #expect(offered.opaqueFields == (restart ? newFields : first[0].opaqueFields))
+        expectConsistent(replica.db)
+    }
+
     @Test func renewingConsentForAnOlderSoftDeleteRetainsTheLaterHardDeleteDate() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
