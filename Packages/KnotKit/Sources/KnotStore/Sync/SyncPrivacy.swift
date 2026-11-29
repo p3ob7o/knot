@@ -4,7 +4,7 @@ import KnotCore
 
 struct SyncPrivacy: Sendable {
     static let processInstallID = UUID()
-    private static let opaqueFieldsFormat = Data("Knot opaque fields v1\0".utf8)
+    static let opaqueFieldsFormat = Data("Knot opaque fields v1\0".utf8)
     private let accountKey: SymmetricKey
     private let archiveKey: SymmetricKey
     private let payloadKey: SymmetricKey

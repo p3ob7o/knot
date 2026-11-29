@@ -241,7 +241,11 @@ public final class StoreDatabase: Sendable {
         return try pool.write { db in
             guard var meta = try StoreMeta.fetch(db) else { throw KnotError.storeDamaged }
             let stored = try Data.fetchOne(db, sql: "SELECT install_fingerprint FROM store_meta WHERE singleton = 1")
-            if stored == fingerprint { return (meta, false) }
+            if stored == fingerprint {
+                let privacy = SyncPrivacy(installID: install, storeSecret: meta.secret)
+                try StoreTransaction.rekeyLegacyOpaqueFields(in: db, privacy: privacy)
+                return (meta, false)
+            }
             if stored != nil {
                 meta.deviceID = ids.make()
                 try SyncControl.resetForRestore(in: db)

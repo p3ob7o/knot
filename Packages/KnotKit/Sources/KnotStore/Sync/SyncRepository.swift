@@ -191,15 +191,25 @@ public struct SyncRepository: Sendable {
             guard control.question == question, answer == .upload, control.signedIn else { return }
             var fetched = false
             if case .largeDelete = question, let fetchID = control.fetchID, let zone = try control.activeZone() {
+                fetched = !SyncControl.requiresInventory(try control.state())
+                // A save can start afresh once sends are allowed. An outstanding
+                // unknownItem recovery still needs the old evidence for its required inventory.
+                let resetEvidence =
+                    fetched
+                    ? """
+                    , synced_digest = NULL, synced_text_digest = NULL, synced_deleted_at = NULL,
+                    synced_version = NULL, held_live_digest = NULL, server_modified_at = NULL,
+                    server_deleted_at = NULL, remote_deleted = 0
+                    """
+                    : ""
                 try tx.db.execute(
                     sql: """
-                        UPDATE sync_record SET system_fields = NULL
+                        UPDATE sync_record SET system_fields = NULL\(resetEvidence)
                         WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
                 try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
-                fetched = !SyncControl.requiresInventory(try control.state())
             }
             try control.clearFetch()
             try control.setQuestion(nil)

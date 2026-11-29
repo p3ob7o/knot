@@ -127,6 +127,179 @@ extension SyncStoreTests {
         try await expectKnownFieldsAfterReopen(records, in: reopened, zone: replacement, question: .restoredStore)
     }
 
+    @Test func keepingLocalAfterLargeDeletionProtectsMissingRecordsUntilTheyUpload() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let pairs = try (0..<2).map { index in
+            let noteID: NoteID = replica.captures.ids.make()
+            let values: [SyncValue] = [
+                .note(Note(id: noteID, createdAt: Captures.base)),
+                .segment(try replica.segment(in: noteID), assetUpload: nil),
+            ]
+            return values.map {
+                SyncFetchedRecord(
+                    value: $0, systemFields: Data([1]),
+                    opaqueFields: Data("Future \(index) \($0.key.kind.rawValue)".utf8), serverDate: Captures.base)
+            }
+        }
+        try await fetchKnownRecords(pairs.flatMap { $0 }, sync: replica.sync, generation: replica.generation)
+        try await fetchKnownRecords([], inventory: true, sync: replica.sync, generation: replica.generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+        let initialSend = try await replica.sync.beginSend(generation: replica.generation)
+        let initial = try await replica.pending(initialSend)
+        for record in pairs.flatMap({ $0 }) {
+            let offered = try #require(initial.first { $0.key == record.value.key })
+            #expect(offered.opaqueFields == record.opaqueFields)
+            #expect(offered.systemFields == nil)
+        }
+
+        let returned = pairs[0].map {
+            SyncFetchedRecord(
+                value: $0.value, systemFields: Data([2]), opaqueFields: $0.opaqueFields,
+                serverDate: replica.captures.at(1))
+        }
+        try await fetchKnownRecords(returned, inventory: true, sync: replica.sync, generation: replica.generation)
+        #expect(try await replica.sync.question() == nil)
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        let pending = try await replica.pending(send)
+        for record in pairs[1] {
+            let upload = try #require(pending.first { $0.key == record.value.key })
+            let value = try #require(upload.value)
+            #expect(value.deletedAt == nil)
+            #expect(upload.opaqueFields == record.opaqueFields)
+            #expect(upload.systemFields == nil)
+        }
+        expectConsistent(replica.db)
+    }
+
+    @Test(arguments: [false, true])
+    func returningToAnEarlierAccountKeepsTheNewestFields(previouslyDeleted: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let sync = replica.sync
+        let value = SyncValue.setting(.appendWindow, value: "10")
+        let old = SyncFetchedRecord(
+            value: value, systemFields: Data([1]), opaqueFields: Data([11]), serverDate: Captures.base)
+        try await fetchKnownRecords([old], sync: sync, generation: replica.generation)
+        if previouslyDeleted {
+            let fetch = try await sync.beginFetch(fullInventory: false, generation: replica.generation)
+            let deletion = SyncRemoteDeletion(key: value.key, serverDate: replica.captures.at(1))
+            _ = try await sync.applyFetchedBatch(
+                [], deletions: [deletion], fetch: fetch, generation: replica.generation)
+            _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+            #expect(
+                try await replica.db.pool.read { db in
+                    try Bool.fetchOne(
+                        db,
+                        sql: "SELECT remote_deleted FROM sync_record WHERE record_type = 'setting' AND record_id = ?",
+                        arguments: [value.key.id])
+                } == true)
+        }
+        let account = try await sync.transitionAccount(
+            "synthetic-second", environment: .development, generation: replica.generation)
+        let second = try await sync.observeZone(UUID(), generation: account)
+        try await sync.answer(.accountChanged, .upload, generation: second)
+        let newer = SyncFetchedRecord(
+            value: value, systemFields: Data([2]), opaqueFields: Data([22]), serverDate: replica.captures.at(2))
+        try await fetchKnownRecords([newer], sync: sync, generation: second)
+        if !previouslyDeleted {
+            // A development store from before the move could retain a copy in both scopes.
+            let previousZone = replica.zone.uuidString
+            let privacy = replica.db.syncPrivacy
+            try await replica.db.pool.write { db in
+                try db.execute(
+                    sql: "UPDATE sync_record SET opaque_fields = ? WHERE zone_identity = ? AND record_type = 'setting'",
+                    arguments: [try privacy.seal(old.opaqueFields), previousZone])
+            }
+        }
+
+        let returned = try await sync.transitionAccount(
+            "synthetic-first", environment: .development, generation: second)
+        #expect(try await sync.zoneIdentity(generation: returned) == replica.zone)
+        try await sync.answer(.accountChanged, .upload, generation: returned)
+        if previouslyDeleted {
+            #expect(
+                try await sync.read { control in
+                    guard let zone = try control.activeZone() else { throw KnotError.unexpected }
+                    return try Bool.fetchOne(
+                        control.db,
+                        sql: """
+                            SELECT remote_deleted = 0 AND synced_digest IS NULL AND server_modified_at IS NULL
+                                AND system_fields IS NULL AND held_live_digest IS NULL FROM sync_record
+                            WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                                AND record_type = 'setting' AND record_id = ?
+                            """, arguments: zone + [value.key.id])
+                } == true)
+        }
+        try await fetchKnownRecords([], inventory: true, sync: sync, generation: returned)
+        let send = try await sync.beginSend(generation: returned)
+        let pending = try await sync.nextPendingRecords(send: send, generation: returned) { _ in
+            .include(fieldBytes: 100)
+        }
+        let upload = try #require(pending.first { $0.key == value.key })
+        #expect(upload.value == value)
+        #expect(upload.opaqueFields == newer.opaqueFields)
+        #expect(upload.systemFields == (previouslyDeleted ? nil : old.systemFields))
+        expectConsistent(replica.db)
+    }
+
+    @Test func reopeningRekeysLegacyFieldsBeforeCopyingTheStore() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let identity = StoreInstallIdentity(id: UUID())
+        let replica = try await Replica(in: folders.make(), installIdentity: identity)
+        let record = SyncFetchedRecord(
+            value: .setting(.appendWindow, value: "10"), systemFields: Data([1]),
+            opaqueFields: Data("Synthetic legacy setting field".utf8), serverDate: Captures.base)
+        try await fetchKnownRecords([record], sync: replica.sync, generation: replica.generation)
+        let privacy = replica.db.syncPrivacy
+        try await replica.db.pool.write { db in
+            try db.execute(
+                sql: "UPDATE sync_record SET opaque_fields = ? WHERE record_type = 'setting' AND record_id = ?",
+                arguments: [try privacy.seal(record.opaqueFields), record.value.key.id])
+        }
+        try replica.db.close()
+
+        let original = try StoreDatabase.open(locations: replica.db.locations, role: .app, installIdentity: identity)
+        defer { try? original.close() }
+        let copy = folders.make().appending(path: "synthetic.sqlite")
+        try original.writeCopy(to: copy)
+        let locations = StoreLocations.testing(root: folders.make())
+        _ = try StoreCopies.restore(copy, at: locations)
+        let restored = try StoreDatabase.open(
+            locations: locations, role: .app, installIdentity: StoreInstallIdentity(id: UUID()))
+        defer { try? restored.close() }
+        let sync = SyncRepository(notes: NoteRepository(database: restored))
+        let account = try await sync.transitionAccount(
+            "synthetic-first", environment: .development, generation: sync.beginRun())
+        let generation = try await sync.observeZone(replica.zone, generation: account)
+        #expect(try await sync.question() == .restoredStore)
+        try await sync.answer(.restoredStore, .upload, generation: generation)
+        try await fetchKnownRecords([], inventory: true, sync: sync, generation: generation)
+        let send = try await sync.beginSend(generation: generation)
+        let pending = try await sync.nextPendingRecords(send: send, generation: generation) { _ in
+            .include(fieldBytes: 100)
+        }
+        let upload = try #require(pending.first { $0.key == record.value.key })
+        #expect(upload.opaqueFields == record.opaqueFields)
+        #expect(upload.systemFields == nil)
+        expectConsistent(restored)
+    }
+
+    private func fetchKnownRecords(
+        _ records: [SyncFetchedRecord], inventory: Bool = false, sync: SyncRepository, generation: SyncGeneration
+    ) async throws {
+        let fetch = try await sync.beginFetch(fullInventory: inventory, generation: generation)
+        _ = try await sync.applyFetchedBatch(records, fetch: fetch, generation: generation)
+        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+    }
+
     private func fetchKnownFields(in replica: Replica) async throws -> [SyncFetchedRecord] {
         let id: NoteID = replica.captures.ids.make()
         let values: [SyncValue] = [
@@ -140,9 +313,7 @@ extension SyncStoreTests {
                 opaqueFields: Data("Synthetic future \($0.key.kind.rawValue) field payload with value 42".utf8),
                 serverDate: Captures.base)
         }
-        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
-        _ = try await replica.sync.applyFetchedBatch(records, fetch: fetch, generation: replica.generation)
-        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        try await fetchKnownRecords(records, sync: replica.sync, generation: replica.generation)
         #expect(try await replica.sync.diagnostics().synced == records.count)
         return records
     }
