@@ -13,6 +13,7 @@ import Synchronization
 public final class NoteRepository: NoteStore {
     public let database: StoreDatabase
     private let signals = ChangeSignals()
+    private let notifier: (any ProcessNotifier)?
     private let log = KnotLog(.store)
     private let seams = Mutex(Seams())
 
@@ -22,8 +23,9 @@ public final class NoteRepository: NoteStore {
         var failures: [KnotError] = []
     }
 
-    public init(database: StoreDatabase) {
+    public init(database: StoreDatabase, notifier: (any ProcessNotifier)? = nil) {
         self.database = database
+        self.notifier = notifier
     }
 
     // MARK: Seams for the tracer and the soak
@@ -63,7 +65,7 @@ public final class NoteRepository: NoteStore {
     }
 
     /// Runs `body` as one write transaction, and signals the new cursor when the counter moved.
-    private func write<Value: Sendable>(
+    func write<Value: Sendable>(
         _ body: @escaping @Sendable (StoreTransaction) throws -> Completion<Value>
     ) async throws(KnotError) -> Value {
         let store = database
@@ -104,13 +106,16 @@ public final class NoteRepository: NoteStore {
         } catch {
             throw StoreErrors.knotError(error)
         }
-        if let reached { signals.send(cursor(reached)) }
+        if let reached {
+            signals.send(cursor(reached))
+            notifier?.postStoreChanged()
+        }
         return try result.get()
     }
 
     /// Runs `body` on a reader connection, in one read transaction. Only a read that answers
     /// with the counter loads it.
-    private func read<Value: Sendable>(
+    func read<Value: Sendable>(
         counter: Bool = false, _ body: @escaping @Sendable (StoreTransaction) throws -> Value
     ) async throws(KnotError) -> Value {
         let store = database
@@ -132,7 +137,58 @@ public final class NoteRepository: NoteStore {
         try await read(counter: true) { tx in tx.cursor(tx.counter) }
     }
 
-    public func changeSignals() -> AsyncStream<StoreCursor> { signals.subscribe() }
+    public func changeSignals() -> AsyncStream<StoreCursor> {
+        #if os(macOS)
+            if let notifier { return observingProcesses(notifier) }
+        #endif
+        return signals.subscribe()
+    }
+
+    #if os(macOS)
+        private func observingProcesses(_ notifier: any ProcessNotifier) -> AsyncStream<StoreCursor> {
+            let (stream, continuation) = AsyncStream.makeStream(
+                of: StoreCursor.self, bufferingPolicy: .bufferingNewest(1))
+            let notices = notifier.storeChanges()
+            let local = signals.subscribe()
+            let initial = try? database.pool.read { db in
+                try Int64.fetchOne(db, sql: "SELECT counter FROM store_meta WHERE singleton = 1")
+            }
+            let last = Mutex<Int64?>(initial)
+            let refresh: @Sendable () async -> Void = { [self] in
+                guard let next = try? await cursor() else { return }
+                last.withLock {
+                    let previous = $0
+                    $0 = max(previous ?? next.counter, next.counter)
+                    if let previous, previous < next.counter { continuation.yield(next) }
+                }
+            }
+            let task = Task {
+                await refresh()
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        for await _ in notices { await refresh() }
+                    }
+                    group.addTask {
+                        for await _ in local { await refresh() }
+                    }
+                    group.addTask {
+                        let events = NotificationCenter.default.notifications(
+                            named: Notification.Name("NSApplicationDidBecomeActiveNotification"))
+                        for await _ in events { await refresh() }
+                    }
+                    group.addTask {
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                            await refresh()
+                        }
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+            return stream
+        }
+    #endif
 
     // MARK: Captures
 
@@ -398,12 +454,14 @@ public final class NoteRepository: NoteStore {
                 guard note.deletedAt != nil else { return .rollback(tx.cursor(tx.counter)) }
                 note.deletedAt = nil
                 try tx.put(note)
+                try tx.clearServerDelete(SyncRecordKey(.note, id.description))
                 noteID = id
             case .segment(let id):
                 guard var segment = try tx.segment(id) else { throw KnotError.notFound.with(.init(segmentID: id)) }
                 guard segment.deletedAt != nil else { return .rollback(tx.cursor(tx.counter)) }
                 segment.deletedAt = nil
                 try tx.put(segment)
+                try tx.clearServerDelete(SyncRecordKey(.segment, id.description))
                 noteID = segment.noteID
             case .replacedText(let id):
                 guard var segment = try tx.segment(id), segment.deletedAt == nil,
@@ -632,6 +690,19 @@ public final class NoteRepository: NoteStore {
     public func appendTranscript(_ run: TranscriptionRun, to segmentID: SegmentID, job jobID: JobID)
         async throws(KnotError) -> SegmentRead
     {
+        try await appendTranscript(run, to: segmentID, job: jobID, execution: nil)
+    }
+
+    /// Supply the running job snapshot returned by the store when ownership can change.
+    public func appendTranscript(_ run: TranscriptionRun, to segmentID: SegmentID, execution: Job)
+        async throws(KnotError) -> SegmentRead
+    {
+        try await appendTranscript(run, to: segmentID, job: execution.id, execution: execution)
+    }
+
+    private func appendTranscript(_ run: TranscriptionRun, to segmentID: SegmentID, job jobID: JobID, execution: Job?)
+        async throws(KnotError) -> SegmentRead
+    {
         try await write { tx in
             guard var segment = try tx.segment(segmentID) else {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
@@ -640,6 +711,11 @@ public final class NoteRepository: NoteStore {
                 job.kind == .transcribe
             else { throw KnotError.notFound.with(.init(segmentID: segmentID, jobID: jobID)) }
             try tx.refuseIfOpen(segmentID)
+            guard try tx.jobGeneration(jobID) == segment.ownerGeneration,
+                try tx.mayApplyProcessing(segment, kind: .transcribe, execution: execution, jobID: jobID)
+            else {
+                throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: jobID))
+            }
             // A run that does not move on would add its words at every retry.
             if let resumeAt = run.resumeAt, resumeAt <= run.startsAt {
                 throw KnotError.illegalTransition.with(.init(segmentID: segmentID, jobID: jobID))
@@ -673,11 +749,27 @@ public final class NoteRepository: NoteStore {
     public func applyCleanup(_ result: CleanupResult, to segmentID: SegmentID) async throws(KnotError)
         -> CleanupApplied
     {
+        try await applyCleanup(result, to: segmentID, execution: nil)
+    }
+
+    /// Supply the running job snapshot returned by the store when ownership can change.
+    public func applyCleanup(_ result: CleanupResult, to segmentID: SegmentID, execution: Job)
+        async throws(KnotError) -> CleanupApplied
+    {
+        try await applyCleanup(result, to: segmentID, execution: Optional(execution))
+    }
+
+    private func applyCleanup(_ result: CleanupResult, to segmentID: SegmentID, execution: Job?)
+        async throws(KnotError) -> CleanupApplied
+    {
         try await write { tx in
             guard var segment = try tx.segment(segmentID), var note = try tx.note(segment.noteID) else {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
             }
             try tx.refuseIfOpen(segmentID)
+            guard try tx.mayApplyProcessing(segment, kind: .clean, execution: execution) else {
+                throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: execution?.id))
+            }
             var textReplaced = false
             if case .cleaned(let body) = result.outcome, TextPrecedence.mayReplace(segment.textOrigin, with: .cleaned) {
                 try segment.replaceText(body, origin: .cleaned)
@@ -714,12 +806,28 @@ public final class NoteRepository: NoteStore {
     public func applyRecognition(_ recognition: InkRecognition, to segmentID: SegmentID) async throws(KnotError)
         -> SegmentRead
     {
+        try await applyRecognition(recognition, to: segmentID, execution: nil)
+    }
+
+    /// Supply the running job snapshot returned by the store when ownership can change.
+    public func applyRecognition(_ recognition: InkRecognition, to segmentID: SegmentID, execution: Job)
+        async throws(KnotError) -> SegmentRead
+    {
+        try await applyRecognition(recognition, to: segmentID, execution: Optional(execution))
+    }
+
+    private func applyRecognition(_ recognition: InkRecognition, to segmentID: SegmentID, execution: Job?)
+        async throws(KnotError) -> SegmentRead
+    {
         try await write { tx in
             guard var segment = try tx.segment(segmentID) else {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
             }
             guard segment.kind == .ink else { throw KnotError.illegalTransition.with(.init(segmentID: segmentID)) }
             try tx.refuseIfOpen(segmentID)
+            guard try tx.mayApplyProcessing(segment, kind: .recognise, execution: execution) else {
+                throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: execution?.id))
+            }
             let before = segment
             // A person's text stays; the recognised text replaces only recognised text.
             if TextPrecedence.mayReplace(segment.textOrigin, with: .recognised) {
@@ -740,13 +848,26 @@ public final class NoteRepository: NoteStore {
     @discardableResult
     public func saveJob(_ job: Job) async throws(KnotError) -> Job {
         try await write { tx in
-            guard try tx.exists(job.segmentID) else {
+            guard let segment = try tx.segment(job.segmentID) else {
                 throw KnotError.notFound.with(.init(segmentID: job.segmentID, jobID: job.id))
+            }
+            if let owner = segment.processingOwner, owner != tx.store.deviceID {
+                throw KnotError.revisionStale.with(.init(segmentID: job.segmentID, jobID: job.id))
             }
             var saved = job
             var wasFailed = false
             if let stored = try tx.job(job.id) {
                 let context = ErrorContext(segmentID: job.segmentID, jobID: job.id)
+                guard stored.segmentID == job.segmentID, stored.kind == job.kind else {
+                    throw KnotError.revisionStale.with(context)
+                }
+                if try tx.jobGeneration(job.id) != segment.ownerGeneration {
+                    guard job.revision == 0, job.state == .queued else { throw KnotError.revisionStale.with(context) }
+                    saved.revision = stored.revision + 1
+                    try tx.db.execute(sql: "DELETE FROM job WHERE id = ?", arguments: [job.id.description])
+                    try tx.put(saved)
+                    return .commit(saved)
+                }
                 guard job.revision == stored.revision else { throw KnotError.revisionStale.with(context) }
                 if stored.state == .done, job.state != .done { throw KnotError.illegalTransition.with(context) }
                 var retried = false
@@ -770,9 +891,10 @@ public final class NoteRepository: NoteStore {
             let rows: [Row]
             if let segment {
                 rows = try Row.fetchAll(
-                    tx.db, sql: "SELECT * FROM job WHERE segment_id = ? ORDER BY id", arguments: [segment.description])
+                    tx.db, sql: "SELECT * FROM job WHERE segment_id = ? AND owner_generation >= 0 ORDER BY id",
+                    arguments: [segment.description])
             } else {
-                rows = try Row.fetchAll(tx.db, sql: "SELECT * FROM job ORDER BY id")
+                rows = try Row.fetchAll(tx.db, sql: "SELECT * FROM job WHERE owner_generation >= 0 ORDER BY id")
             }
             return try rows.map(JobRows.decode)
         }

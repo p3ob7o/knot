@@ -337,6 +337,42 @@ final class StoreTransaction {
 
     func put(_ job: Job) throws { try JobRows.upsert(job, in: db) }
 
+    func jobGeneration(_ id: JobID) throws -> Int? {
+        try Int.fetchOne(db, sql: "SELECT owner_generation FROM job WHERE id = ?", arguments: [id.description])
+    }
+
+    /// Keep the last revision for deterministic job IDs. A fresh enqueue replaces the
+    /// retired row and advances its revision so old worker snapshots remain invalid.
+    func supersedeJobs(for segment: Segment) throws {
+        try db.execute(
+            sql: """
+                UPDATE job SET state = 'done', revision = revision + 1, owner_generation = -1
+                WHERE segment_id = ? AND owner_generation >= 0
+                """, arguments: [segment.id.description])
+    }
+
+    func mayApplyProcessing(_ segment: Segment, kind: JobKind, execution: Job?, jobID: JobID? = nil) throws -> Bool {
+        if let owner = segment.processingOwner, owner != store.deviceID { return false }
+        guard let execution else {
+            if segment.ownerGeneration == 0 { return true }
+            // The NoteStore port has no revision parameter. It can only check the active
+            // local job; callers holding a snapshot can additionally fence its revision.
+            let scope = jobID == nil ? "" : "AND id = ?"
+            let arguments: StatementArguments = [segment.id.description, kind.rawValue, segment.ownerGeneration]
+            return try Bool.fetchOne(
+                db,
+                sql: """
+                    SELECT EXISTS (SELECT 1 FROM job WHERE segment_id = ? AND kind = ?
+                        AND owner_generation = ? AND state = 'running' \(scope))
+                    """, arguments: arguments + StatementArguments(jobID.map { [$0.description] } ?? [])) ?? false
+        }
+        guard execution.segmentID == segment.id, execution.kind == kind,
+            let current = try job(execution.id), current.segmentID == segment.id,
+            current.kind == kind, current.state == .running, current.revision == execution.revision
+        else { return false }
+        return try jobGeneration(current.id) == segment.ownerGeneration
+    }
+
     // MARK: History
 
     /// A move of a segment, kept under the capture's first piece for 30 days.

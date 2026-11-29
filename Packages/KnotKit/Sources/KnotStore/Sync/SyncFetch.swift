@@ -1,0 +1,397 @@
+import Foundation
+import GRDB
+import KnotCore
+
+extension SyncRepository {
+    /// Reuses durable staging after interruption. When the adapter starts a fresh full
+    /// inventory from the beginning, it must also restart the seen set.
+    public func beginFetch(
+        fullInventory: Bool, restartInventory: Bool = false, generation: SyncGeneration
+    ) async throws(KnotError) -> UUID {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard try control.activeZone() != nil, control.question == nil else { throw KnotError.cancelled }
+            try control.clearSend()
+            try tx.db.execute(sql: "UPDATE sync_control SET fetch_ready = 0 WHERE singleton = 1")
+            if let existing = control.fetchID, let id = UUID(uuidString: existing) {
+                if fullInventory && (restartInventory || !control.inventory) {
+                    try tx.db.execute(sql: "DELETE FROM sync_seen WHERE fetch_id = ?", arguments: [existing])
+                    try tx.db.execute(sql: "UPDATE sync_control SET inventory = 1 WHERE singleton = 1")
+                }
+                return id
+            }
+            let id = UUID()
+            try tx.db.execute(
+                sql: "UPDATE sync_control SET fetch_id = ?, inventory = ? WHERE singleton = 1",
+                arguments: [id.uuidString, fullInventory])
+            return id
+        }
+    }
+
+    public func applyFetchedBatch(
+        _ records: [SyncFetchedRecord], deletions: [SyncRemoteDeletion] = [], fetch: UUID,
+        generation: SyncGeneration
+    ) async throws(KnotError) -> Set<SyncRecordKey> {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard control.fetchID == fetch.uuidString, control.question == nil,
+                let zone = try control.activeZone(), let partition = control.partition
+            else { throw KnotError.cancelled }
+            return try tx.store.syncTriggers.duringApply {
+                var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
+                for record in records {
+                    try tx.observeServerDate(record.serverDate, partition: partition)
+                    if control.inventory { try merge.see(record.value.key) }
+                    try merge.apply(record)
+                }
+                for deletion in deletions {
+                    try tx.observeServerDate(deletion.serverDate, partition: partition)
+                    guard try !merge.hasNewerSave(deletion.key, than: deletion.serverDate) else { continue }
+                    try merge.hold(deletion.key, at: deletion.serverDate, serverDate: deletion.serverDate, hard: true)
+                }
+                if merge.settingsChanged {
+                    let synced = try StoreSettings.synced(in: tx.db)
+                    let updates = tx.store.syncSettings
+                    tx.db.afterNextTransaction { _ in updates.publish(synced) }
+                }
+                return try merge.finish()
+            }
+        }
+    }
+
+    /// A partial fetch cannot delete or orphan anything. The next successful fetch can
+    /// settle staging left by earlier batches and earlier launches.
+    public func settleFetch(
+        _ fetch: UUID, everyZoneSucceeded: Bool, largeDeleteShare: Double = 0.1, generation: SyncGeneration
+    ) async throws(KnotError) -> Set<SyncRecordKey> {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard control.fetchID == fetch.uuidString, control.question == nil,
+                let zone = try control.activeZone(), let partition = control.partition
+            else { throw KnotError.cancelled }
+            guard everyZoneSucceeded else { return [] }
+            guard (0...1).contains(largeDeleteShare) else { throw KnotError.unexpected }
+            return try tx.store.syncTriggers.duringApply {
+                var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
+                if control.inventory, let newest: Double = try control.state()?["newest_server_date"] {
+                    try merge.holdMissingInventory(at: Date(stored: newest))
+                }
+                let counts = try merge.deletionCounts()
+                if counts.deleted > 1, Double(counts.deleted) > Double(counts.total) * largeDeleteShare {
+                    try control.setQuestion(.largeDelete(notes: counts.deleted, ofTotal: counts.total))
+                    return []
+                }
+
+                try merge.applyHeldDeletions()
+                try merge.settleOrphans()
+                try control.clearFetch()
+                try tx.db.execute(sql: "UPDATE sync_control SET fetch_ready = 1 WHERE singleton = 1")
+                try tx.db.execute(
+                    sql: "UPDATE sync_state SET last_sync_at = ? WHERE account_digest = ? AND environment = ?",
+                    arguments: [tx.now().stored] + partition)
+                return try merge.finish()
+            }
+        }
+    }
+}
+
+struct SyncMerge {
+    let tx: StoreTransaction
+    let zone: StatementArguments
+    let fetchID: String
+    var queued: Set<SyncRecordKey> = []
+    var touched: Set<NoteID> = []
+    var settingsChanged = false
+
+    var db: Database { tx.db }
+
+    mutating func finish() throws -> Set<SyncRecordKey> {
+        for id in touched.sorted() { try tx.touch(id, counter: tx.nextCounter(), at: tx.now()) }
+        for key in queued.sorted(by: { ($0.kind.rawValue, $0.id) < ($1.kind.rawValue, $1.id) }) {
+            try tx.enqueue(key)
+        }
+        return queued
+    }
+
+    func see(_ key: SyncRecordKey) throws {
+        try db.execute(
+            sql: "INSERT OR IGNORE INTO sync_seen VALUES (?, ?, ?)",
+            arguments: [fetchID, key.kind.rawValue, key.id])
+    }
+
+    func hold(
+        _ key: SyncRecordKey, at date: Date, serverDate: Date, hard: Bool, softRecord: Data? = nil
+    ) throws {
+        try db.execute(
+            sql: """
+                INSERT INTO sync_held VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (fetch_id, record_type, record_id) DO UPDATE SET
+                    deleted_at = MIN(deleted_at, excluded.deleted_at),
+                    server_date = MAX(server_date, excluded.server_date),
+                    hard = MAX(hard, excluded.hard),
+                    soft_record = CASE WHEN excluded.server_date >= server_date
+                        THEN excluded.soft_record ELSE soft_record END
+                """, arguments: [fetchID, key.kind.rawValue, key.id, date.stored, serverDate.stored, hard, softRecord])
+    }
+
+    func holdMissingInventory(at date: Date) throws {
+        let missing = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT r.record_type, r.record_id, COALESCE(r.held_live_digest, r.synced_digest) AS prior_digest
+                FROM sync_record AS r
+                WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
+                    AND r.record_type IN ('note', 'segment')
+                    AND (r.held_live_digest IS NOT NULL OR (r.remote_deleted = 0 AND r.synced_digest IS NOT NULL))
+                    AND NOT EXISTS (SELECT 1 FROM sync_seen AS s WHERE s.fetch_id = ?
+                        AND s.record_type = r.record_type AND s.record_id = r.record_id)
+                """, arguments: zone + [fetchID])
+        for row in missing {
+            guard let kind = SyncRecordKind(rawValue: row["record_type"]) else { throw KnotError.storeDamaged }
+            let key = SyncRecordKey(kind, row["record_id"])
+            let prior: Data = row["prior_digest"]
+            if try tx.queuedVersion(key) != nil, try tx.syncValue(key)?.digest() != prior {
+                guard kind == .note, try hasUnsentChild(Stored.id(key.id)) else { continue }
+            }
+            try db.execute(
+                sql: """
+                    INSERT INTO sync_held (fetch_id, record_type, record_id, deleted_at, server_date, hard)
+                    VALUES (?, ?, ?, ?, ?, 1)
+                    ON CONFLICT (fetch_id, record_type, record_id) DO UPDATE SET hard = 1, soft_record = NULL
+                    WHERE sync_held.hard = 0
+                    """, arguments: [fetchID, key.kind.rawValue, key.id, date.stored, date.stored])
+        }
+    }
+
+    func hasUnsentChild(_ note: NoteID) throws -> Bool {
+        for segment in try tx.segments(inNote: note) {
+            if segment.state.isCapturing { return true }
+            if try hasUnsentEdit(SyncRecordKey(.segment, segment.id.description)) { return true }
+        }
+        return false
+    }
+
+    func hasUnsentEdit(_ key: SyncRecordKey) throws -> Bool {
+        guard try tx.queuedVersion(key) != nil else { return false }
+        let prior: Data? = try tx.evidence(key, zone: zone)?["synced_digest"]
+        return try tx.syncValue(key)?.digest() != prior
+    }
+
+    func hasNewerSave(_ key: SyncRecordKey, than date: Date) throws -> Bool {
+        let known: Double? = try tx.evidence(key, zone: zone)?["server_modified_at"]
+        if let known, known > date.stored { return true }
+        guard key.kind == .segment else { return false }
+        return try Bool.fetchOne(
+            db,
+            sql: """
+                SELECT EXISTS (SELECT 1 FROM sync_orphan WHERE account_digest = ? AND environment = ?
+                    AND zone_identity = ? AND record_id = ? AND server_date > ?)
+                """, arguments: zone + [key.id, date.stored]) ?? false
+    }
+
+    func deletionCounts() throws -> (deleted: Int, total: Int) {
+        let deleted =
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT COUNT(*) FROM sync_held AS h JOIN note AS n ON n.id = h.record_id
+                    WHERE h.fetch_id = ? AND h.record_type = 'note' AND n.deleted_at IS NULL
+                        AND EXISTS (SELECT 1 FROM segment WHERE note_id = n.id AND deleted_at IS NULL)
+                    """, arguments: [fetchID]) ?? 0
+        guard deleted > 1 else { return (deleted, 0) }
+        let total =
+            try Int.fetchOne(
+                db,
+                sql: """
+                    SELECT COUNT(*) FROM note INDEXED BY note_stream WHERE deleted_at IS NULL AND EXISTS (
+                        SELECT 1 FROM segment WHERE note_id = note.id AND deleted_at IS NULL)
+                    """) ?? 0
+        return (deleted, total)
+    }
+
+    func supersedeHeld(_ key: SyncRecordKey, with serverDate: Date) throws {
+        try db.execute(
+            sql: """
+                DELETE FROM sync_held WHERE fetch_id = ? AND record_type = ? AND record_id = ? AND server_date < ?
+                """, arguments: [fetchID, key.kind.rawValue, key.id, serverDate.stored])
+    }
+
+    mutating func applyHeldDeletions() throws {
+        let rows = try Row.fetchAll(
+            db, sql: "SELECT * FROM sync_held WHERE fetch_id = ? ORDER BY record_type, record_id", arguments: [fetchID])
+        var relocate: [(NoteID, Date, Bool)] = []
+        for row in rows {
+            guard let kind = SyncRecordKind(rawValue: row["record_type"]) else { throw KnotError.storeDamaged }
+            let key = SyncRecordKey(kind, row["record_id"])
+            let date = Date(stored: row["deleted_at"])
+            let serverDate = Date(stored: row["server_date"])
+            let hard: Bool = row["hard"]
+            guard try !hasNewerSave(key, than: serverDate) else { continue }
+            if hard, kind != .note, try hasUnsentEdit(key) { continue }
+            if !hard, try tx.isPurged(key) { continue }
+            let softRecord: SyncFetchedRecord?
+            if !hard, let payload = try tx.store.syncPrivacy.open(row["soft_record"]) {
+                softRecord = try JSONDecoder().decode(SyncFetchedRecord.self, from: payload)
+            } else {
+                softRecord = nil
+            }
+            var localDeletedAt: Date?
+            switch kind {
+            case .note:
+                if let softRecord, case .note(let incoming) = softRecord.value {
+                    let evidence = try tx.evidence(key, zone: zone)
+                    let merged = try applyNote(incoming, syncedDeletedAt: Stored.date(evidence?["synced_deleted_at"]))
+                    if try SyncValue.note(merged).digest() != softRecord.value.digest() { queued.insert(key) }
+                }
+                if var note = try tx.note(Stored.id(key.id)) {
+                    if note.deletedAt == nil || date < (note.deletedAt ?? date) {
+                        note.deletedAt = date
+                        try tx.put(note)
+                        touched.insert(note.id)
+                    }
+                    localDeletedAt = note.deletedAt
+                    relocate.append((note.id, note.deletedAt ?? date, hard))
+                }
+            case .segment:
+                if var segment = try tx.segment(Stored.id(key.id)), !segment.state.isCapturing {
+                    if segment.deletedAt == nil || date < (segment.deletedAt ?? date) {
+                        segment.deletedAt = date
+                        try tx.put(segment)
+                        touched.insert(segment.noteID)
+                    }
+                    localDeletedAt = segment.deletedAt
+                }
+                try db.execute(
+                    sql: """
+                        DELETE FROM sync_orphan WHERE account_digest = ? AND environment = ?
+                            AND zone_identity = ? AND record_id = ? AND server_date <= ?
+                        """, arguments: zone + [key.id, serverDate.stored])
+            case .asset, .setting: break
+            }
+            if hard {
+                try tx.storeEvidence(key, zone: zone, serverDate: serverDate)
+            } else if let softRecord {
+                try storeEvidence(softRecord, key: key, digest: softRecord.value.digest())
+            }
+            if let localDeletedAt {
+                try tx.markServerDelete(key, at: localDeletedAt, serverDate: serverDate, zone: zone)
+            }
+        }
+        // Make every deletion visible to the resolver before following a successor chain.
+        for (id, date, hard) in relocate {
+            for segment in try tx.segments(inNote: id) where segment.conflictOf == nil && segment.deletedAt == nil {
+                let pending = hard ? try hasUnsentEdit(SyncRecordKey(.segment, segment.id.description)) : false
+                let preserve = segment.state.isCapturing || pending
+                guard preserve || (!hard && segment.startedAt > date) else { continue }
+                if let target = try destination(for: segment, settleMissing: true, forceSuccessor: preserve) {
+                    try move(segment, to: target)
+                }
+            }
+        }
+    }
+
+    mutating func settleOrphans(parent: NoteID? = nil) throws {
+        let rows: [Row]
+        if let parent {
+            rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT payload FROM sync_orphan INDEXED BY sync_orphan_parent
+                    WHERE account_digest = ? AND environment = ? AND zone_identity = ? AND note_id = ?
+                    ORDER BY record_id
+                    """, arguments: zone + [parent.description])
+        } else {
+            rows = try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT payload FROM sync_orphan
+                    WHERE account_digest = ? AND environment = ? AND zone_identity = ? ORDER BY record_id
+                    """, arguments: zone)
+        }
+        for row in rows {
+            guard let payload = try tx.store.syncPrivacy.open(row["payload"]) else { throw KnotError.storeDamaged }
+            var stage = try JSONDecoder().decode(StagedSegment.self, from: payload)
+            guard case .segment(_, let upload) = stage.server.value else { throw KnotError.storeDamaged }
+            let key = SyncRecordKey(.segment, stage.segment.id.description)
+            if try tx.isPurged(key) {
+                try removeOrphan(stage.segment.id)
+                continue
+            }
+            let local = try tx.segment(stage.segment.id)
+            if let merged = try applySegment(&stage, local: local, upload: upload, settleMissing: parent == nil),
+                try merged.digest() != stage.server.value.digest()
+            {
+                queued.insert(merged.key)
+            }
+        }
+    }
+
+    mutating func destination(
+        for segment: Segment, settleMissing: Bool, forceSuccessor: Bool = false
+    ) throws -> NoteID? {
+        var id = forceSuccessor ? NoteID.successor(ofDeleted: segment.noteID) : segment.noteID
+        while true {
+            let parentKey = SyncRecordKey(.note, id.description)
+            let local = try tx.note(id)
+            if let local, local.deletedAt == nil { return id }
+            if let removed: Bool = try tx.evidence(parentKey, zone: zone)?["remote_deleted"], removed {
+                id = .successor(ofDeleted: id)
+                continue
+            }
+            if let note = local {
+                if let deleted = note.deletedAt, id != segment.noteID || segment.startedAt > deleted {
+                    id = .successor(ofDeleted: id)
+                    continue
+                }
+                return id
+            }
+            if try tx.isPurged(parentKey) || (id == segment.noteID && settleMissing) {
+                id = .successor(ofDeleted: id)
+                continue
+            }
+            guard id != segment.noteID else { return nil }
+            try tx.put(Note(id: id, createdAt: segment.startedAt, lastCaptureEndedAt: segment.latestTime))
+            if !segment.state.isCapturing { queued.insert(SyncRecordKey(.note, id.description)) }
+            return id
+        }
+    }
+
+    mutating func move(_ segment: Segment, to target: NoteID) throws {
+        guard segment.noteID != target else { return }
+        var moved = segment
+        moved.noteID = target
+        guard moved.noteGeneration < Int.max else { throw KnotError.unexpected }
+        moved.noteGeneration += 1
+        try tx.put(moved)
+        try carryCopies(of: moved)
+        if let captureID = try tx.owner(of: segment.id), var capture = try tx.captureRow(captureID),
+            capture.capture.outcome == .open
+        {
+            capture.receiptNote = target
+            try tx.put(capture)
+        }
+        try dropInvalidTitle(in: segment.noteID)
+        if !moved.state.isCapturing {
+            queued.insert(SyncRecordKey(.note, target.description))
+            queued.insert(SyncRecordKey(.segment, segment.id.description))
+        }
+        touched.formUnion([segment.noteID, target])
+    }
+
+    mutating func carryCopies(of lead: Segment) throws {
+        for id in try conflictCopies(of: lead.id) {
+            guard var copy = try tx.segment(Stored.id(id)),
+                copy.noteID != lead.noteID || copy.noteGeneration != lead.noteGeneration
+            else { continue }
+            touched.insert(copy.noteID)
+            copy.noteID = lead.noteID
+            copy.noteGeneration = lead.noteGeneration
+            try tx.put(copy)
+            queued.insert(SyncRecordKey(.segment, id))
+        }
+    }
+
+    func conflictCopies(of segment: SegmentID) throws -> [String] {
+        try String.fetchAll(db, sql: "SELECT id FROM segment WHERE conflict_of = ?", arguments: [segment.description])
+    }
+}

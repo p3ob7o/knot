@@ -50,6 +50,39 @@ extension StoreDatabase {
                     code: "foreign_key",
                     ids: [(row[0] as DatabaseValue).description, (row[1] as DatabaseValue).description]))
         }
+        // An old snapshot has no sync tables. Current checks report only category and counts,
+        // never an account identifier, an opaque payload or an engine token.
+        if try db.tableExists("sync_control") {
+            try report(
+                "sync_control_missing",
+                "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM sync_control WHERE singleton = 1)")
+            try report(
+                "sync_control_invalid",
+                """
+                SELECT singleton FROM sync_control WHERE singleton = 1 AND (
+                    (signed_in = 1 AND (account_digest IS NULL OR environment IS NULL))
+                    OR (account_digest IS NOT NULL AND length(account_digest) != 64)
+                    OR (question IN ('large_delete', 'record_too_large') AND delete_count IS NULL)
+                    OR (question = 'large_delete' AND delete_total IS NULL))
+                """)
+            try report(
+                "sync_queue_version",
+                """
+                SELECT c.record_type, c.record_id FROM change_log AS c
+                JOIN sync_control AS s ON s.singleton = 1
+                WHERE c.version < 0 OR c.version > s.next_version
+                """)
+            for table in ["sync_seen", "sync_held", "sync_handed_out"] {
+                let scope = table == "sync_handed_out" ? "send_id" : "fetch_id"
+                try report(
+                    "sync_staging_outside_operation",
+                    """
+                    SELECT '\(table)' WHERE EXISTS (
+                        SELECT 1 FROM \(table) AS staged JOIN sync_control AS control ON control.singleton = 1
+                        WHERE staged.\(scope) IS NOT control.\(scope))
+                    """)
+            }
+        }
         // Capture and segment rows agree.
         try report(
             "open_capture_without_segment",

@@ -14,6 +14,7 @@ import KnotStore
 //   KnotStoreCrashHost return <root> <segment> <note> <point>
 //   KnotStoreCrashHost record <root> <point>               records synthetic captures until killed
 //   KnotStoreCrashHost migrate <root> <point>              migrates to the test's next version
+//   KnotStoreCrashHost second-writer <root> <capture> <seconds> <mode>
 //   KnotStoreCrashHost seed <root>                         makes a seeded synthetic store
 
 /// The migration that the kill test of the pre-migration copy adds: the version after this
@@ -83,6 +84,34 @@ func run() async {
                         launchID: launch, placement: .window, startedAt: now, endedAt: now,
                         body: .text("synthetic line \(number)")))
                 say("recorded \(receipt.captureID)")
+            }
+        case "second-writer":
+            guard arguments.count == 5, let id = CaptureID(arguments[2]), let seconds = Double(arguments[3])
+            else { fail("usage") }
+            let mode = arguments[4]
+            let hold = locations.storeRoot.deletingLastPathComponent().appending(path: "release-writer")
+            let hooks = StoreHooks { point in
+                guard mode == "hold", point == .insideRecord else { return }
+                say("writing")
+                let deadline = ContinuousClock.now + .seconds(30)
+                while !FileManager.default.fileExists(atPath: hold.path) {
+                    guard ContinuousClock.now < deadline else { fail("writer not released") }
+                    usleep(5_000)
+                }
+            }
+            let database = try StoreDatabase.open(locations: locations, role: .tool, hooks: hooks)
+            let notifier = DarwinProcessNotifier()
+            let notes = NoteRepository(database: database, notifier: mode == "notify" ? notifier : nil)
+            let started = Date(timeIntervalSinceReferenceDate: seconds)
+            _ = try await notes.record(
+                NewCapture(
+                    id: id, kind: .typed, origin: CaptureOrigin(source: .device(database.deviceID), surface: .macPanel),
+                    launchID: SystemIDGenerator().make(), placement: .window, startedAt: started,
+                    endedAt: mode == "hold" ? nil : started, body: .text("Synthetic second process")))
+            say("committed")
+            if mode == "die" {
+                // The row has committed. The test kills this process before a notice.
+                while true { sleep(60) }
             }
         case "migrate":
             guard arguments.count == 3 else { fail("usage") }

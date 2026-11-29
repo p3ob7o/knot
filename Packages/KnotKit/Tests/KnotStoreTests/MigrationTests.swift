@@ -11,13 +11,13 @@ import Testing
 /// the first milestone, made from c2a1315b, and the owner's devices hold stores at it: every
 /// later build must open such a store and keep everything in it.
 @Suite struct MigrationTests {
-    /// A store at version 1, as the first milestone's build made it, and one at version 2, each
+    /// A store at each earlier version, including the first milestone's schema, each
     /// with a voice segment and its recording, a typed note and a job in flight, migrate to the
     /// newest version: every note, segment, asset and job reads as it did, the cursor stands where
     /// it stood, the voice segment keeps the peaks a store at version 2 held, and it has no reason
     /// for its recording's end. Peaks and a reason set afterwards are kept, read back and logged
     /// for sync.
-    @Test(arguments: [1, 2])
+    @Test(arguments: [1, 2, 3])
     func aStoreAtAnEarlierVersionMigratesWithEverythingAsItWas(from earlier: Int) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
@@ -97,6 +97,15 @@ import Testing
             let current = try objects(db)
             let triggers = current.filter { $0.type == "trigger" && !made.objects.contains($0) }
             for trigger in triggers { try db.execute(sql: "DROP TRIGGER \(trigger.name)") }
+            let addedIndexes = current.filter { $0.type == "index" && $0.sql != nil && !made.objects.contains($0) }
+            for index in addedIndexes { try db.execute(sql: "DROP INDEX \(index.name)") }
+            // Drop sync's foreign-key children before their partition table.
+            try db.execute(
+                sql: """
+                    DROP TABLE sync_handed_out; DROP TABLE sync_seen; DROP TABLE sync_held;
+                    DROP TABLE sync_delete_clock; DROP TABLE sync_orphan; DROP TABLE sync_record;
+                    DROP TABLE sync_control; DROP TABLE sync_state;
+                    """)
             for (table, columns) in made.columns {
                 for column in try columnNames(db, table) where !columns.contains(column) {
                     try db.execute(sql: "ALTER TABLE \(table) DROP COLUMN \(column)")
