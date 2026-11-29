@@ -19,7 +19,7 @@ store: test store
 store_id: 01a1ee56-5e00-7003-8724-6d77eff2ad7f
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.0
 command_line_access: on
-store_schema: 7
+store_schema: 8
 device_id: 01a1ee56-5e00-7001-8246-dcbb920a93b6
 speech_readiness: ready
 append_window: 5 minutes
@@ -76,7 +76,7 @@ store: test store
 store_id: 01a1ee56-5e00-7003-8724-6d77eff2ad7f
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 command_line_access: on
-store_schema: 7
+store_schema: 8
 device_id: 01a1ee56-5e00-7001-8246-dcbb920a93b6
 speech_readiness: ready
 append_window: 5 minutes
@@ -100,7 +100,7 @@ $ knot status --json
   "store": {
     "location": "test store",
     "store_id": "01a1ee56-5e00-7003-8724-6d77eff2ad7f",
-    "schema_version": 7,
+    "schema_version": 8,
     "device_id": "01a1ee56-5e00-7001-8246-dcbb920a93b6",
     "generation": 0,
     "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1"
