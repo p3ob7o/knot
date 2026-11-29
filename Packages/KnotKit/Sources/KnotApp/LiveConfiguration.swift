@@ -74,7 +74,8 @@ public struct LiveConfiguration: Sendable {
     /// environment reads: `current()` gives it this process's, and the composition's smoke test
     /// gives it a temporary store's launch arguments, as a UI test launches the app with them.
     static func current(
-        info: [String: Any], bundleID: String, arguments: [String], environment: [String: String]
+        info: [String: Any], bundleID: String, arguments: [String], environment: [String: String],
+        groupContainerURL: (String) -> URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)
     ) -> LiveConfiguration {
         func value(_ key: String) -> String? {
             guard let text = info[key] as? String, !text.isEmpty, !text.hasPrefix("$(") else { return nil }
@@ -86,10 +87,9 @@ public struct LiveConfiguration: Sendable {
         // iCloud, and `KnotSyncAvailable` is `NO` there: both follow `KNOT_SIGNING`.
         let hasGroup = value("KnotSyncAvailable") == "YES"
         let group = hasGroup ? value("KnotAppGroup") : nil
-        let appGroup: StoreLocations.AppGroup
+        var appGroup: StoreLocations.AppGroup
         if let group {
-            appGroup = .present(
-                container: FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group))
+            appGroup = .present(container: groupContainerURL(group))
         } else {
             appGroup = hasGroup ? .present(container: nil) : .absent
         }
@@ -101,6 +101,7 @@ public struct LiveConfiguration: Sendable {
         case .none:
             settingsSuite = group ?? launchStateSuitePrefix
         case .named(let name):
+            appGroup = .absent
             appContainer = FileManager.default.temporaryDirectory
                 .appending(path: "KnotTemporaryStore", directoryHint: .isDirectory)
                 .appending(path: name, directoryHint: .isDirectory)
