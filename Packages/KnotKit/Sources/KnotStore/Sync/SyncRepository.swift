@@ -47,7 +47,8 @@ public struct SyncRepository: Sendable {
     ) async throws(KnotError) -> SyncGeneration {
         try await write { tx, control in
             _ = try control.checked(generation)
-            let previous: String? = control.row["account_id"]
+            let accountID = accountID.map(tx.store.syncPrivacy.partition)
+            let previous: String? = control.row["account_digest"]
             let previousEnvironment: String? = control.row["environment"]
             guard
                 accountID != previous || environment.rawValue != previousEnvironment
@@ -56,15 +57,22 @@ public struct SyncRepository: Sendable {
             if accountID == nil, !control.signedIn { return generation }
 
             try control.clearSend()
+            if control.fetchID != nil, let partition = control.partition {
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_state SET state_serialization = NULL, last_sync_at = NULL
+                        WHERE account_digest = ? AND environment = ?
+                        """, arguments: partition)
+            }
             try control.clearFetch()
             if let accountID {
                 try tx.db.execute(
-                    sql: "INSERT OR IGNORE INTO sync_state (account_id, environment) VALUES (?, ?)",
+                    sql: "INSERT OR IGNORE INTO sync_state (account_digest, environment) VALUES (?, ?)",
                     arguments: [accountID, environment.rawValue])
             }
             try tx.db.execute(
                 sql: """
-                    UPDATE sync_control SET account_id = ?, environment = ?, signed_in = ?,
+                    UPDATE sync_control SET account_digest = ?, environment = ?, signed_in = ?,
                         account_generation = account_generation + 1, fetch_ready = 0 WHERE singleton = 1
                     """,
                 arguments: [
@@ -79,8 +87,8 @@ public struct SyncRepository: Sendable {
                 try tx.db.execute(
                     sql: """
                         UPDATE sync_state SET state_serialization = NULL, last_sync_at = NULL
-                            WHERE account_id = ? AND environment = ?;
-                        UPDATE sync_record SET system_fields = NULL WHERE account_id = ? AND environment = ?;
+                            WHERE account_digest = ? AND environment = ?;
+                        UPDATE sync_record SET system_fields = NULL WHERE account_digest = ? AND environment = ?;
                         """, arguments: [accountID, environment.rawValue, accountID, environment.rawValue])
                 try control.setQuestion(.environmentChanged)
             }
@@ -96,30 +104,31 @@ public struct SyncRepository: Sendable {
         try await write { tx, control in
             _ = try control.checked(generation)
             guard control.signedIn, let partition = control.partition else { return generation }
-            let previous: String? = try control.state()?["zone_identity"]
+            let state = try control.state()
+            let previous: String? = state?["zone_identity"]
             let observed = identity?.uuidString
-            guard previous != observed else { return generation }
-            if let previous {
-                let wasSynced =
-                    try Bool.fetchOne(
-                        tx.db,
-                        sql: """
-                            SELECT EXISTS (SELECT 1 FROM sync_record WHERE account_id = ? AND environment = ?
-                                AND zone_identity = ? AND (synced_digest IS NOT NULL OR remote_deleted = 1))
-                            """, arguments: partition + [previous]) ?? false
-                switch (wasSynced, control.question) {
-                case (true, nil), (true, .largeDelete): try control.setQuestion(.zoneRemoved(loss))
-                default: break
-                }
+            let known: Bool = state?["known_zone"] ?? false
+            let hasState = (state?["state_serialization"] as Data?) != nil
+            let explicitLoss = identity == nil && loss != .deleted
+            let pending =
+                explicitLoss
+                ? try Bool.fetchOne(tx.db, sql: "SELECT EXISTS (SELECT 1 FROM change_log)") ?? false : false
+            let lossNeedsConsent = (known || hasState || pending) && (identity == nil || previous != nil)
+            guard
+                previous != observed
+                    || (identity == nil && lossNeedsConsent && control.question != .zoneRemoved(loss))
+            else { return generation }
+            if lossNeedsConsent, control.question != .zoneRemoved(loss) {
+                try control.setQuestion(.zoneRemoved(loss))
             }
             try control.clearFetch()
             try control.clearSend()
             try tx.db.execute(
                 sql: """
-                    UPDATE sync_state SET zone_identity = ?, state_serialization = NULL,
+                    UPDATE sync_state SET zone_identity = ?, known_zone = MAX(known_zone, ?), state_serialization = NULL,
                         last_sync_at = NULL, newest_server_date = NULL
-                    WHERE account_id = ? AND environment = ?
-                    """, arguments: [observed] + partition)
+                    WHERE account_digest = ? AND environment = ?
+                    """, arguments: [observed, observed != nil] + partition)
             try tx.db.execute(
                 sql: """
                     UPDATE sync_control SET account_generation = account_generation + 1,
@@ -142,7 +151,7 @@ public struct SyncRepository: Sendable {
         try await read { control in
             _ = try control.checked(generation)
             guard control.signedIn else { return nil }
-            return try control.state()?["state_serialization"]
+            return try notes.database.syncPrivacy.open(control.state()?["state_serialization"])
         }
     }
 
@@ -151,8 +160,8 @@ public struct SyncRepository: Sendable {
             _ = try control.checked(generation)
             guard control.signedIn, let partition = control.partition else { throw KnotError.cancelled }
             try tx.db.execute(
-                sql: "UPDATE sync_state SET state_serialization = ? WHERE account_id = ? AND environment = ?",
-                arguments: [state] + partition)
+                sql: "UPDATE sync_state SET state_serialization = ? WHERE account_digest = ? AND environment = ?",
+                arguments: [try tx.store.syncPrivacy.seal(state)] + partition)
         }
     }
 
@@ -177,7 +186,7 @@ public struct SyncRepository: Sendable {
                 try tx.db.execute(
                     sql: """
                         UPDATE sync_record SET system_fields = NULL
-                        WHERE account_id = ? AND environment = ? AND zone_identity = ?
+                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
@@ -212,7 +221,7 @@ public struct SyncRepository: Sendable {
                     try Int.fetchOne(
                         db,
                         sql: """
-                            SELECT COUNT(*) FROM sync_record WHERE account_id = ? AND environment = ?
+                            SELECT COUNT(*) FROM sync_record WHERE account_digest = ? AND environment = ?
                                 AND zone_identity = ? AND synced_digest IS NOT NULL AND remote_deleted = 0
                             """, arguments: zone) ?? 0
                 oversized =
@@ -221,7 +230,7 @@ public struct SyncRepository: Sendable {
                         sql: """
                             SELECT COUNT(*) FROM sync_record AS r JOIN change_log AS c
                                 ON c.record_type = r.record_type AND c.record_id = r.record_id
-                            WHERE r.account_id = ? AND r.environment = ? AND r.zone_identity = ?
+                            WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
                                 AND c.version = r.oversize_version
                             """, arguments: zone) ?? 0
             }

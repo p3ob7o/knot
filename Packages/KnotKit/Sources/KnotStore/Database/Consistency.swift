@@ -57,6 +57,15 @@ extension StoreDatabase {
                 "sync_control_missing",
                 "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM sync_control WHERE singleton = 1)")
             try report(
+                "sync_control_invalid",
+                """
+                SELECT singleton FROM sync_control WHERE singleton = 1 AND (
+                    (signed_in = 1 AND (account_digest IS NULL OR environment IS NULL))
+                    OR (account_digest IS NOT NULL AND length(account_digest) != 64)
+                    OR (question IN ('large_delete', 'record_too_large') AND delete_count IS NULL)
+                    OR (question = 'large_delete' AND delete_total IS NULL))
+                """)
+            try report(
                 "sync_queue_version",
                 """
                 SELECT c.record_type, c.record_id FROM change_log AS c

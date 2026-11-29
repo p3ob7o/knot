@@ -46,9 +46,9 @@ extension SyncRepository {
                 let page = try Row.fetchAll(
                     tx.db,
                     sql: """
-                        SELECT c.version, c.record_type, c.record_id, r.system_fields, r.opaque_fields
+                        SELECT c.version, c.record_type, c.record_id, r.system_fields, r.opaque_fields, r.remote_deleted
                         FROM change_log AS c INDEXED BY change_log_send_order
-                        LEFT JOIN sync_record AS r ON r.account_id = ? AND r.environment = ?
+                        LEFT JOIN sync_record AS r ON r.account_digest = ? AND r.environment = ?
                             AND r.zone_identity = ? AND r.record_type = c.record_type AND r.record_id = c.record_id
                         WHERE (c.version, c.record_type, c.record_id) > (?, ?, ?)
                             AND c.record_type IN (\(placeholders))
@@ -66,9 +66,12 @@ extension SyncRepository {
                     position = [version, type, id]
                     guard let kind = SyncRecordKind(rawValue: type) else { throw KnotError.storeDamaged }
                     let key = SyncRecordKey(kind, id)
+                    let value = try tx.syncValue(key)
+                    let remoteDeleted: Bool = row["remote_deleted"] ?? false
                     let candidate = try SyncPendingRecord(
-                        key: key, value: tx.syncValue(key)?.wireValue, systemFields: row["system_fields"],
-                        opaqueFields: row["opaque_fields"], version: version, ticket: UUID())
+                        key: key, value: remoteDeleted && value?.deletedAt != nil ? nil : value?.wireValue,
+                        systemFields: tx.store.syncPrivacy.open(row["system_fields"]),
+                        opaqueFields: tx.store.syncPrivacy.open(row["opaque_fields"]), version: version, ticket: UUID())
                     switch select(candidate) {
                     case .skip: continue
                     case .recordTooLarge:
@@ -119,13 +122,17 @@ extension SyncRepository {
                     try tx.observeServerDate(date, partition: partition)
                     try tx.storeEvidence(
                         key, zone: zone, fields: fields, digest: value.digest(), text: value.textDigest,
-                        version: record.version, opaque: record.opaqueFields, serverDate: date)
+                        version: record.version, opaque: record.opaqueFields, serverDate: date,
+                        softDeletedAt: value.deletedAt)
+                    if let deletedAt = value.deletedAt, try tx.syncValue(key)?.deletedAt == deletedAt {
+                        try tx.markServerDelete(key, at: deletedAt, serverDate: date, zone: zone)
+                    }
                     try tx.acknowledge(record)
                 case .deleted(let date):
                     guard record.value == nil else { throw KnotError.unexpected }
                     try tx.observeServerDate(date, partition: partition)
                     try tx.storeEvidence(key, zone: zone, serverDate: date)
-                    try tx.acknowledge(record)
+                    try tx.acknowledge(record, remoteDeleted: true)
                 }
                 // Release the outstanding ticket but retain the send's exclusion until endSend.
                 try tx.db.execute(
@@ -181,8 +188,10 @@ extension StoreTransaction {
             arguments: [key.kind.rawValue, key.id])
     }
 
-    func acknowledge(_ record: SyncPendingRecord) throws {
-        guard try syncValue(record.key)?.digest() == record.value?.digest() else { return }
+    func acknowledge(_ record: SyncPendingRecord, remoteDeleted: Bool = false) throws {
+        let current = try syncValue(record.key)
+        guard try (remoteDeleted && current?.deletedAt != nil) || current?.digest() == record.value?.digest()
+        else { return }
         try db.execute(
             sql: "DELETE FROM change_log WHERE record_type = ? AND record_id = ? AND version = ?",
             arguments: [record.key.kind.rawValue, record.key.id, record.version])
@@ -192,9 +201,9 @@ extension StoreTransaction {
         guard try queuedVersion(key) == version else { return }
         try db.execute(
             sql: """
-                INSERT INTO sync_record (account_id, environment, zone_identity, record_type, record_id, oversize_version)
+                INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id, oversize_version)
                 VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT (account_id, environment, zone_identity, record_type, record_id)
+                ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
                 DO UPDATE SET oversize_version = excluded.oversize_version
                 """, arguments: zone + [key.kind.rawValue, key.id, version])
     }
@@ -203,24 +212,25 @@ extension StoreTransaction {
         try Row.fetchOne(
             db,
             sql: """
-                SELECT * FROM sync_record WHERE account_id = ? AND environment = ? AND zone_identity = ?
+                SELECT * FROM sync_record WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                     AND record_type = ? AND record_id = ?
                 """, arguments: zone + [key.kind.rawValue, key.id])
     }
 
     func storeEvidence(
         _ key: SyncRecordKey, zone: StatementArguments, fields: Data? = nil, digest: Data? = nil,
-        text: Data? = nil, version: Int64? = nil, opaque: Data? = nil, serverDate: Date
+        text: Data? = nil, version: Int64? = nil, opaque: Data? = nil, serverDate: Date, softDeletedAt: Date? = nil
     ) throws {
         try db.execute(
             sql: """
-                INSERT INTO sync_record (account_id, environment, zone_identity, record_type, record_id,
-                    system_fields, synced_digest, synced_text_digest, synced_version, remote_deleted,
+                INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
+                    system_fields, synced_digest, synced_text_digest, synced_deleted_at, synced_version, remote_deleted,
                     server_modified_at, server_deleted_at, opaque_fields)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (account_id, environment, zone_identity, record_type, record_id) DO UPDATE SET
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id) DO UPDATE SET
                     system_fields = excluded.system_fields, synced_digest = excluded.synced_digest,
-                    synced_text_digest = excluded.synced_text_digest, synced_version = excluded.synced_version,
+                    synced_text_digest = excluded.synced_text_digest, synced_deleted_at = excluded.synced_deleted_at,
+                    synced_version = excluded.synced_version,
                     remote_deleted = excluded.remote_deleted, server_modified_at = excluded.server_modified_at,
                     server_deleted_at = excluded.server_deleted_at,
                     opaque_fields = excluded.opaque_fields
@@ -228,8 +238,9 @@ extension StoreTransaction {
                     OR sync_record.server_modified_at <= excluded.server_modified_at
                 """,
             arguments: zone + [
-                key.kind.rawValue, key.id, fields, digest, text, version, digest == nil,
-                serverDate.stored, digest == nil ? serverDate.stored : nil, opaque,
+                key.kind.rawValue, key.id, try store.syncPrivacy.seal(fields), digest, text,
+                softDeletedAt?.stored, version, digest == nil,
+                serverDate.stored, digest == nil ? serverDate.stored : nil, try store.syncPrivacy.seal(opaque),
             ])
     }
 
@@ -238,7 +249,7 @@ extension StoreTransaction {
         try db.execute(
             sql: """
                 UPDATE sync_state SET newest_server_date = MAX(COALESCE(newest_server_date, ?), ?)
-                WHERE account_id = ? AND environment = ?
+                WHERE account_digest = ? AND environment = ?
                 """, arguments: [seconds, seconds] + partition)
     }
 

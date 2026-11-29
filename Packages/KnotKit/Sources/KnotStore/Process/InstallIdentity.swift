@@ -65,10 +65,15 @@ public struct KeychainInstallIdentity: InstallIdentity {
     }
 
     static func forAppProcess() -> Self? {
-        guard Bundle.main.bundleURL.pathExtension == "app", let identifier = Bundle.main.bundleIdentifier,
-            ProcessSigns.current.holding.isEmpty
-        else { return nil }
-        return Self(service: identifier + ".install")
+        appService(
+            bundleExtension: Bundle.main.bundleURL.pathExtension, identifier: Bundle.main.bundleIdentifier,
+            signs: ProcessSigns.current
+        ).map { Self(service: $0) }
+    }
+
+    static func appService(bundleExtension: String, identifier: String?, signs: ProcessSigns) -> String? {
+        guard bundleExtension == "app", let identifier, !signs.holds(.test) else { return nil }
+        return identifier + ".install"
     }
 }
 

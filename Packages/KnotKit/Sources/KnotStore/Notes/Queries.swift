@@ -238,7 +238,11 @@ extension StoreTransaction {
             db,
             sql: """
                 SELECT id, revision, deleted_at FROM note WHERE deleted_at < ?
-                    AND \(Self.serverDeleteIsOldEnough("note")) LIMIT ?
+                    AND \(Self.serverDeleteIsOldEnough("note"))
+                    AND NOT EXISTS (SELECT 1 FROM segment WHERE segment.note_id = note.id
+                        AND (segment.state IN ('typed.draft', 'voice.recording', 'ink.drawing')
+                            OR NOT \(Self.serverDeleteIsOldEnough("segment"))))
+                LIMIT ?
                 """,
             arguments: [cutoff, budget])
         if notes.count < budget {
@@ -246,7 +250,8 @@ extension StoreTransaction {
                 db,
                 sql: """
                     SELECT id, revision, deleted_at FROM note WHERE updated_at < ? AND deleted_at IS NULL
-                        AND NOT EXISTS (SELECT 1 FROM segment WHERE segment.note_id = note.id AND segment.deleted_at IS NULL)
+                        AND NOT EXISTS (SELECT 1 FROM segment WHERE segment.note_id = note.id
+                            AND (segment.deleted_at IS NULL OR NOT \(Self.serverDeleteIsOldEnough("segment"))))
                     LIMIT ?
                     """, arguments: [cutoff, budget - notes.count]
             )
@@ -279,6 +284,7 @@ extension StoreTransaction {
                     """,
                 arguments: [id.description, row["revision"] as Int64, row["deleted_at"] as Double?, purgedAt.stored])
             try removeNote(id)
+            try clearServerDelete(SyncRecordKey(.note, id.description))
             removed += 1
             budget -= 1
         }
@@ -313,7 +319,7 @@ extension StoreTransaction {
     private static func serverDeleteIsOldEnough(_ table: String) -> String {
         """
         NOT EXISTS (SELECT 1 FROM sync_delete_clock AS d JOIN sync_state AS s
-            ON s.account_id = d.account_id AND s.environment = d.environment
+            ON s.account_digest = d.account_digest AND s.environment = d.environment
             WHERE d.record_type = '\(table)' AND d.record_id = \(table).id
                 AND d.deleted_at = \(table).deleted_at
                 AND (s.newest_server_date IS NULL OR s.newest_server_date - d.server_date < 2592000))
@@ -383,6 +389,7 @@ extension StoreTransaction {
                     purged_at = excluded.purged_at
                 """, arguments: [id, segment.revision, segment.deletedAt?.stored, purgedAt.stored])
         try removeSegment(segment.id)
+        try clearServerDelete(SyncRecordKey(.segment, id))
         budget -= 1
         return Dropped(assets: assets, keptFileNames: keptNames)
     }

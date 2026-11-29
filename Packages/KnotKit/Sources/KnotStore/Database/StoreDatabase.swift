@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import GRDB
 import KnotCore
+import Security
 
 /// Which process opens the store. Only the app migrates (docs/architecture.md §7).
 public enum StoreRole: Hashable, Sendable {
@@ -83,6 +84,8 @@ public final class StoreDatabase: Sendable {
     /// a restore stops the app and the tool first.
     public let generation: StoreGeneration
     public let deviceID: DeviceID
+    /// Whether opening this store replaced the restored device ID.
+    public let didRotateDeviceID: Bool
     let secret: StoreSecret
     let pool: DatabasePool
     let files: StoreFiles
@@ -95,11 +98,13 @@ public final class StoreDatabase: Sendable {
     let ids: any IDGenerator
     let installIdentity: any InstallIdentity
     let syncTriggers: SyncTriggerGate
+    let syncSettings = SyncedSettingsChanges()
+    let syncPrivacy: SyncPrivacy
 
     private init(
         locations: StoreLocations, meta: StoreMeta, pool: DatabasePool, files: StoreFiles, layer: any FileLayer,
-        hooks: StoreHooks, clock: any WallClock, ids: any IDGenerator, identity: (any InstallIdentity)?,
-        syncTriggers: SyncTriggerGate
+        hooks: StoreHooks, clock: any WallClock, ids: any IDGenerator, installID: UUID?,
+        didRotateDeviceID: Bool, syncTriggers: SyncTriggerGate
     ) {
         self.locations = locations
         self.storeID = meta.storeID
@@ -113,7 +118,11 @@ public final class StoreDatabase: Sendable {
         self.hooks = hooks
         self.clock = clock
         self.ids = ids
-        self.installIdentity = identity ?? StoreInstallIdentity(id: meta.deviceID.uuid)
+        self.installIdentity = StoreInstallIdentity(id: installID ?? meta.deviceID.uuid)
+        self.didRotateDeviceID = didRotateDeviceID
+        // A local-signing build has no durable Keychain secret. Its fallback must
+        // never derive archive keys from the device ID that a backup exposes.
+        self.syncPrivacy = SyncPrivacy(installID: installID ?? SyncPrivacy.processInstallID)
         self.syncTriggers = syncTriggers
     }
 
@@ -169,8 +178,10 @@ public final class StoreDatabase: Sendable {
                     clock: clock, hooks: hooks)
             }
             let identity = role == .app ? (installIdentity ?? KeychainInstallIdentity.forAppProcess()) : nil
-            if let identity, latest >= 4 {
-                meta = try bindInstall(identity.installID(), using: pool, ids: ids)
+            let installID = try resolveInstall(identity)
+            var rotated = false
+            if let installID, latest >= 4 {
+                (meta, rotated) = try bindInstall(installID, using: pool, ids: ids)
             }
             try protectFiles(at: locations)
             if role == .app {
@@ -184,28 +195,46 @@ public final class StoreDatabase: Sendable {
             if role == .app { try recordGeneration(meta.generation, in: locations, files: files) }
             return StoreDatabase(
                 locations: locations, meta: meta, pool: pool, files: files, layer: fileLayer, hooks: hooks,
-                clock: clock, ids: ids, identity: identity, syncTriggers: syncTriggers)
+                clock: clock, ids: ids, installID: installID, didRotateDeviceID: rotated, syncTriggers: syncTriggers)
         } catch {
             try? pool.close()
             throw StoreErrors.knotError(error)
         }
     }
 
+    static func resolveInstall(
+        _ identity: (any InstallIdentity)?, isMac: Bool = StoreLocations.Platform.current == .macOS
+    ) throws(KnotError) -> UUID? {
+        do {
+            return try identity?.installID()
+        } catch {
+            // Local Mac builds lack the access group required by the data-protection Keychain.
+            if isMac, error.context.engineCode == Int(errSecMissingEntitlement) { return nil }
+            throw error
+        }
+    }
+
     private static func bindInstall(
         _ install: UUID, using pool: DatabasePool, ids: any IDGenerator
-    ) throws -> StoreMeta {
-        try pool.write { db in
+    ) throws -> (StoreMeta, Bool) {
+        let fingerprint = Data(SHA256.hash(data: Data(install.uuidString.utf8)))
+        return try pool.write { db in
             guard var meta = try StoreMeta.fetch(db) else { throw KnotError.storeDamaged }
-            let stored = try String.fetchOne(db, sql: "SELECT install_id FROM store_meta WHERE singleton = 1")
-            if stored == install.uuidString { return meta }
+            let stored = try Data.fetchOne(db, sql: "SELECT install_fingerprint FROM store_meta WHERE singleton = 1")
+            if stored == fingerprint { return (meta, false) }
             if stored != nil {
                 meta.deviceID = ids.make()
                 try SyncControl.resetForRestore(in: db)
+                try db.execute(
+                    sql: """
+                        UPDATE sync_control SET account_digest = NULL, environment = NULL, signed_in = 0 WHERE singleton = 1;
+                        UPDATE sync_record SET system_fields = NULL, opaque_fields = NULL;
+                        """)
             }
             try db.execute(
-                sql: "UPDATE store_meta SET install_id = ?, device_id = ? WHERE singleton = 1",
-                arguments: [install.uuidString, meta.deviceID.description])
-            return meta
+                sql: "UPDATE store_meta SET install_fingerprint = ?, device_id = ? WHERE singleton = 1",
+                arguments: [fingerprint, meta.deviceID.description])
+            return (meta, stored != nil)
         }
     }
 

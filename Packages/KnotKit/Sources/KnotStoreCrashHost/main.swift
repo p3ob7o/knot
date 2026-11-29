@@ -100,7 +100,7 @@ func run() async {
                 }
             }
             let database = try StoreDatabase.open(locations: locations, role: .tool, hooks: hooks)
-            let notifier = DarwinProcessNotifier(storeID: database.storeID)
+            let notifier = DarwinProcessNotifier()
             let notes = NoteRepository(database: database, notifier: mode == "notify" ? notifier : nil)
             let started = Date(timeIntervalSinceReferenceDate: seconds)
             _ = try await notes.record(

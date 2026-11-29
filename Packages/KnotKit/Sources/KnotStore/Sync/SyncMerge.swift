@@ -11,20 +11,34 @@ extension SyncMerge {
         if let modified: Double = base?["server_modified_at"], modified > record.serverDate.stored { return }
         let digest = try value.digest()
         let baseDigest: Data? = base?["synced_digest"]
-        let baseFields: Data? = base?["system_fields"]
-        let baseOpaque: Data? = base?["opaque_fields"]
-        if digest == baseDigest, baseFields == record.systemFields, baseOpaque == record.opaqueFields { return }
+        let baseFields = try tx.store.syncPrivacy.open(base?["system_fields"])
+        let baseOpaque = try tx.store.syncPrivacy.open(base?["opaque_fields"])
+        let syncedDeletedAt = Stored.date(base?["synced_deleted_at"])
+        if value.deletedAt == nil {
+            try supersedeHeld(key, with: record.serverDate)
+        } else if case .note(let incoming) = value, let deleted = incoming.deletedAt {
+            let localDate = try tx.note(incoming.id)?.deletedAt
+            if localDate == nil || deleted < (localDate ?? deleted) {
+                try hold(key, at: deleted, serverDate: record.serverDate, hard: false)
+            }
+        }
+        if digest == baseDigest, baseFields == record.systemFields, baseOpaque == record.opaqueFields,
+            let modified: Double = base?["server_modified_at"], modified >= record.serverDate.stored
+        {
+            return
+        }
 
         var merged: SyncValue
         switch value {
         case .note(let incoming):
-            merged = .note(try applyNote(incoming, serverDate: record.serverDate, replay: digest == baseDigest))
+            merged = .note(try applyNote(incoming, syncedDeletedAt: syncedDeletedAt))
             try settleOrphans(parent: incoming.id)
         case .segment(let incoming, let upload):
             let baseText: Data? = base?["synced_text_digest"]
             guard
                 let result = try applySegment(
-                    incoming, upload: upload, baseText: baseText, record: record, settlingOrphans: settlingOrphans)
+                    incoming, upload: upload, baseText: baseText, syncedDeletedAt: syncedDeletedAt,
+                    record: record, settlingOrphans: settlingOrphans)
             else { return }
             merged = result
         case .setting(let setting, let value):
@@ -35,9 +49,11 @@ extension SyncMerge {
             } else {
                 try db.execute(
                     sql: """
-                        INSERT INTO setting (key, value) VALUES (?, ?)
-                        ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                            INSERT INTO setting (key, value) VALUES (?, ?)
+                            ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                            WHERE setting.value != excluded.value
                         """, arguments: [setting.rawValue, value])
+                settingsChanged = settingsChanged || db.changesCount != 0
                 merged = .setting(setting, value: value)
             }
         case .asset(let incoming):
@@ -52,19 +68,16 @@ extension SyncMerge {
         if try merged.digest() != digest { queued.insert(key) }
         try tx.storeEvidence(
             key, zone: zone, fields: record.systemFields, digest: digest, text: value.textDigest,
-            opaque: record.opaqueFields, serverDate: record.serverDate)
+            opaque: record.opaqueFields, serverDate: record.serverDate, softDeletedAt: value.deletedAt)
     }
 
-    mutating func applyNote(_ incoming: Note, serverDate: Date, replay: Bool) throws -> Note {
-        let key = SyncRecordKey(.note, incoming.id.description)
+    mutating func applyNote(_ incoming: Note, syncedDeletedAt: Date?) throws -> Note {
         let local = try tx.note(incoming.id)
-        if let deleted = incoming.deletedAt, !replay,
-            local?.deletedAt == nil || deleted < (local?.deletedAt ?? deleted)
-        {
-            try hold(key, at: deleted, serverDate: serverDate, hard: false)
-        }
         var merged = incoming
         merged.deletedAt = local?.deletedAt
+        if incoming.deletedAt == nil, merged.deletedAt == syncedDeletedAt {
+            merged.deletedAt = nil
+        }
         if let local {
             merged.lastCaptureEndedAt = local.lastCaptureEndedAt
             merged.revision = local.revision
@@ -77,6 +90,11 @@ extension SyncMerge {
         if merged != local {
             try tx.put(merged)
             touched.insert(incoming.id)
+        }
+        try db.execute(
+            sql: "UPDATE note SET sendable = 1 WHERE id = ? AND sendable = 0", arguments: [incoming.id.description])
+        if incoming.deletedAt == nil, local?.deletedAt != nil, merged.deletedAt == nil {
+            try tx.clearServerDelete(SyncRecordKey(.note, incoming.id.description))
         }
         // The staged delete must not cause a merge echo merely because it has not settled.
         if merged.deletedAt == nil || (incoming.deletedAt.map { $0 < (merged.deletedAt ?? $0) } ?? false) {
@@ -94,8 +112,24 @@ extension SyncMerge {
     }
 
     mutating func applySegment(
-        _ incoming: Segment, upload: AssetUpload?, baseText: Data?, record: SyncFetchedRecord, settlingOrphans: Bool
+        _ incoming: Segment, upload: AssetUpload?, baseText: Data?, syncedDeletedAt: Date?,
+        record: SyncFetchedRecord, settlingOrphans: Bool
     ) throws -> SyncValue? {
+        let stagedPayload = try Data.fetchOne(
+            db,
+            sql: """
+                SELECT payload FROM sync_orphan WHERE account_digest = ? AND environment = ?
+                    AND zone_identity = ? AND record_id = ?
+                """, arguments: zone + [incoming.id.description])
+        if let payload = try tx.store.syncPrivacy.open(stagedPayload) {
+            let staged = try JSONDecoder().decode(SyncFetchedRecord.self, from: payload)
+            if case .segment(let waiting, _) = staged.value,
+                Self.prefersPlacement(waiting, over: incoming)
+                    || (!Self.prefersPlacement(incoming, over: waiting) && staged.serverDate > record.serverDate)
+            {
+                return nil
+            }
+        }
         let local = try tx.segment(incoming.id)
         var merged = incoming
         if let local {
@@ -107,7 +141,9 @@ extension SyncMerge {
             }
             merged.arrivedAt = local.arrivedAt
             merged.revision = local.revision
-            merged.deletedAt = earliest(local.deletedAt, incoming.deletedAt)
+            if incoming.deletedAt != nil || local.deletedAt != syncedDeletedAt {
+                merged.deletedAt = earliest(local.deletedAt, incoming.deletedAt)
+            }
         }
         if let original = incoming.conflictOf, let lead = try tx.segment(original) {
             merged.noteID = lead.noteID
@@ -116,14 +152,14 @@ extension SyncMerge {
         guard let target = try destination(for: merged, settleMissing: settlingOrphans) else {
             try db.execute(
                 sql: """
-                    INSERT INTO sync_orphan (account_id, environment, zone_identity, record_id, note_id, payload, server_date)
+                    INSERT INTO sync_orphan (account_digest, environment, zone_identity, record_id, note_id, payload, server_date)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (account_id, environment, zone_identity, record_id) DO UPDATE SET
+                    ON CONFLICT (account_digest, environment, zone_identity, record_id) DO UPDATE SET
                         note_id = excluded.note_id, payload = excluded.payload, server_date = excluded.server_date
-                    WHERE sync_orphan.server_date <= excluded.server_date
                     """,
                 arguments: zone + [
-                    incoming.id.description, merged.noteID.description, try SyncCoding.encode(record),
+                    incoming.id.description, merged.noteID.description,
+                    try tx.store.syncPrivacy.seal(SyncCoding.encode(record)),
                     record.serverDate.stored,
                 ])
             return nil
@@ -135,7 +171,7 @@ extension SyncMerge {
         }
         try db.execute(
             sql: """
-                DELETE FROM sync_orphan WHERE account_id = ? AND environment = ? AND zone_identity = ? AND record_id = ?
+                DELETE FROM sync_orphan WHERE account_digest = ? AND environment = ? AND zone_identity = ? AND record_id = ?
                 """, arguments: zone + [merged.id.description])
         if let local {
             try mergeText(local, incoming: incoming, baseText: baseText, into: &merged)
@@ -143,18 +179,24 @@ extension SyncMerge {
         }
         if merged != local {
             try tx.put(merged)
+            if let local,
+                local.processingOwner != merged.processingOwner || local.ownerGeneration != merged.ownerGeneration
+            {
+                try db.execute(
+                    sql: """
+                        UPDATE job SET state = 'done', revision = revision + 1
+                        WHERE segment_id = ? AND state != 'done'
+                        """, arguments: [merged.id.description])
+            }
             touched.insert(merged.noteID)
             if let local, local.noteID != merged.noteID {
-                for id in try conflictCopies(of: merged.id) {
-                    guard var copy = try tx.segment(Stored.id(id)) else { continue }
-                    copy.noteID = merged.noteID
-                    copy.noteGeneration = merged.noteGeneration
-                    try tx.put(copy)
-                    queued.insert(SyncRecordKey(.segment, id))
-                }
                 touched.insert(local.noteID)
                 try dropInvalidTitle(in: local.noteID)
             }
+        }
+        if merged.conflictOf == nil { try carryCopies(of: merged) }
+        if local?.deletedAt != nil, merged.deletedAt == nil {
+            try tx.clearServerDelete(SyncRecordKey(.segment, merged.id.description))
         }
         if let deleted = merged.deletedAt, incoming.deletedAt == deleted {
             try tx.markServerDelete(
@@ -285,16 +327,22 @@ extension StoreTransaction {
         return upload
     }
 
+    func clearServerDelete(_ key: SyncRecordKey) throws {
+        try db.execute(
+            sql: "DELETE FROM sync_delete_clock WHERE record_type = ? AND record_id = ?",
+            arguments: [key.kind.rawValue, key.id])
+    }
+
     func markServerDelete(
         _ key: SyncRecordKey, at date: Date, serverDate: Date, zone: StatementArguments
     ) throws {
         try db.execute(
             sql: """
-                INSERT INTO sync_delete_clock (account_id, environment, deleted_at, server_date, record_type, record_id)
-                SELECT account_id, environment, ?, ?, ?, ? FROM sync_state
-                WHERE account_id = ? AND environment = ? AND zone_identity = ?
+                INSERT INTO sync_delete_clock (account_digest, environment, deleted_at, server_date, record_type, record_id)
+                SELECT account_digest, environment, ?, ?, ?, ? FROM sync_state
+                WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                 ON CONFLICT (record_type, record_id) DO UPDATE SET
-                    account_id = excluded.account_id, environment = excluded.environment,
+                    account_digest = excluded.account_digest, environment = excluded.environment,
                     deleted_at = excluded.deleted_at, server_date = excluded.server_date
                 WHERE sync_delete_clock.deleted_at != excluded.deleted_at
                 """, arguments: [date.stored, serverDate.stored, key.kind.rawValue, key.id] + zone)

@@ -43,6 +43,14 @@ public enum SyncValue: Hashable, Codable, Sendable {
         }
     }
 
+    var deletedAt: Date? {
+        switch self {
+        case .note(let note): note.deletedAt
+        case .segment(let segment, _): segment.deletedAt
+        case .asset, .setting: nil
+        }
+    }
+
     var wireValue: Self {
         switch self {
         case .note(var note):

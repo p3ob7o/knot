@@ -5,15 +5,15 @@ import KnotCore
     import notify
 #endif
 
-/// Same-store processes share a name. A notice carries no data and may coalesce.
+/// The notice carries no data and may coalesce. Each observer checks its own store's counter.
 public struct DarwinProcessNotifier: ProcessNotifier {
-    private let name: String
+    private static let name = "com.p3ob7o.knot.store.changed"
 
-    public init(storeID: StoreID) { name = "com.p3ob7o.knot.store.changed." + storeID.description }
+    public init() {}
 
     public func postStoreChanged() {
         #if os(macOS)
-            _ = notify_post(name)
+            _ = notify_post(Self.name)
         #endif
     }
 
@@ -21,7 +21,7 @@ public struct DarwinProcessNotifier: ProcessNotifier {
         #if os(macOS)
             let (stream, continuation) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
             var token: Int32 = 0
-            let status = notify_register_dispatch(name, &token, .global(qos: .utility)) { _ in
+            let status = notify_register_dispatch(Self.name, &token, .global(qos: .utility)) { _ in
                 continuation.yield(())
             }
             if status == NOTIFY_STATUS_OK {

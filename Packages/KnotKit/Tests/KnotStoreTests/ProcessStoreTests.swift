@@ -19,6 +19,30 @@ import Testing
         await expectFailure(.unexpected) { try broken.installID() }
     }
 
+    @Test func appIdentityWorksOnSimulatorAndLocalMacWithoutEntitlements() async throws {
+        let signs = ProcessSigns(environment: [:], isSimulator: true)
+        #expect(
+            KeychainInstallIdentity.appService(bundleExtension: "app", identifier: "knot.dev", signs: signs)
+                == "knot.dev.install")
+        #expect(
+            KeychainInstallIdentity.appService(
+                bundleExtension: "app", identifier: "knot.dev",
+                signs: ProcessSigns(environment: [:], processName: "xctest", isSimulator: true)) == nil)
+        let unavailable = KeychainInstallIdentity(
+            read: { (errSecMissingEntitlement, nil) }, add: { _ in errSecSuccess })
+        #expect(try StoreDatabase.resolveInstall(unavailable, isMac: true) == nil)
+        await expectFailure(.unexpected) { try StoreDatabase.resolveInstall(unavailable, isMac: false) }
+
+        #if os(macOS)
+            let folders = TemporaryFolders()
+            defer { folders.removeAll() }
+            let db = try StoreDatabase.open(
+                locations: .testing(root: folders.make()), role: .app, installIdentity: unavailable)
+            #expect(try db.installIdentity.installID() == db.deviceID.uuid)
+            #expect(!db.didRotateDeviceID)
+        #endif
+    }
+
     @Test func differentInstallResetsTokensAndRequiresConsent() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
@@ -44,6 +68,7 @@ import Testing
         let again = SyncRepository(notes: restoredNotes)
         let resumed = try await again.beginRun()
         #expect(restored.deviceID != db.deviceID)
+        #expect(restored.didRotateDeviceID)
         #expect(try await restoredNotes.note(id) != nil)
         #expect(try await again.engineState(generation: resumed) == nil)
         #expect(try await again.question() == .restoredStore)
@@ -51,6 +76,7 @@ import Testing
         try restored.close()
         let reopened = try StoreDatabase.open(locations: locations, role: .app, installIdentity: destination)
         #expect(reopened.deviceID == restored.deviceID)
+        #expect(!reopened.didRotateDeviceID)
     }
 
     private func makeIdentity() -> KeychainInstallIdentity {
@@ -68,9 +94,34 @@ import Testing
 
     #if os(macOS)
         @Test func processNotifierContract() async throws {
-            let id: StoreID = SystemIDGenerator().make()
             try await ProcessNotifierContract.run(
-                poster: DarwinProcessNotifier(storeID: id), listener: DarwinProcessNotifier(storeID: id))
+                poster: DarwinProcessNotifier(), listener: DarwinProcessNotifier())
+        }
+
+        @Test func bootstrapNotifierIsWiredAndChangeSignalsHaveNoInitialValue() async throws {
+            let folders = TemporaryFolders()
+            defer { folders.removeAll() }
+            let database = try openStore(in: folders.make())
+            let opened = try OpenedStore(database: database, settingsSuite: folders.settingsSuite())
+            let bootstrap = KnotStoreLive.wire(.unavailable, bundleExtension: "app")
+            #expect(KnotStoreLive.wire(.unavailable, bundleExtension: "").notifier is UnavailableProcessNotifier)
+            let wired = KnotStoreLive.wire(.unavailable, store: opened)
+            #expect(bootstrap.notifier is DarwinProcessNotifier)
+            try await ProcessNotifierContract.run(poster: bootstrap.notifier, listener: wired.notifier)
+            let old = try await opened.notes.cursor()
+            let changes = opened.notes.changeSignals()
+            let start = Captures.base
+            _ = try await opened.notes.record(
+                NewCapture(
+                    id: SystemIDGenerator().make(), kind: .typed,
+                    origin: CaptureOrigin(source: .cli, surface: .commandLine),
+                    launchID: SystemIDGenerator().make(), placement: .newNote,
+                    startedAt: start, endedAt: start, body: .text("Synthetic change")))
+            let first = await SuiteWait.value("first real change", limit: .seconds(10)) {
+                var reader = changes.makeAsyncIterator()
+                return await reader.next()
+            }
+            #expect(first??.counter == old.counter + 1)
         }
 
         @Test("two-processes-recording-captures-at-once", .tags(.named))
@@ -118,11 +169,10 @@ import Testing
             defer { folders.removeAll() }
             let root = folders.make()
             let database = try openStore(in: root)
-            let notifier = DarwinProcessNotifier(storeID: database.storeID)
+            let notifier = DarwinProcessNotifier()
             let notes = NoteRepository(database: database, notifier: notifier)
+            let before = try await notes.cursor()
             let changes = notes.changeSignals()
-            var iterator = changes.makeAsyncIterator()
-            let before = try #require(await iterator.next())
             let id: CaptureID = SystemIDGenerator().make()
             let host = try KillableHost([
                 "second-writer", root.path, id.description, String(Captures.base.timeIntervalSinceReferenceDate), "die",

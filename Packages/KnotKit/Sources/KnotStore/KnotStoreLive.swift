@@ -31,7 +31,7 @@ public struct OpenedStore: Sendable {
     public init(database: StoreDatabase, settingsSuite: String) throws(KnotError) {
         self.database = database
         installIdentity = database.installIdentity
-        notifier = DarwinProcessNotifier(storeID: database.storeID)
+        notifier = DarwinProcessNotifier()
         notes = NoteRepository(database: database, notifier: notifier)
         sync = SyncRepository(notes: notes)
         assets = AssetRepository(locations: database.locations, database: database)
@@ -50,8 +50,17 @@ public struct OpenedStore: Sendable {
 /// `Sources/KnotApp/`.
 public enum KnotStoreLive {
     public static func wire(_ environment: AppEnvironment) -> AppEnvironment {
+        wire(environment, bundleExtension: Bundle.main.bundleURL.pathExtension)
+    }
+
+    static func wire(_ environment: AppEnvironment, bundleExtension: String) -> AppEnvironment {
         var environment = environment
         if let identity = KeychainInstallIdentity.forAppProcess() { environment.installIdentity = identity }
+        #if os(macOS)
+            // The Mac app listens before it opens a store. The command-line tool gets its port
+            // from its opened store. Package clients and other platforms have no app listener.
+            if bundleExtension == "app" { environment.notifier = DarwinProcessNotifier() }
+        #endif
         return environment
     }
 

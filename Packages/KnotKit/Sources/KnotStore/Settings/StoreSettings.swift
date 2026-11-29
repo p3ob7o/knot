@@ -16,7 +16,8 @@ import Synchronization
 public final class StoreSettings: SettingsStore {
     private let database: StoreDatabase
     private let suiteName: String
-    private let current: Mutex<Watched>
+    private let view: View
+    private let observer: UUID
 
     private struct Watched {
         var value: Settings
@@ -35,7 +36,31 @@ public final class StoreSettings: SettingsStore {
         } catch {
             throw StoreErrors.knotError(error)
         }
-        current = Mutex(Watched(value: Self.merge(synced, device: Self.device(suiteName))))
+        let view = View(synced: synced, suiteName: suiteName)
+        self.view = view
+        observer = database.syncSettings.observe { [weak view] value in view?.publish(value) }
+    }
+
+    deinit {
+        database.syncSettings.remove(observer)
+    }
+
+    private final class View: Sendable {
+        let current: Mutex<Watched>
+        let suiteName: String
+
+        init(synced: Synced, suiteName: String) {
+            self.suiteName = suiteName
+            current = Mutex(Watched(value: StoreSettings.merge(synced, device: StoreSettings.device(suiteName))))
+        }
+
+        func publish(_ synced: Synced) {
+            let value = StoreSettings.merge(synced, device: StoreSettings.device(suiteName))
+            current.withLock { watched in
+                watched.value = value
+                for watcher in watched.watchers.values { watcher.yield(value) }
+            }
+        }
     }
 
     public func load() async throws(KnotError) -> Settings {
@@ -64,12 +89,12 @@ public final class StoreSettings: SettingsStore {
         let key = UUID()
         // The current value is given under the lock that records the subscriber, so no change
         // reaches it first.
-        current.withLock { watched in
+        view.current.withLock { watched in
             continuation.yield(watched.value)
             watched.watchers[key] = continuation
         }
         continuation.onTermination = { [weak self] _ in
-            _ = self?.current.withLock { $0.watchers.removeValue(forKey: key) }
+            _ = self?.view.current.withLock { $0.watchers.removeValue(forKey: key) }
         }
         return stream
     }
@@ -83,11 +108,7 @@ public final class StoreSettings: SettingsStore {
                 try synced.write(in: db)
                 db.afterNextTransaction { _ in
                     if let device { Self.writeDevice(device, suiteName: suiteName) }
-                    let value = Self.merge(synced, device: Self.device(suiteName))
-                    self.current.withLock { watched in
-                        watched.value = value
-                        for watcher in watched.watchers.values { watcher.yield(value) }
-                    }
+                    self.database.syncSettings.publish(synced)
                 }
             }
         } catch {
@@ -190,5 +211,35 @@ public final class StoreSettings: SettingsStore {
         settings.cleanupEnabled = synced.cleanupEnabled
         settings.englishVariant = synced.englishVariant
         return settings
+    }
+}
+
+/// Remembers the last committed snapshot so a subscriber added during a commit catches up.
+final class SyncedSettingsChanges: Sendable {
+    private struct State {
+        var latest: StoreSettings.Synced?
+        var observers: [UUID: @Sendable (StoreSettings.Synced) -> Void] = [:]
+    }
+
+    private let state = Mutex(State())
+
+    func observe(_ observer: @escaping @Sendable (StoreSettings.Synced) -> Void) -> UUID {
+        let id = UUID()
+        state.withLock {
+            $0.observers[id] = observer
+            if let latest = $0.latest { observer(latest) }
+        }
+        return id
+    }
+
+    func remove(_ id: UUID) {
+        _ = state.withLock { $0.observers.removeValue(forKey: id) }
+    }
+
+    func publish(_ synced: StoreSettings.Synced) {
+        state.withLock {
+            $0.latest = synced
+            for observer in $0.observers.values { observer(synced) }
+        }
     }
 }

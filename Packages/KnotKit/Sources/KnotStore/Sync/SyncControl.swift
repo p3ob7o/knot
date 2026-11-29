@@ -23,7 +23,9 @@ struct SyncControl {
     var fetchReady: Bool { row["fetch_ready"] }
 
     var partition: StatementArguments? {
-        guard let account: String = row["account_id"], let environment: String = row["environment"] else { return nil }
+        guard let account: String = row["account_digest"], let environment: String = row["environment"] else {
+            return nil
+        }
         return [account, environment]
     }
 
@@ -72,7 +74,7 @@ struct SyncControl {
     func state() throws -> Row? {
         guard let partition else { return nil }
         return try Row.fetchOne(
-            db, sql: "SELECT * FROM sync_state WHERE account_id = ? AND environment = ?", arguments: partition)
+            db, sql: "SELECT * FROM sync_state WHERE account_digest = ? AND environment = ?", arguments: partition)
     }
 
     func activeZone() throws -> StatementArguments? {
@@ -104,7 +106,7 @@ struct SyncControl {
         let control = try Self(db)
         try control.clearSend()
         try control.clearFetch()
-        try db.execute(sql: "DELETE FROM sync_orphan WHERE account_id IS NOT NULL")
+        try db.execute(sql: "DELETE FROM sync_orphan WHERE account_digest IS NOT NULL")
         try db.execute(sql: "UPDATE sync_state SET state_serialization = NULL, last_sync_at = NULL")
         try db.execute(
             sql: """

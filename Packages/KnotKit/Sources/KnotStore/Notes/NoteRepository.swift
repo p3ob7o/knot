@@ -150,13 +150,16 @@ public final class NoteRepository: NoteStore {
                 of: StoreCursor.self, bufferingPolicy: .bufferingNewest(1))
             let notices = notifier.storeChanges()
             let local = signals.subscribe()
-            let last = Mutex<StoreCursor?>(nil)
+            let initial = try? database.pool.read { db in
+                try Int64.fetchOne(db, sql: "SELECT counter FROM store_meta WHERE singleton = 1")
+            }
+            let last = Mutex<Int64?>(initial)
             let refresh: @Sendable () async -> Void = { [self] in
                 guard let next = try? await cursor() else { return }
                 last.withLock {
-                    if let shown = $0, shown.counter >= next.counter { return }
-                    $0 = next
-                    continuation.yield(next)
+                    let previous = $0
+                    $0 = max(previous ?? next.counter, next.counter)
+                    if let previous, previous < next.counter { continuation.yield(next) }
                 }
             }
             let task = Task {
@@ -451,12 +454,14 @@ public final class NoteRepository: NoteStore {
                 guard note.deletedAt != nil else { return .rollback(tx.cursor(tx.counter)) }
                 note.deletedAt = nil
                 try tx.put(note)
+                try tx.clearServerDelete(SyncRecordKey(.note, id.description))
                 noteID = id
             case .segment(let id):
                 guard var segment = try tx.segment(id) else { throw KnotError.notFound.with(.init(segmentID: id)) }
                 guard segment.deletedAt != nil else { return .rollback(tx.cursor(tx.counter)) }
                 segment.deletedAt = nil
                 try tx.put(segment)
+                try tx.clearServerDelete(SyncRecordKey(.segment, id.description))
                 noteID = segment.noteID
             case .replacedText(let id):
                 guard var segment = try tx.segment(id), segment.deletedAt == nil,
@@ -693,8 +698,8 @@ public final class NoteRepository: NoteStore {
                 job.kind == .transcribe
             else { throw KnotError.notFound.with(.init(segmentID: segmentID, jobID: jobID)) }
             try tx.refuseIfOpen(segmentID)
-            if let owner = segment.processingOwner, owner != tx.store.deviceID {
-                return .rollback(tx.read(segment))
+            guard try tx.mayApplyProcessing(segment, kind: .transcribe, job: jobID) else {
+                throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: jobID))
             }
             // A run that does not move on would add its words at every retry.
             if let resumeAt = run.resumeAt, resumeAt <= run.startsAt {
@@ -734,7 +739,7 @@ public final class NoteRepository: NoteStore {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
             }
             try tx.refuseIfOpen(segmentID)
-            if let owner = segment.processingOwner, owner != tx.store.deviceID {
+            guard try tx.mayApplyProcessing(segment, kind: .clean) else {
                 return .rollback(
                     CleanupApplied(
                         segment: tx.read(segment), note: tx.read(note), textReplaced: false, titleSet: false))
@@ -781,6 +786,7 @@ public final class NoteRepository: NoteStore {
             }
             guard segment.kind == .ink else { throw KnotError.illegalTransition.with(.init(segmentID: segmentID)) }
             try tx.refuseIfOpen(segmentID)
+            guard try tx.mayApplyProcessing(segment, kind: .recognise) else { return .rollback(tx.read(segment)) }
             let before = segment
             // A person's text stays; the recognised text replaces only recognised text.
             if TextPrecedence.mayReplace(segment.textOrigin, with: .recognised) {
@@ -801,14 +807,18 @@ public final class NoteRepository: NoteStore {
     @discardableResult
     public func saveJob(_ job: Job) async throws(KnotError) -> Job {
         try await write { tx in
-            guard try tx.exists(job.segmentID) else {
+            guard let segment = try tx.segment(job.segmentID) else {
                 throw KnotError.notFound.with(.init(segmentID: job.segmentID, jobID: job.id))
+            }
+            if let owner = segment.processingOwner, owner != tx.store.deviceID {
+                throw KnotError.revisionStale.with(.init(segmentID: job.segmentID, jobID: job.id))
             }
             var saved = job
             var wasFailed = false
             if let stored = try tx.job(job.id) {
                 let context = ErrorContext(segmentID: job.segmentID, jobID: job.id)
-                guard job.revision == stored.revision else { throw KnotError.revisionStale.with(context) }
+                guard job.revision == stored.revision, try tx.mayApplyProcessing(segment, kind: job.kind, job: job.id)
+                else { throw KnotError.revisionStale.with(context) }
                 if stored.state == .done, job.state != .done { throw KnotError.illegalTransition.with(context) }
                 var retried = false
                 if case .failed = stored.state {

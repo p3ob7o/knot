@@ -133,6 +133,7 @@ import Testing
             in: folders.make(), hooks: StoreHooks(statements: { statements.add($0) }))
         statements.clear()
         let receipt = try await replica.record()
+        _ = try await replica.record(15)
         try await replica.fetchReady()
         let send = try await replica.sync.beginSend(generation: replica.generation)
         let pending = try await replica.pending(send)
@@ -151,7 +152,8 @@ import Testing
         _ = try await replica.sync.diagnostics()
         let queries = Set(
             statements.all.filter {
-                Self.isQuery($0) && ($0.contains("sync_") || $0.contains("change_log"))
+                Self.isQuery($0)
+                    && ($0.contains("sync_") || $0.contains("change_log") || $0.contains("COUNT(*) FROM note"))
             })
         let plans = try await replica.db.pool.read { db in
             try queries.sorted().map { sql in
@@ -162,8 +164,14 @@ import Testing
             }
         }
         #expect(plans.count > 15)
+        #expect(plans.contains { $0.0.contains("COUNT(*) FROM note") })
         for (sql, plan) in plans {
             let scans = Self.unindexedScans(in: plan)
+            // The diagnostic explicitly totals the entire pending queue.
+            if sql == "SELECT COUNT(*) FROM change_log" {
+                #expect(!plan.isEmpty)
+                continue
+            }
             #expect(scans.isEmpty, "A sync query with no index:\n\(sql)\n\(plan)")
         }
         for (fragment, index) in [
@@ -210,7 +218,7 @@ import Testing
         let head = sql.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !head.hasPrefix("--") else { return false }
         if head.hasPrefix("SELECT") || head.hasPrefix("WITH") || head.hasPrefix("UPDATE") || head.hasPrefix("DELETE") {
-            return !head.hasPrefix("SELECT COUNT(*) FROM")
+            return true
         }
         return head.hasPrefix("INSERT") && head.contains("SELECT")
     }

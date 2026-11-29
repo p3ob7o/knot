@@ -337,6 +337,23 @@ final class StoreTransaction {
 
     func put(_ job: Job) throws { try JobRows.upsert(job, in: db) }
 
+    func mayApplyProcessing(_ segment: Segment, kind: JobKind, job: JobID? = nil) throws -> Bool {
+        if let owner = segment.processingOwner, owner != store.deviceID { return false }
+        if let job {
+            let generation = try Int.fetchOne(
+                db, sql: "SELECT owner_generation FROM job WHERE id = ?",
+                arguments: [job.description])
+            return generation == segment.ownerGeneration
+        }
+        // The existing cleanup/recognition ports do not carry a job ID. Once an earlier
+        // generation has a job of this kind, an unversioned callback cannot prove it is fresh.
+        let generations = try Int.fetchAll(
+            db, sql: "SELECT owner_generation FROM job WHERE segment_id = ? AND kind = ?",
+            arguments: [segment.id.description, kind.rawValue])
+        return generations.isEmpty
+            ? segment.ownerGeneration == 0 : generations.allSatisfy { $0 == segment.ownerGeneration }
+    }
+
     // MARK: History
 
     /// A move of a segment, kept under the capture's first piece for 30 days.
