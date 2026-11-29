@@ -57,10 +57,13 @@
 
             // The opt-in is device-local. Check it before even resolving the store's folder.
             let consent = CommandLineConsent(suite: suite)
+            let gateAccess: (@Sendable () -> Bool)? =
+                if override == nil, !refreshAccess, usesTwoProcessGateConsent { { true } } else { nil }
             let hasAccess =
-                refreshAccess
-                ? consent.isOn()
-                : UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true
+                gateAccess?()
+                ?? (refreshAccess
+                    ? consent.isOn()
+                    : UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true)
             guard hasAccess else { throw KnotError.accessOff }
             let locations: StoreLocations
             if let override {
@@ -79,7 +82,8 @@
             }
 
             let store = try OpenedStore.open(
-                locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids)
+                locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids,
+                toolAccessCheck: gateAccess)
             let settings: any SettingsStore =
                 refreshAccess ? MCPSettings(store: store.settings, consent: consent) : store.settings
             return AgentContext(
@@ -89,6 +93,21 @@
                 speech: LocalSpeechReadiness(settings: store.settings),
                 assets: ExportAssets(store: store.assets, notes: store.notes, locations: locations),
                 store: locations.database.path, input: StandardInput(), output: output)
+        }
+
+        // The isolated gate build grants consent only in this process, including for the
+        // transaction's recheck. Persisted values in the group suite take precedence over
+        // the argument domain, and writing the setting there would affect other builds.
+        private var usesTwoProcessGateConsent: Bool {
+            #if DEBUG
+                let prefix = "two-process-"
+                guard flavour == .dev, ProcessSigns.isAgent(environment),
+                    let worktree, worktree.hasPrefix(prefix), environment["KNOT_TWO_PROCESS_GATE"] == worktree
+                else { return false }
+                return UUID(uuidString: String(worktree.dropFirst(prefix.count))) != nil
+            #else
+                return false
+            #endif
         }
 
         private static func isTemporary(_ url: URL) -> Bool {

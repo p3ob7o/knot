@@ -1099,6 +1099,9 @@ step_two_process() (
     executable="$app/Contents/MacOS/Knot"
     tool_path="$app/Contents/MacOS/knot-dev"
     export KNOT_AGENT=1 KNOT_TWO_PROCESS_GATE="$folder"
+    # ProcessSigns treats this as a test process, so KnotStore keeps its install identity
+    # in the isolated store instead of creating an item in the development app's Keychain.
+    export XCTestSessionIdentifier="${folder#two-process-}"
 
     cleanup_two_process() {
         local status=$? app_status=0 deadline
@@ -1157,8 +1160,8 @@ step_two_process() (
         return 1
     }
 
-    # Foundation reads these options in a process-local defaults domain. The app and
-    # tool still use the shared suite, with no changes to its persistent preferences.
+    # The app reads the sync setting without changing the suite. The gate tool injects
+    # consent for this process, including the check inside the store transaction.
     : >"$run/app.out"
     KNOT_TWO_PROCESS_NOTE="$fixture" KNOT_TWO_PROCESS_CLEANUP=0 \
         "$executable" -ApplePersistenceIgnoreState YES -sync_enabled NO \
@@ -1167,7 +1170,7 @@ step_two_process() (
     wait_for_gate_marker "two-process: app ready" || return 1
 
     unset KNOT_CLI_STORE_ROOT
-    result="$(knot_start_tool "$tool_limit" "$tool_path" -command_line_access YES add "$fixture" --new --json)" ||
+    result="$(knot_start_tool "$tool_limit" "$tool_path" add "$fixture" --new --json)" ||
         return 1
     if ! python3 -I -c '
 import json, sys
