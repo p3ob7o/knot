@@ -125,7 +125,8 @@ actor SyncCore: SyncEngine {
 
     private func invalidate(_ generation: SyncGeneration) async -> KnotError? {
         var failure: KnotError?
-        for _ in 0..<2 {
+        let maxAttempts = 8
+        for attempt in 1...maxAttempts {
             do {
                 try await endRun(generation)
                 failure = nil
@@ -138,6 +139,12 @@ actor SyncCore: SyncEngine {
                 }
                 failure = error
                 guard error.code == KnotError.syncTransient.code || error.code == KnotError.storeBusy.code else {
+                    break
+                }
+                guard attempt < maxAttempts else { break }
+                do {
+                    try await Task.sleep(for: .milliseconds(25 * attempt))
+                } catch {
                     break
                 }
             }
@@ -195,9 +202,12 @@ actor SyncCore: SyncEngine {
                 fence = try await observe(.present(identity), for: id, generation: fence)
             }
             try check(id, fence)
-            if case .largeDelete = question, let checkpoint = try await repository.engineState(generation: fence) {
+            if case .largeDelete = question,
+                let token = SyncCheckpoint(try await repository.engineState(generation: fence)).token
+            {
                 try check(id, fence)
-                try await repository.saveEngineState(SyncCheckpoint.authorize(checkpoint), generation: fence)
+                try await repository.saveEngineState(
+                    SyncCheckpoint.Mode.consent(clock.now()).encode(token), generation: fence)
                 try check(id, fence)
             }
             try await repository.answer(question, answer, generation: fence)
@@ -233,22 +243,28 @@ actor SyncCore: SyncEngine {
     private func applyPause(_ question: SyncQuestion, for id: UUID) async -> KnotError? {
         guard run == id, ready, var fence = generation else { return nil }
         do {
-            switch question {
-            case .accountChanged, .environmentChanged, .signedOut:
+            let accountEvent =
+                switch question {
+                case .accountChanged, .environmentChanged, .signedOut: true
+                default: false
+                }
+            if accountEvent {
                 // Invalidate the old send before reading the authentication snapshot.
                 fence = try await advanceFence(for: id, change: beginRun)
+            }
+            try checkOwnership(id, fence)
+            try await repository.setQuestion(question, generation: fence)
+            questionRevision += 1
+            if accountEvent {
+                try checkOwnership(id, fence)
                 if question == .signedOut {
                     fence = try await bindSignedOut(for: id, generation: fence)
                 } else if let destination = try await transport.destination() {
                     try checkOwnership(id, fence)
                     fence = try await bindAccount(destination, for: id, generation: fence)
                 }
-            default:
-                break
             }
             try checkOwnership(id, fence)
-            try await repository.setQuestion(question, generation: fence)
-            questionRevision += 1
             try await publishIdleOrPause(for: id, repeatQuestion: true)
             return nil
         } catch {
@@ -347,15 +363,17 @@ actor SyncCore: SyncEngine {
         _ scope: StreamScope, for id: UUID, generation: SyncGeneration, forceInventory: Bool
     ) async throws(KnotError) {
         let checkpoint = SyncCheckpoint(try await repository.engineState(generation: generation))
-        // Consent satisfies the age check. A store-requested inventory still takes precedence.
-        let ageReference = checkpoint.authorized ? try await repository.diagnostics().lastSyncAt : clock.now()
-        let stale =
-            if let ageReference {
-                try await repository.needsInventory(at: ageReference, generation: generation)
-            } else {
-                false
-            }
-        let inventory = forceInventory || checkpoint.token == nil || stale
+        let stale: Bool
+        if case .consent(let date) = checkpoint.mode {
+            stale = clock.now().timeIntervalSince(date) >= 30 * 86_400
+        } else {
+            stale = try await repository.needsInventory(at: clock.now(), generation: generation)
+        }
+        let inventory = forceInventory || checkpoint.mode == .inventory || checkpoint.token == nil || stale
+        let mode = inventory ? SyncCheckpoint.Mode.inventory : checkpoint.mode
+        if inventory {
+            try await requireInventory(generation: generation)
+        }
         let fetch = try await repository.beginFetch(
             fullInventory: inventory, restartInventory: inventory, generation: generation)
         try check(id, generation)
@@ -363,7 +381,7 @@ actor SyncCore: SyncEngine {
             (event) throws(KnotError) in
             try await self.receive(
                 event, fetch: fetch, scope: scope, for: id, generation: generation,
-                authorized: checkpoint.authorized && !inventory)
+                mode: mode)
         }
 
         // Only a successfully completed fetch of this same zone may settle deletions.
@@ -373,7 +391,7 @@ actor SyncCore: SyncEngine {
         _ = try await repository.settleFetch(
             fetch, everyZoneSucceeded: true, opaqueInventoryZones: inventory ? [WireZone.stream.rawValue] : [],
             generation: generation)
-        if checkpoint.authorized, try await repository.question() == nil,
+        if mode != .ordinary,
             let marked = try await repository.engineState(generation: generation),
             let token = SyncCheckpoint(marked).token
         {
@@ -382,9 +400,14 @@ actor SyncCore: SyncEngine {
         }
     }
 
+    func requireInventory(generation: SyncGeneration) async throws(KnotError) {
+        try checkFence(generation)
+        try await repository.saveEngineState(SyncCheckpoint.Mode.inventory.encode(Data()), generation: generation)
+    }
+
     private func receive(
         _ event: WireFetchEvent, fetch: UUID, scope: StreamScope, for id: UUID, generation: SyncGeneration,
-        authorized: Bool
+        mode: SyncCheckpoint.Mode
     ) async throws(KnotError) {
         try check(id, generation)
         switch event {
@@ -414,8 +437,7 @@ actor SyncCore: SyncEngine {
                 mapped, deletions: removed, opaqueRecords: opaque, opaqueDeletions: removedOpaque, fetch: fetch,
                 generation: generation)
         case .state(let state):
-            try await repository.saveEngineState(
-                authorized ? SyncCheckpoint.authorize(state) : state, generation: generation)
+            try await repository.saveEngineState(mode.encode(state), generation: generation)
         }
     }
 
@@ -512,19 +534,49 @@ actor SyncCore: SyncEngine {
     }
 }
 
-/// Store the one-time consent beside the opaque transport checkpoint so a relaunch
-/// can resume the authorized upload. The transport still receives its original bytes.
+/// Store fetch requirements beside the transport checkpoint until a fetch settles.
 private struct SyncCheckpoint {
-    private static let authorization = Data("Knot.Consent.679f20b4-1837-4a8e-9716-265aa2e5e784\u{0}".utf8)
-    let token: Data?
-    let authorized: Bool
+    private static let prefix = Data("Knot.Fetch.679f20b4-1837-4a8e-9716-265aa2e5e784\u{0}".utf8)
+    private static let legacyConsent = Data("Knot.Consent.679f20b4-1837-4a8e-9716-265aa2e5e784\u{0}".utf8)
 
-    init(_ state: Data?) {
-        authorized = state?.starts(with: Self.authorization) == true
-        token = authorized ? state.map { Data($0.dropFirst(Self.authorization.count)) } : state
+    enum Mode: Equatable {
+        case ordinary
+        case inventory
+        case consent(Date)
+
+        func encode(_ token: Data) -> Data {
+            switch self {
+            case .ordinary: return token
+            case .inventory: return prefix + [0] + token
+            case .consent(let date):
+                var timestamp = date.timeIntervalSinceReferenceDate.bitPattern.bigEndian
+                return prefix + [1] + withUnsafeBytes(of: &timestamp) { Data($0) } + token
+            }
+        }
     }
 
-    static func authorize(_ state: Data) -> Data {
-        SyncCheckpoint(state).authorized ? state : authorization + state
+    let token: Data?
+    let mode: Mode
+
+    init(_ state: Data?) {
+        if let state, state.starts(with: Self.prefix) {
+            let payload = state.dropFirst(Self.prefix.count)
+            let bytes = MemoryLayout<UInt64>.size
+            if payload.first == 1, payload.count > bytes + 1 {
+                let timestamp = payload.dropFirst().withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
+                mode = .consent(Date(timeIntervalSinceReferenceDate: Double(bitPattern: UInt64(bigEndian: timestamp))))
+                token = Data(payload.dropFirst(bytes + 1))
+            } else {
+                mode = .inventory
+                token = payload.count > 1 ? Data(payload.dropFirst()) : nil
+            }
+        } else if let state, state.starts(with: Self.legacyConsent) {
+            // Older consent has no age and cannot exempt a replica from inventory.
+            mode = .inventory
+            token = Data(state.dropFirst(Self.legacyConsent.count))
+        } else {
+            mode = .ordinary
+            token = state
+        }
     }
 }

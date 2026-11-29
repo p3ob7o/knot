@@ -135,10 +135,26 @@ extension SyncCore {
         do throws(KnotError) {
             response = try await transport.send(batch.map(\.change), in: scope)
         } catch {
-            guard error.code == KnotError.syncLimitExceeded.code else { throw error }
-            try checkFence(generation)
-            try await split(batch, in: scope, send: send, generation: generation)
-            return
+            if error.code == KnotError.syncUnknownItem.code {
+                try checkFence(generation)
+                let rejected = batch.compactMap { outgoing -> SyncSentRecord? in
+                    // An operation error cannot acknowledge a particular tagless delete.
+                    guard case .known(let record) = outgoing.source,
+                        record.value != nil || record.systemFields != nil
+                    else { return nil }
+                    return SyncSentRecord(record, outcome: .unknownItem)
+                }
+                if !rejected.isEmpty {
+                    try await repository.recordSentBatch(rejected, send: send, generation: generation)
+                }
+                // Opaque and unacknowledged records cannot set inventory evidence in the store.
+                try await requireInventory(generation: generation)
+            } else if error.code == KnotError.syncLimitExceeded.code {
+                try checkFence(generation)
+                try await split(batch, in: scope, send: send, generation: generation)
+                return
+            }
+            throw error
         }
         try checkFence(generation)
         var sent: [SyncSentRecord] = []

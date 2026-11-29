@@ -206,6 +206,9 @@ actor SimulatedTransport: SyncTransport {
     private var maxBatch: Int?
     private var oversized: Set<WireAddress> = []
     private var destinationHook: (@Sendable () async -> Void)?
+    private var destinationFailure: KnotError?
+    private var interruptRecovery = false
+    private var interruptInventory = false
     private var replay = false
     private var replayed: [WireSave] = []
     private var ordered: [WireSave] = []
@@ -221,7 +224,10 @@ actor SimulatedTransport: SyncTransport {
     }
 
     func changeDestination(_ destination: SyncDestination?) { current = destination }
-    func failNextSend(_ error: KnotError) { sendFailure = error }
+    func failNextSend(_ error: KnotError, interruptRecovery: Bool = false) {
+        sendFailure = error
+        self.interruptRecovery = interruptRecovery
+    }
     func partiallyLimitNextBatch() { partialLimit = true }
     func fetchTokens() -> [Data?] { tokens }
     func failNextFetch(_ error: KnotError) { failure = error }
@@ -231,12 +237,17 @@ actor SimulatedTransport: SyncTransport {
     func limitBatch(to max: Int?) { maxBatch = max }
     func rejectOversized(_ address: WireAddress) { oversized.insert(address) }
     func onNextDestination(_ hook: @escaping @Sendable () async -> Void) { destinationHook = hook }
+    func failNextDestination(_ error: KnotError) { destinationFailure = error }
     func replayNextFetch() { replay = true }
     func replay(_ record: WireSave) { replayed.append(record) }
     func deliverNextFetch(inOrder records: [WireSave]) { ordered = records }
     func operations() -> [Operation] { log }
 
-    func destination() async -> SyncDestination? {
+    func destination() async throws(KnotError) -> SyncDestination? {
+        if let failure = destinationFailure {
+            destinationFailure = nil
+            throw failure
+        }
         let snapshot = current
         if let hook = destinationHook {
             destinationHook = nil
@@ -274,6 +285,11 @@ actor SimulatedTransport: SyncTransport {
         for record in batches {
             try check(request.scope.destination)
             try await receive(.batch(records: [record], deletions: []))
+            if request.state == nil, interruptInventory {
+                interruptInventory = false
+                try await receive(.state(delivery.state))
+                throw .syncTransient
+            }
             if let hook = fetchHook {
                 fetchHook = nil
                 try await hook()
@@ -294,6 +310,8 @@ actor SimulatedTransport: SyncTransport {
         log.append(.send(changes.count))
         if let sendFailure {
             self.sendFailure = nil
+            interruptInventory = interruptRecovery
+            interruptRecovery = false
             throw sendFailure
         }
         if let maxBatch, changes.count > maxBatch { throw .syncLimitExceeded }

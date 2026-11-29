@@ -139,15 +139,16 @@ import Testing
         #expect(await replica.status() == .off)
     }
 
-    @Test func stopRetriesTransientFailureBeforeReturning() async throws {
+    @Test(arguments: [[KnotError.syncTransient], [.storeBusy, .storeBusy]])
+    func stopRetriesTransientFailureBeforeReturning(failures: [KnotError]) async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let replica = try sim.replica(0)
-        let fault = StartupFault()
+        let fault = StartupFault(count: failures.count)
         let engine = SyncCore(
             repository: replica.store.sync, transport: replica.transport, clock: replica.clock,
             endRun: { (generation) throws(KnotError) in
-                if await fault.take() { throw .syncTransient }
+                if let index = await fault.takeIndex() { throw failures[index] }
                 try await replica.store.sync.stop(generation)
             })
         await engine.start()
@@ -164,11 +165,17 @@ import Testing
 }
 
 private actor StartupFault {
-    private var first = true
+    private let count: Int
+    private var next = 0
 
-    func take() -> Bool {
-        defer { first = false }
-        return first
+    init(count: Int = 1) { self.count = count }
+
+    func take() -> Bool { takeIndex() != nil }
+
+    func takeIndex() -> Int? {
+        guard next < count else { return nil }
+        defer { next += 1 }
+        return next
     }
 }
 

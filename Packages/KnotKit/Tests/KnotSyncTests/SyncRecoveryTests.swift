@@ -253,7 +253,8 @@ import Testing
         #expect(try await b.notes.stream(after: nil, limit: 10).notes.count == 2)
     }
 
-    @Test func consentAfterLongAbsenceUploadsTheRetainedInventoryAcrossRestart() async throws {
+    @Test(arguments: [0, 40])
+    func consentAfterLongAbsenceExpiresAcrossRestart(additionalDays: Int) async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let install = FakeInstallIdentity()
@@ -279,8 +280,13 @@ import Testing
         try replica.store.database.close()
 
         let reopened = try sim.replica(0, install: install)
-        reopened.clock.advance(by: 31 * 86_400)
+        reopened.clock.advance(by: Double(31 + additionalDays) * 86_400)
         try await reopened.sync()
+        if additionalDays > 0 {
+            #expect(await reopened.transport.operations() == [.fetch(inventory: true)])
+            #expect(await reopened.status() == .paused(question))
+            return
+        }
         #expect(await reopened.transport.operations() == [.fetch(inventory: false), .send(4), .send(1)])
         let records = await sim.cloud.records(in: destination)
         #expect((notes + segments).allSatisfy { records[$0] != nil })
@@ -304,6 +310,53 @@ import Testing
         #expect(try await replica.store.sync.diagnostics().pending == 0)
         let records = await sim.cloud.records(in: ReplicaSimulation.development)
         #expect(records[WireAddress(.note, receipt.noteID.description)] != nil)
+    }
+
+    @Test(arguments: [false, true])
+    func interruptedUnknownItemInventoryRestartsFromTheBeginning(opaqueOnly: Bool) async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let install = FakeInstallIdentity()
+        let replica = try sim.replica(0, install: install)
+        let destination = ReplicaSimulation.development
+        let serverReplica = try sim.replica(1)
+        var opaque: WireRecord?
+        if opaqueOnly {
+            let record = WireRecord(
+                address: WireAddress(zone: .stream, kind: "Future", name: "pending-opaque"),
+                fields: ["value": .int(1)])
+            opaque = record
+            await sim.cloud.insert(record, in: destination)
+            try await replica.sync()
+            await sim.cloud.removeStream(destination, reason: .deleted)
+        }
+        let kept = try await serverReplica.capture("The server still holds this note")
+        let segment = try #require(kept.segmentIDs.first)
+        try await serverReplica.sync()
+        try await replica.sync()
+        if opaqueOnly {
+            await replica.core.answer(.zoneRemoved(.deleted), .upload)
+        } else {
+            try await replica.edit(segment, "Pending edit")
+        }
+        await replica.transport.failNextSend(.syncUnknownItem, interruptRecovery: true)
+        let before = await replica.transport.operations().count
+        try await fails(.syncTransient) { try await replica.sync() }
+        #expect(
+            Array(await replica.transport.operations().dropFirst(before)) == [
+                .fetch(inventory: opaqueOnly), .send(1), .fetch(inventory: true),
+            ])
+        await replica.core.stop()
+        try replica.store.database.close()
+
+        let reopened = try sim.replica(0, install: install)
+        try await reopened.sync()
+        #expect(await reopened.transport.operations() == [.fetch(inventory: true), .send(1)])
+        #expect(try await reopened.notes.note(kept.noteID)?.isShown == true)
+        let remote = await sim.cloud.records(in: destination)
+        #expect(remote[WireAddress(.note, kept.noteID.description)] != nil)
+        if let opaque { #expect(remote[opaque.address]?.record.fields == opaque.fields) }
+        #expect(try await reopened.store.sync.diagnostics().pending == 0)
     }
 
     @Test func committedCancelledSendFetchesBeforeRetrying() async throws {
@@ -451,6 +504,27 @@ import Testing
         }
         try await replica.sync()
         #expect(await replica.status() == .paused(.accountChanged))
+        #expect(try await replica.store.sync.diagnostics().pending == 2)
+    }
+
+    @Test func failedAccountLookupLeavesThePausePersisted() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        let receipt = try await replica.capture("Keep this local while account lookup fails")
+        let before = await replica.transport.operations()
+        await replica.transport.failNextDestination(.syncTransient)
+        try await fails(.syncTransient) {
+            try await replica.core.pause(.accountChanged, generation: replica.fence())
+        }
+        #expect(try await replica.store.sync.question() == .accountChanged)
+        await replica.core.stop()
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(await replica.transport.operations() == before)
+        let remote = await sim.cloud.records(in: ReplicaSimulation.development)
+        #expect(remote[WireAddress(.note, receipt.noteID.description)] == nil)
         #expect(try await replica.store.sync.diagnostics().pending == 2)
     }
 
