@@ -32,7 +32,9 @@ import Testing
     ]
 
     /// The partial indexes whose scan reads only the rows a query wants.
-    static let boundedIndexes = ["capture_open", "note_stream", "note_deleted", "segment_deleted"]
+    static let boundedIndexes = [
+        "capture_open", "note_stream", "note_deleted", "segment_deleted", "note_sendable", "segment_sendable",
+    ]
 
     /// The plan lines of one statement that scan whole what grows with the notes. Every scan is
     /// one unless it is shown to read only what it wants.
@@ -121,6 +123,56 @@ import Testing
         print(
             "The plan of every query in the NoteStore contract:\n"
                 + plans.map { "\($0.sql)\n    " + $0.plan.joined(separator: "\n    ") }.joined(separator: "\n\n"))
+    }
+
+    @Test func syncQueriesUseTheirScopeAndRecordIndexes() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let statements = Statements()
+        let replica = try await SyncStoreTests.Replica(
+            in: folders.make(), hooks: StoreHooks(statements: { statements.add($0) }))
+        statements.clear()
+        let receipt = try await replica.record()
+        try await replica.fetchReady()
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        let pending = try await replica.pending(send)
+        try await replica.acknowledge(pending, send: send)
+        let fetch = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        let parent: NoteID = replica.captures.ids.make()
+        let segment = try replica.segment(in: parent)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.segment(segment, assetUpload: nil))], fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(Note(id: parent, createdAt: Captures.base)))],
+            fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(
+            fetch, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
+        #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
+        _ = try await replica.sync.diagnostics()
+        let queries = Set(
+            statements.all.filter {
+                Self.isQuery($0) && ($0.contains("sync_") || $0.contains("change_log"))
+            })
+        let plans = try await replica.db.pool.read { db in
+            try queries.sorted().map { sql in
+                let arguments = StatementArguments(
+                    Array(repeating: DatabaseValue.null, count: sql.filter { $0 == "?" }.count))
+                let details = try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN \(sql)", arguments: arguments)
+                return (sql, details.map { $0["detail"] as String })
+            }
+        }
+        #expect(plans.count > 15)
+        for (sql, plan) in plans {
+            let scans = Self.unindexedScans(in: plan)
+            #expect(scans.isEmpty, "A sync query with no index:\n\(sql)\n\(plan)")
+        }
+        for (fragment, index) in [
+            ("FROM change_log AS c INDEXED BY", "change_log_send_order"),
+            ("FROM sync_orphan INDEXED BY", "sync_orphan_parent"),
+        ] {
+            let plan = try #require(plans.first { $0.0.contains(fragment) }?.1)
+            #expect(plan.contains { $0.contains(index) }, "Expected \(index) in \(plan)")
+        }
     }
 
     /// A stream page is one query, whatever its size, and reading a note is one for the note

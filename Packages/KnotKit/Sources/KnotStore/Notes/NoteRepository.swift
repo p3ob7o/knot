@@ -13,6 +13,7 @@ import Synchronization
 public final class NoteRepository: NoteStore {
     public let database: StoreDatabase
     private let signals = ChangeSignals()
+    private let notifier: (any ProcessNotifier)?
     private let log = KnotLog(.store)
     private let seams = Mutex(Seams())
 
@@ -22,8 +23,9 @@ public final class NoteRepository: NoteStore {
         var failures: [KnotError] = []
     }
 
-    public init(database: StoreDatabase) {
+    public init(database: StoreDatabase, notifier: (any ProcessNotifier)? = nil) {
         self.database = database
+        self.notifier = notifier
     }
 
     // MARK: Seams for the tracer and the soak
@@ -63,7 +65,7 @@ public final class NoteRepository: NoteStore {
     }
 
     /// Runs `body` as one write transaction, and signals the new cursor when the counter moved.
-    private func write<Value: Sendable>(
+    func write<Value: Sendable>(
         _ body: @escaping @Sendable (StoreTransaction) throws -> Completion<Value>
     ) async throws(KnotError) -> Value {
         let store = database
@@ -104,13 +106,16 @@ public final class NoteRepository: NoteStore {
         } catch {
             throw StoreErrors.knotError(error)
         }
-        if let reached { signals.send(cursor(reached)) }
+        if let reached {
+            signals.send(cursor(reached))
+            notifier?.postStoreChanged()
+        }
         return try result.get()
     }
 
     /// Runs `body` on a reader connection, in one read transaction. Only a read that answers
     /// with the counter loads it.
-    private func read<Value: Sendable>(
+    func read<Value: Sendable>(
         counter: Bool = false, _ body: @escaping @Sendable (StoreTransaction) throws -> Value
     ) async throws(KnotError) -> Value {
         let store = database
@@ -132,7 +137,55 @@ public final class NoteRepository: NoteStore {
         try await read(counter: true) { tx in tx.cursor(tx.counter) }
     }
 
-    public func changeSignals() -> AsyncStream<StoreCursor> { signals.subscribe() }
+    public func changeSignals() -> AsyncStream<StoreCursor> {
+        #if os(macOS)
+            if let notifier { return observingProcesses(notifier) }
+        #endif
+        return signals.subscribe()
+    }
+
+    #if os(macOS)
+        private func observingProcesses(_ notifier: any ProcessNotifier) -> AsyncStream<StoreCursor> {
+            let (stream, continuation) = AsyncStream.makeStream(
+                of: StoreCursor.self, bufferingPolicy: .bufferingNewest(1))
+            let notices = notifier.storeChanges()
+            let local = signals.subscribe()
+            let last = Mutex<StoreCursor?>(nil)
+            let refresh: @Sendable () async -> Void = { [self] in
+                guard let next = try? await cursor() else { return }
+                last.withLock {
+                    if let shown = $0, shown.counter >= next.counter { return }
+                    $0 = next
+                    continuation.yield(next)
+                }
+            }
+            let task = Task {
+                await refresh()
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        for await _ in notices { await refresh() }
+                    }
+                    group.addTask {
+                        for await _ in local { await refresh() }
+                    }
+                    group.addTask {
+                        let events = NotificationCenter.default.notifications(
+                            named: Notification.Name("NSApplicationDidBecomeActiveNotification"))
+                        for await _ in events { await refresh() }
+                    }
+                    group.addTask {
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                            await refresh()
+                        }
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+            return stream
+        }
+    #endif
 
     // MARK: Captures
 
@@ -640,6 +693,9 @@ public final class NoteRepository: NoteStore {
                 job.kind == .transcribe
             else { throw KnotError.notFound.with(.init(segmentID: segmentID, jobID: jobID)) }
             try tx.refuseIfOpen(segmentID)
+            if let owner = segment.processingOwner, owner != tx.store.deviceID {
+                return .rollback(tx.read(segment))
+            }
             // A run that does not move on would add its words at every retry.
             if let resumeAt = run.resumeAt, resumeAt <= run.startsAt {
                 throw KnotError.illegalTransition.with(.init(segmentID: segmentID, jobID: jobID))
@@ -678,6 +734,11 @@ public final class NoteRepository: NoteStore {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
             }
             try tx.refuseIfOpen(segmentID)
+            if let owner = segment.processingOwner, owner != tx.store.deviceID {
+                return .rollback(
+                    CleanupApplied(
+                        segment: tx.read(segment), note: tx.read(note), textReplaced: false, titleSet: false))
+            }
             var textReplaced = false
             if case .cleaned(let body) = result.outcome, TextPrecedence.mayReplace(segment.textOrigin, with: .cleaned) {
                 try segment.replaceText(body, origin: .cleaned)

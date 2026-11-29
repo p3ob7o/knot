@@ -9,6 +9,9 @@ public struct OpenedStore: Sendable {
     public let assets: AssetRepository
     public let settings: StoreSettings
     public let fetcher: LocalAssetFetcher
+    public let installIdentity: any InstallIdentity
+    public let notifier: DarwinProcessNotifier
+    public let sync: SyncRepository
 
     /// Opens the store at `locations` and makes its ports.
     ///
@@ -16,17 +19,21 @@ public struct OpenedStore: Sendable {
     public static func open(
         locations: StoreLocations, role: StoreRole, settingsSuite: String, clock: any WallClock = SystemWallClock(),
         ids: any IDGenerator = SystemIDGenerator(), creation: StoreCreation = StoreCreation(),
-        hooks: StoreHooks = StoreHooks()
+        hooks: StoreHooks = StoreHooks(), installIdentity: (any InstallIdentity)? = nil
     ) throws(KnotError) -> OpenedStore {
         let database = try StoreDatabase.open(
-            locations: locations, role: role, clock: clock, ids: ids, creation: creation, hooks: hooks)
+            locations: locations, role: role, clock: clock, ids: ids, creation: creation, hooks: hooks,
+            installIdentity: installIdentity)
         return try OpenedStore(database: database, settingsSuite: settingsSuite)
     }
 
     /// The ports of a store that is already open.
     public init(database: StoreDatabase, settingsSuite: String) throws(KnotError) {
         self.database = database
-        notes = NoteRepository(database: database)
+        installIdentity = database.installIdentity
+        notifier = DarwinProcessNotifier(storeID: database.storeID)
+        notes = NoteRepository(database: database, notifier: notifier)
+        sync = SyncRepository(notes: notes)
         assets = AssetRepository(locations: database.locations, database: database)
         settings = try StoreSettings(database: database, suiteName: settingsSuite)
         fetcher = LocalAssetFetcher(notes: notes, assets: assets)
@@ -43,7 +50,9 @@ public struct OpenedStore: Sendable {
 /// `Sources/KnotApp/`.
 public enum KnotStoreLive {
     public static func wire(_ environment: AppEnvironment) -> AppEnvironment {
-        environment
+        var environment = environment
+        if let identity = KeychainInstallIdentity.forAppProcess() { environment.installIdentity = identity }
+        return environment
     }
 
     public static func wire(_ environment: AppEnvironment, store: OpenedStore) -> AppEnvironment {
@@ -52,6 +61,8 @@ public enum KnotStoreLive {
         environment.assets = store.assets
         environment.settings = store.settings
         environment.fetcher = store.fetcher
+        environment.installIdentity = store.installIdentity
+        environment.notifier = store.notifier
         return environment
     }
 }

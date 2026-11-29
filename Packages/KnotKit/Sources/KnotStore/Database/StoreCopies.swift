@@ -299,6 +299,7 @@ public enum StoreCopies {
             try db.execute(
                 sql: "UPDATE store_meta SET store_id = ?, generation = ? WHERE singleton = 1",
                 arguments: [journal.storeID.description, raised])
+            if try db.tableExists("sync_control") { try SyncControl.resetForRestore(in: db) }
             // A file the copy names that is gone, as one purged after the copy was made, shows as
             // missing: its row says it is not on this device.
             var missing: [AssetID] = []

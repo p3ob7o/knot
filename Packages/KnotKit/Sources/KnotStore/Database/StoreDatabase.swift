@@ -93,10 +93,13 @@ public final class StoreDatabase: Sendable {
     let hooks: StoreHooks
     let clock: any WallClock
     let ids: any IDGenerator
+    let installIdentity: any InstallIdentity
+    let syncTriggers: SyncTriggerGate
 
     private init(
         locations: StoreLocations, meta: StoreMeta, pool: DatabasePool, files: StoreFiles, layer: any FileLayer,
-        hooks: StoreHooks, clock: any WallClock, ids: any IDGenerator
+        hooks: StoreHooks, clock: any WallClock, ids: any IDGenerator, identity: (any InstallIdentity)?,
+        syncTriggers: SyncTriggerGate
     ) {
         self.locations = locations
         self.storeID = meta.storeID
@@ -110,6 +113,8 @@ public final class StoreDatabase: Sendable {
         self.hooks = hooks
         self.clock = clock
         self.ids = ids
+        self.installIdentity = identity ?? StoreInstallIdentity(id: meta.deviceID.uuid)
+        self.syncTriggers = syncTriggers
     }
 
     /// Opens the store at `locations`, creating it when the app opens a folder with none.
@@ -127,7 +132,7 @@ public final class StoreDatabase: Sendable {
         locations: StoreLocations, role: StoreRole, clock: any WallClock = SystemWallClock(),
         ids: any IDGenerator = SystemIDGenerator(), creation: StoreCreation = StoreCreation(),
         migrations: [StoreSchema.Migration] = StoreSchema.migrations, hooks: StoreHooks = StoreHooks(),
-        fileLayer: any FileLayer = PosixFileLayer()
+        fileLayer: any FileLayer = PosixFileLayer(), installIdentity: (any InstallIdentity)? = nil
     ) throws(KnotError) -> StoreDatabase {
         let files = locations.durableFiles(layer: fileLayer)
         let latest = migrations.last?.version ?? 0
@@ -150,17 +155,22 @@ public final class StoreDatabase: Sendable {
         }
         try checkHeader(at: locations.database, latest: latest)
         try checkJournaledVersion(at: locations.database, latest: latest)
-        let pool = try openPool(at: path, hooks: hooks)
+        let syncTriggers = SyncTriggerGate()
+        let pool = try openPool(at: path, hooks: hooks, syncTriggers: syncTriggers)
         do {
             try setWriterDurability(pool)
             let found = try pool.read { db in try (version: Self.userVersion(db), meta: StoreMeta.fetch(db)) }
             guard found.version <= latest else { throw KnotError.storeNewerThanBuild }
-            guard let meta = found.meta else { throw KnotError.storeNotCreatedByKnot }
+            guard var meta = found.meta else { throw KnotError.storeNotCreatedByKnot }
             if found.version < latest {
                 guard role == .app else { throw KnotError.storeOlderThanTool }
                 try StoreCopies.migrate(
                     pool: pool, from: found.version, migrations: migrations, locations: locations, files: files,
                     clock: clock, hooks: hooks)
+            }
+            let identity = role == .app ? (installIdentity ?? KeychainInstallIdentity.forAppProcess()) : nil
+            if let identity, latest >= 4 {
+                meta = try bindInstall(identity.installID(), using: pool, ids: ids)
             }
             try protectFiles(at: locations)
             if role == .app {
@@ -174,10 +184,28 @@ public final class StoreDatabase: Sendable {
             if role == .app { try recordGeneration(meta.generation, in: locations, files: files) }
             return StoreDatabase(
                 locations: locations, meta: meta, pool: pool, files: files, layer: fileLayer, hooks: hooks,
-                clock: clock, ids: ids)
+                clock: clock, ids: ids, identity: identity, syncTriggers: syncTriggers)
         } catch {
             try? pool.close()
             throw StoreErrors.knotError(error)
+        }
+    }
+
+    private static func bindInstall(
+        _ install: UUID, using pool: DatabasePool, ids: any IDGenerator
+    ) throws -> StoreMeta {
+        try pool.write { db in
+            guard var meta = try StoreMeta.fetch(db) else { throw KnotError.storeDamaged }
+            let stored = try String.fetchOne(db, sql: "SELECT install_id FROM store_meta WHERE singleton = 1")
+            if stored == install.uuidString { return meta }
+            if stored != nil {
+                meta.deviceID = ids.make()
+                try SyncControl.resetForRestore(in: db)
+            }
+            try db.execute(
+                sql: "UPDATE store_meta SET install_id = ?, device_id = ? WHERE singleton = 1",
+                arguments: [install.uuidString, meta.deviceID.description])
+            return meta
         }
     }
 
@@ -190,7 +218,9 @@ public final class StoreDatabase: Sendable {
 
     /// The configuration of every connection: WAL, foreign keys, a five-second busy timeout,
     /// `fullfsync`, and the search function the triggers call.
-    static func configuration(readonly: Bool = false, hooks: StoreHooks = StoreHooks()) -> Configuration {
+    static func configuration(
+        readonly: Bool = false, hooks: StoreHooks = StoreHooks(), syncTriggers: SyncTriggerGate? = nil
+    ) -> Configuration {
         var configuration = Configuration()
         configuration.readonly = readonly
         configuration.foreignKeysEnabled = true
@@ -202,6 +232,10 @@ public final class StoreDatabase: Sendable {
             // own, which this sets again.
             try db.execute(sql: "PRAGMA busy_timeout = 5000")
             db.add(function: SearchWords.function)
+            db.add(
+                function: DatabaseFunction("knot_sync_applying", argumentCount: 0) { _ in
+                    syncTriggers?.isApplying ?? false
+                })
             if let statements {
                 db.trace(options: .statement) { event in
                     if case .statement(let statement) = event { statements(statement.sql) }
@@ -214,9 +248,11 @@ public final class StoreDatabase: Sendable {
         return configuration
     }
 
-    private static func openPool(at path: String, hooks: StoreHooks) throws(KnotError) -> DatabasePool {
+    private static func openPool(
+        at path: String, hooks: StoreHooks, syncTriggers: SyncTriggerGate
+    ) throws(KnotError) -> DatabasePool {
         do {
-            return try DatabasePool(path: path, configuration: configuration(hooks: hooks))
+            return try DatabasePool(path: path, configuration: configuration(hooks: hooks, syncTriggers: syncTriggers))
         } catch {
             throw StoreErrors.openError(error)
         }

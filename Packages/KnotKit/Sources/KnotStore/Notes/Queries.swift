@@ -235,18 +235,21 @@ extension StoreTransaction {
         // Two queries, each on its index: notes deleted before the date, then notes left empty
         // and unchanged since then.
         var notes = try Row.fetchAll(
-            db, sql: "SELECT id, revision, deleted_at FROM note WHERE deleted_at < ? LIMIT ?",
+            db,
+            sql: """
+                SELECT id, revision, deleted_at FROM note WHERE deleted_at < ?
+                    AND \(Self.serverDeleteIsOldEnough("note")) LIMIT ?
+                """,
             arguments: [cutoff, budget])
         if notes.count < budget {
-            let deleted = Set(notes.map { $0["id"] as String })
             notes += try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT id, revision, deleted_at FROM note WHERE updated_at < ?
+                    SELECT id, revision, deleted_at FROM note WHERE updated_at < ? AND deleted_at IS NULL
                         AND NOT EXISTS (SELECT 1 FROM segment WHERE segment.note_id = note.id AND segment.deleted_at IS NULL)
                     LIMIT ?
-                    """, arguments: [cutoff, budget]
-            ).filter { !deleted.contains($0["id"] as String) }.prefix(budget - notes.count)
+                    """, arguments: [cutoff, budget - notes.count]
+            )
         }
         for row in notes {
             guard budget > 0 else {
@@ -283,7 +286,11 @@ extension StoreTransaction {
             return PurgeBatch(removed: removed, assets: assets, keptFileNames: keptNames, more: true)
         }
         let segments = try Row.fetchAll(
-            db, sql: "SELECT \(SegmentRows.columns) FROM segment WHERE deleted_at < ? LIMIT ?",
+            db,
+            sql: """
+                SELECT \(SegmentRows.columns) FROM segment WHERE deleted_at < ?
+                    AND \(Self.serverDeleteIsOldEnough("segment")) LIMIT ?
+                """,
             arguments: [cutoff, budget])
         for row in segments {
             guard let dropped = try drop(try SegmentRows.decode(row), at: purgedAt, budget: &budget) else {
@@ -301,6 +308,16 @@ extension StoreTransaction {
             arguments: [cutoff, budget])
         budget -= db.changesCount
         return PurgeBatch(removed: removed, assets: assets, keptFileNames: keptNames, more: budget <= 0)
+    }
+
+    private static func serverDeleteIsOldEnough(_ table: String) -> String {
+        """
+        NOT EXISTS (SELECT 1 FROM sync_delete_clock AS d JOIN sync_state AS s
+            ON s.account_id = d.account_id AND s.environment = d.environment
+            WHERE d.record_type = '\(table)' AND d.record_id = \(table).id
+                AND d.deleted_at = \(table).deleted_at
+                AND (s.newest_server_date IS NULL OR s.newest_server_date - d.server_date < 2592000))
+        """
     }
 
     private func hasSegment(_ note: NoteID) throws -> Bool {
