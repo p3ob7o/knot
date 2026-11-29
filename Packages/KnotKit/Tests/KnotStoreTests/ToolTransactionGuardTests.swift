@@ -201,8 +201,8 @@ import Testing
             }
             try await group.waitForAll()
         }
-        // Neither SQL commit publishes a grant. The newer save supersedes the delayed grant.
-        #expect(accessAtCommit.withLock { $0 } == [false, false])
+        // The trace also sees WAL read commits. Consent stays off through both saves.
+        #expect(accessAtCommit.withLock { $0.allSatisfy { !$0 } })
         #expect(!defaults.bool(forKey: key))
         await expectFailure(.accessOff) {
             try OpenedStore.open(locations: app.database.locations, role: .tool, settingsSuite: suite)
@@ -240,6 +240,51 @@ import Testing
         #expect(try await app.settings.load() == initial)
         await expectFailure(.accessOff) {
             try OpenedStore.open(locations: app.database.locations, role: .tool, settingsSuite: suite)
+        }
+    }
+
+    @Test func committedSettingsPublishWhileAnotherWriterHoldsTheLock() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let suite = folders.settingsSuite()
+        let app = try OpenedStore.open(locations: .testing(root: folders.make()), role: .app, settingsSuite: suite)
+        defer { try? app.database.close() }
+        let other = try StoreDatabase.open(locations: app.database.locations, role: .app)
+        defer { try? other.close() }
+        let afterCommit = Gate()
+        let writerLocked = Gate()
+        try await app.database.pool.writeWithoutTransaction { db in
+            // A second BEGIN IMMEDIATE would fail immediately in this test.
+            try db.execute(sql: "PRAGMA busy_timeout = 0")
+            db.afterNextTransaction { _ in afterCommit.stop() }
+        }
+        var updates = app.settings.changes().makeAsyncIterator()
+        var settings = try #require(await updates.next())
+        settings.commandLineAccess = true
+        settings.cleanupEnabled.toggle()
+        let saved = settings
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            defer {
+                afterCommit.release()
+                writerLocked.release()
+            }
+            group.addTask { try await app.settings.save(saved) }
+            try #require(await afterCommit.untilReached())
+            group.addTask {
+                try await other.pool.writeWithoutTransaction { db in
+                    try db.inTransaction(.immediate) {
+                        writerLocked.stop()
+                        return .rollback
+                    }
+                }
+            }
+            try #require(await writerLocked.untilReached())
+            afterCommit.release()
+            // The only task that can finish before the writer is released is the save.
+            _ = try await group.next()
+            #expect(try await app.settings.load() == saved)
+            #expect(await updates.next() == saved)
         }
     }
 

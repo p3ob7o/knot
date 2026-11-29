@@ -19,6 +19,7 @@ public final class StoreSettings: SettingsStore {
     private let suiteName: String
     /// A local save ID per suite. The key keeps the suite name out of the database.
     private let deviceSaveKey: String
+    private let devicePublication: DevicePublication
     private let view: View
     private let observer: UUID
 
@@ -27,11 +28,23 @@ public final class StoreSettings: SettingsStore {
         var watchers: [UUID: AsyncStream<Settings>.Continuation] = [:]
     }
 
+    private final class DevicePublication: Sendable {
+        let lock = Mutex(())
+    }
+
+    private static let devicePublications = Mutex<[String: DevicePublication]>([:])
+
     /// - Parameter suiteName: the named defaults suite of this device's settings, never the
     ///   standard domain.
     public init(database: StoreDatabase, suiteName: String) throws(KnotError) {
         self.database = database
         self.suiteName = suiteName
+        devicePublication = Self.devicePublications.withLock { publications in
+            if let existing = publications[suiteName] { return existing }
+            let publication = DevicePublication()
+            publications[suiteName] = publication
+            return publication
+        }
         let suiteDigest = Data(SHA256.hash(data: Data(suiteName.utf8))).base64EncodedString()
         deviceSaveKey = "local-device-settings-save-id/" + suiteDigest
         guard UserDefaults(suiteName: suiteName) != nil else { throw KnotError.unexpected }
@@ -155,14 +168,18 @@ public final class StoreSettings: SettingsStore {
                     database.syncSettings.publish(synced)
                     return
                 }
-                try db.inTransaction(.immediate) {
-                    try database.checkToolTransaction(db)
-                    let latest = try String.fetchOne(
-                        db, sql: "SELECT value FROM setting WHERE key = ?", arguments: [deviceSaveKey])
-                    let current = try Self.synced(in: db)
-                    if latest == saveID { Self.writeDevice(device, suiteName: suiteName) }
-                    database.syncSettings.publish(current)
-                    return .rollback
+                devicePublication.lock.withLock { _ in
+                    // The SQL save has committed. Read a WAL snapshot without competing for
+                    // SQLite's writer lock. If this read fails, publish the committed settings
+                    // and leave device defaults alone.
+                    let snapshot = try? database.pool.read { reader in
+                        try database.checkToolTransaction(reader)
+                        let latest = try String.fetchOne(
+                            reader, sql: "SELECT value FROM setting WHERE key = ?", arguments: [deviceSaveKey])
+                        return (latest: latest, synced: try Self.synced(in: reader))
+                    }
+                    if snapshot?.latest == saveID { Self.writeDevice(device, suiteName: suiteName) }
+                    database.syncSettings.publish(snapshot?.synced ?? synced)
                 }
             }
         } catch {
