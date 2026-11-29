@@ -35,7 +35,7 @@ extension SyncRepository {
         generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
         let settingsPublication = Mutex<(settings: StoreSettings.Synced, order: Int)?>(nil)
-        let changed = try await write { tx, control in
+        let result: (Set<SyncRecordKey>, Bool) = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.fetchID == fetch.uuidString, control.question == nil,
                 let zone = try control.activeZone(), let partition = control.partition
@@ -68,13 +68,48 @@ extension SyncRepository {
                         settingsPublication.withLock { $0 = (synced, order) }
                     }
                 }
-                return try merge.finish()
+                return (try merge.finish(), merge.retiredFile)
             }
         }
         if let publication = settingsPublication.withLock({ $0 }) {
             notes.database.syncSettings.publish(publication.settings, order: publication.order)
         }
-        return changed
+        if result.1 { await removeRetiredFiles() }
+        return result.0
+    }
+
+    /// A CloudKit hard deletion has no timestamp. The completed inventory supplies
+    /// the verified absence and its server-date horizon at settlement.
+    public func removeFromInventory(
+        known: [SyncRecordKey], opaque: [SyncOpaqueKey], fetch: UUID, generation: SyncGeneration
+    ) async throws(KnotError) {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard control.fetchID == fetch.uuidString, control.inventory, control.question == nil,
+                let zone = try control.activeZone()
+            else { throw KnotError.cancelled }
+            for key in known {
+                try tx.db.execute(
+                    sql: "DELETE FROM sync_seen WHERE fetch_id = ? AND record_type = ? AND record_id = ?",
+                    arguments: [fetch.uuidString, key.kind.rawValue, key.id])
+                if key.kind == .segment {
+                    try tx.db.execute(
+                        sql: """
+                            DELETE FROM sync_orphan WHERE account_digest = ? AND environment = ?
+                                AND zone_identity = ? AND record_id = ?
+                            """,
+                        arguments: zone + [key.id])
+                }
+            }
+            for key in opaque {
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_opaque_record SET seen_fetch = NULL WHERE \(StoreTransaction.opaqueZonePredicate)
+                            AND zone_name = ? AND record_type = ? AND record_id = ?
+                        """,
+                    arguments: zone + [key.zoneName, key.recordType, key.recordID])
+            }
+        }
     }
 
     /// A partial fetch cannot delete or orphan anything. The next successful fetch can
@@ -84,7 +119,7 @@ extension SyncRepository {
         _ fetch: UUID, everyZoneSucceeded: Bool, largeDeleteShare: Double = 0.1,
         opaqueInventoryZones: Set<String> = [], generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
-        try await write { tx, control in
+        let result: Set<SyncRecordKey> = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.fetchID == fetch.uuidString, control.question == nil,
                 let zone = try control.activeZone(), let partition = control.partition
@@ -127,6 +162,40 @@ extension SyncRepository {
                 return try merge.finish()
             }
         }
+        if everyZoneSucceeded { await removeRetiredFiles() }
+        return result
+    }
+
+    private func removeRetiredFiles() async {
+        let database = notes.database
+        let repository = AssetRepository(locations: database.locations, database: database)
+        // The intent survives a failed unlink or an interruption after the merge commits.
+        await Task.detached {
+            let pending = try? await read { control in
+                let rows = try Row.fetchAll(
+                    control.db,
+                    sql: "SELECT id, pending_file_kind FROM retired_asset WHERE pending_file_kind IS NOT NULL")
+                return rows.compactMap { row -> (AssetID, AssetKind)? in
+                    guard let uuid = UUID(uuidString: row["id"]) else { return nil }
+                    let kind = AssetKind(rawValue: row["pending_file_kind"])
+                    guard !kind.isUnknown else { return nil }
+                    return (AssetID(uuid: uuid), kind)
+                }
+            }
+            for (id, kind) in pending ?? [] {
+                do {
+                    try await repository.remove(id, kind: kind, unpublished: false, confirmAbsence: true)
+                    try await write { tx, _ in
+                        try tx.db.execute(
+                            sql: "UPDATE retired_asset SET pending_file_kind = NULL WHERE id = ?",
+                            arguments: [id.description])
+                    }
+                } catch {
+                    // Retry the retained intent after a subsequent fetch.
+                    continue
+                }
+            }
+        }.value
     }
 }
 
@@ -138,6 +207,7 @@ struct SyncMerge {
     var queued: Set<SyncRecordKey> = []
     var touched: Set<NoteID> = []
     var settingsChanged = false
+    var retiredFile = false
 
     var db: Database { tx.db }
 

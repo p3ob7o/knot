@@ -1,6 +1,7 @@
 import Foundation
 import KnotCore
 import KnotStore
+import Synchronization
 
 extension SyncCore {
     enum SendRecovery {
@@ -59,15 +60,21 @@ extension SyncCore {
         do throws(KnotError) {
             while true {
                 try checkFence(generation)
-                let pending = try await repository.nextPendingRecords(send: send, generation: generation) { candidate in
-                    guard let outgoing = try? Outgoing(candidate) else { return .skip }
-                    switch outgoing.change {
-                    case .delete: return .include(fieldBytes: 0)
-                    case .save(let record):
-                        return record.recordBytes > WireRecord.recordLimit
-                            ? .recordTooLarge : .include(fieldBytes: record.fieldBytes)
-                    }
-                }
+                let isolated = Mutex<SyncPendingRecord?>(nil)
+                let pending = try await repository.nextPendingRecords(
+                    send: send, generation: generation, requirePublishedAttachment: prepareAttachments != nil,
+                    didIsolate: { records in isolated.withLock { $0 = records } },
+                    select: { candidate in
+                        guard let outgoing = try? Outgoing(candidate) else { return .skip }
+                        switch outgoing.change {
+                        case .delete: return .include(fieldBytes: 0)
+                        case .save(let record):
+                            return record.recordBytes > WireRecord.recordLimit
+                                ? .recordTooLarge : .include(fieldBytes: record.fieldBytes)
+                        }
+                    })
+                try checkFence(generation)
+                if let record = isolated.withLock({ $0 }) { reportOversize(record) }
                 if pending.isEmpty { break }
                 var batch: [Outgoing] = []
                 for entry in pending { batch.append(try Outgoing(entry)) }
@@ -91,23 +98,14 @@ extension SyncCore {
     private func sendOpaque(in scope: StreamScope, send: UUID, generation: SyncGeneration) async throws(KnotError) {
         let byteBudget = 1_500_000
         var cursor: SyncOpaqueKey?
-        var missing = Set(oversizedOpaque.keys)
         while true {
             try checkFence(generation)
             let page = try await repository.pendingOpaqueRecords(send: send, generation: generation, after: cursor)
             try checkFence(generation)
-            guard let last = page.last else {
-                for key in missing { oversizedOpaque.removeValue(forKey: key) }
-                return
-            }
+            guard let last = page.last else { return }
             var batch: [Outgoing] = []
             var bytes = 0
             for record in page where record.key.zoneName == WireZone.stream.rawValue {
-                missing.remove(record.key)
-                if let isolated = oversizedOpaque[record.key] {
-                    if isolated == record.pendingVersion { continue }
-                    oversizedOpaque.removeValue(forKey: record.key)
-                }
                 let outgoing = try Outgoing(record)
                 let size = outgoing.change.fieldBytes
                 if !batch.isEmpty && size > byteBudget - bytes {
@@ -136,18 +134,6 @@ extension SyncCore {
             response = try await transport.send(batch.map(\.change), in: scope)
         } catch {
             if error.code == KnotError.syncUnknownItem.code {
-                try checkFence(generation)
-                let rejected = batch.compactMap { outgoing -> SyncSentRecord? in
-                    // An operation error cannot acknowledge a particular tagless delete.
-                    guard case .known(let record) = outgoing.source,
-                        record.value != nil || record.systemFields != nil
-                    else { return nil }
-                    return SyncSentRecord(record, outcome: .unknownItem)
-                }
-                if !rejected.isEmpty {
-                    try await repository.recordSentBatch(rejected, send: send, generation: generation)
-                }
-                // Opaque and unacknowledged records cannot set inventory evidence in the store.
                 try await requireInventory(generation: generation)
             } else if error.code == KnotError.syncLimitExceeded.code {
                 try checkFence(generation)
@@ -160,6 +146,7 @@ extension SyncCore {
         var sent: [SyncSentRecord] = []
         var limited: [Outgoing] = []
         var failure: KnotError?
+        var needsInventory = false
         for outgoing in batch {
             switch (outgoing.source, response[outgoing.change.address]) {
             case (.known(let record), .saved(let fields, let date)) where record.value != nil:
@@ -168,18 +155,26 @@ extension SyncCore {
                 sent.append(SyncSentRecord(record, outcome: .deleted(serverDate: date)))
             case (.known(let record), .rejected(let error)) where error.code == KnotError.syncUnknownItem.code:
                 sent.append(SyncSentRecord(record, outcome: .unknownItem))
-                failure = failure ?? error
+                if failure == nil || failure?.code == KnotError.syncFinal.code { failure = error }
             case (.opaque(let record), .saved(let fields, let date)):
                 try checkFence(generation)
                 try await repository.acknowledgeOpaqueSave(
                     record, systemFields: fields, serverDate: date, send: send, generation: generation)
-            case (_, .rejected(let error)) where error.code == KnotError.syncLimitExceeded.code:
+            case (_, .rejected(let error)) where error.code == KnotError.syncLimitExceeded.code,
+                (_, .interrupted(let error)) where error.code == KnotError.syncLimitExceeded.code:
                 limited.append(outgoing)
-            case (_, .rejected(let error)): failure = failure ?? error
+            case (_, .interrupted(let error)) where error.code == KnotError.syncUnknownItem.code:
+                needsInventory = true
+            case (_, .rejected(let error)), (_, .interrupted(let error)):
+                if failure == nil || failure?.code == KnotError.syncFinal.code { failure = error }
             default: failure = failure ?? .syncFinal
             }
         }
         try await repository.recordSentBatch(sent, send: send, generation: generation)
+        if needsInventory {
+            try await requireInventory(generation: generation)
+            throw .syncUnknownItem
+        }
         if let failure { throw failure }
         if limited.count == batch.count {
             try await split(batch, in: scope, send: send, generation: generation)
@@ -195,15 +190,31 @@ extension SyncCore {
             try checkFence(generation)
             switch batch[0].source {
             case .known(let record):
-                try await repository.isolateOversize(record, generation: generation)
+                try await isolate(record, generation: generation)
             case .opaque(let record):
-                oversizedOpaque[record.key] = record.pendingVersion
+                try await repository.isolateOversizeOpaque(record, generation: generation)
             }
             return
         }
         let middle = batch.count / 2
         try await sendBatch(Array(batch[..<middle]), in: scope, send: send, generation: generation)
         try await sendBatch(Array(batch[middle...]), in: scope, send: send, generation: generation)
+    }
+
+    private func isolate(_ record: SyncPendingRecord, generation: SyncGeneration) async throws(KnotError) {
+        try await repository.isolateOversize(record, generation: generation)
+        try checkFence(generation)
+        reportOversize(record)
+    }
+
+    private func reportOversize(_ record: SyncPendingRecord) {
+        let context: ErrorContext
+        switch record.value {
+        case .note(let note): context = .init(noteID: note.id)
+        case .segment(let segment, _): context = .init(noteID: segment.noteID, segmentID: segment.id)
+        default: context = .empty
+        }
+        if recentOversize?.context.noteID == nil { recentOversize = .syncLimitExceeded.with(context) }
     }
 }
 

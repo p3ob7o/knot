@@ -3,6 +3,7 @@ import KnotCapture
 import KnotCore
 import KnotSpeech
 import KnotStore
+import KnotSync
 
 /// A step of the launch sequence (docs/architecture.md §13), in its order.
 ///
@@ -312,6 +313,7 @@ public actor LaunchSequence {
                     _ = await composition.ingest?.ingestAll()
                 }
                 await composition.gatedQueue?.wake()
+                await KnotSyncLive.appCameForward(composition.environment.sync)
                 composition.seams.cameForwardHandled?()
             }
         }
@@ -373,6 +375,7 @@ public actor LaunchSequence {
             skip(.startSync, .notInThisBuild, into: &report)
             return
         }
+        await KnotSyncLive.monitor(environment.sync)
         guard (try? await environment.settings.load())?.syncEnabled != false else {
             skip(.startSync, .switchedOff, into: &report)
             return

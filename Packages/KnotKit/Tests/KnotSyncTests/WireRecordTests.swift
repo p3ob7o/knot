@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 import KnotCore
 import KnotFakes
@@ -170,7 +171,37 @@ import Testing
         try await a.edit(segmentID, String(repeating: "x", count: Limits.segmentTextBytes))
         try await a.sync()
         #expect(try await a.store.sync.diagnostics().recordTooLarge == 1)
+        #expect(try await a.store.sync.sendableWorkCount() == 0)
+        #expect(await a.core.recentOversize?.context.noteID == receipt.noteID)
+        #expect(await a.core.recentOversize?.context.segmentID == segmentID)
         #expect(await sim.cloud.records(in: ReplicaSimulation.development)[wire.address]?.record == saved)
+    }
+
+    @Test func cloudNotePreservesEncryptedAndOpaqueFieldsAndIgnoresFutureFile() throws {
+        let date = Date(timeIntervalSinceReferenceDate: 850)
+        var note = Note(id: NoteID(uuid: UUID()), createdAt: date)
+        try note.setTitle("Synthetic title", origin: .user, at: date)
+        var wire = try WireRecord(.note(note))
+        wire.fields["futureData"] = .data(Data([1, 2]))
+        let record = try wire.cloudRecord()
+        record["futureAsset"] = CKAsset(fileURL: URL(filePath: "/synthetic-staging-never-opened"))
+        let mapped = try WireRecord(cloud: record)
+        #expect(mapped.fields == wire.fields)
+        record["futureEmptyList"] = NSArray()
+        var rebuilt = try WireRecord(cloud: record)
+        let saved = try rebuilt.cloudRecord()
+        #expect((saved["futureEmptyList"] as? NSArray)?.count == 0)
+        #expect(saved.encryptedValues["title"] as? String == "Synthetic title")
+        #expect(!saved.changedKeys().contains("futureAsset"))
+        #expect(saved["futureData"] as? Data == Data([1, 2]))
+
+        // A replacement zone gets a fresh record without the old system fields.
+        // An unknown file cannot be reconstructed from its temporary CloudKit URL.
+        rebuilt.systemFields = nil
+        let replacement = try rebuilt.cloudRecord()
+        #expect(replacement["futureAsset"] == nil)
+        #expect((replacement["futureEmptyList"] as? NSArray)?.count == 0)
+        #expect(replacement["futureData"] as? Data == Data([1, 2]))
     }
 
     @Test func metadataAndExactDurationRoundTrip() async throws {
@@ -198,8 +229,19 @@ import Testing
             return
         }
         #expect(decoded.value == .segment(segment, assetUpload: .uploading))
+        let cloudVoice = try WireRecord(.segment(segment, assetUpload: .uploading)).cloudRecord()
+        let rebuiltVoice = try WireRecord(cloud: cloudVoice)
+        #expect(rebuiltVoice.fields["recordingEnding"] == .string("interrupted"))
+        #expect(rebuiltVoice.fields["text"] == .encryptedString(voice.text))
+        #expect(rebuiltVoice.fields["rawTranscript"] == .encryptedString("Synthetic raw"))
         segment.piece = 1
         segment.pieceOf = voice.id
+        segment.conflictOf = voice.id
+        let continuation = try WireRecord(.segment(segment, assetUpload: nil)).cloudRecord()
+        let rebuilt = try WireRecord(cloud: continuation)
+        #expect(rebuilt.fields["piece"] == .int(1))
+        #expect(rebuilt.fields["pieceOf"] == .string(voice.id.description))
+        #expect(rebuilt.fields["conflictOf"] == .string(voice.id.description))
         #expect(try WireRecord(.segment(segment, assetUpload: nil)).fields["recordingEnding"] == nil)
 
         var old = encoded

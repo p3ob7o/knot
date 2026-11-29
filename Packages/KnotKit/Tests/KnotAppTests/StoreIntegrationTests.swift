@@ -10,6 +10,45 @@ import Testing
 @testable import KnotApp
 
 @Suite struct StoreIntegrationTests {
+    @Test func exportDownloadsMissingFilesEvenWhenMetadataSaysLocal() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileAssetStore(locations: .testing(root: root), layer: PosixFileLayer())
+        let id = AssetID(uuid: UUID())
+        let asset = Asset(
+            id: id, segmentID: SegmentID(uuid: UUID()), kind: .audio, byteCount: 1,
+            sha256: String(repeating: "a", count: 64), availability: .local)
+        let fetcher = ExportFetchSpy()
+        await ExportAttachmentLookup.downloadIfNeeded(asset, files: files, fetcher: fetcher)
+        #expect(await fetcher.requests == [asset])
+        _ = try await files.place(Data([7]), as: id, kind: .audio)
+        await ExportAttachmentLookup.downloadIfNeeded(asset, files: files, fetcher: fetcher)
+        #expect(await fetcher.requests == [asset])
+    }
+
+    @Test func exportLooksUpUnopenedAttachmentMetadataAndToleratesOffline() async throws {
+        let id = AssetID(uuid: UUID())
+        let asset = Asset(
+            id: id, segmentID: SegmentID(uuid: UUID()), kind: .audio, byteCount: 4,
+            sha256: String(repeating: "a", count: 64), availability: .remote)
+        let clock = FakeClock()
+        let ids = SeededIDGenerator(seed: 1, clock: clock)
+        let notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: ids.make())
+        let found = try await ExportAttachmentLookup.resolve(
+            id, notes: notes,
+            metadata: { requested in
+                requested == id ? asset : nil
+            })
+        #expect(found == asset)
+        let offline = try await ExportAttachmentLookup.resolve(
+            id, notes: notes,
+            metadata: { (_) throws(KnotError) in
+                throw .syncTransient
+            })
+        #expect(offline == nil)
+    }
+
     @Test func appGroupSettingsKeepLaunchStateLocal() throws {
         let fixture = Fixture()
         let group = fixture.suite
@@ -47,20 +86,25 @@ import Testing
                 .appending(path: "KnotTemporaryStore", directoryHint: .isDirectory)
                 .appending(path: name, directoryHint: .isDirectory)
             defer { try? FileManager.default.removeItem(at: temporaryContainer) }
-            let info = ["KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite]
+            let info = [
+                "KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite, "KnotCloudContainer": "iCloud.test.knot",
+            ]
             let normal = fixture.resolveConfiguration(info: info)
             #expect(normal.appGroup == .present(container: fixture.groupContainer))
+            #expect(normal.syncContainerIdentifier == "iCloud.test.knot")
             let configuration = fixture.resolveConfiguration(
                 info: info, arguments: [LiveConfiguration.temporaryStoreArgument, name])
             let prefix = "\(fixture.bundleID).v1.temporary.\(name)"
             #expect(configuration.settingsSuite == prefix)
             try #require(configuration.appContainer == temporaryContainer)
             #expect(configuration.appGroup == .absent)
+            #expect(configuration.syncContainerIdentifier == nil)
 
             let composition = fixture.compose(configuration: configuration)
             defer { fixture.remove(composition) }
             let locations = try #require(composition.locations)
             #expect(!locations.hasAppGroup)
+            #expect(composition.environment.sync is UnavailableSyncEngine)
             let base =
                 configuration.platform == .macOS
                 ? temporaryContainer.appending(path: "test", directoryHint: .isDirectory) : temporaryContainer
@@ -345,5 +389,14 @@ import Testing
                 }
             #endif
         }
+    }
+}
+
+private actor ExportFetchSpy: AssetFetcher {
+    private(set) var requests: [Asset] = []
+
+    func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
+        requests.append(asset)
+        return asset
     }
 }

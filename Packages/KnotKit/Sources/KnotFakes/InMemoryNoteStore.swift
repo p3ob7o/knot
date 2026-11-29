@@ -452,7 +452,18 @@
             state.segments[id].map(read)
         }
 
-        public func asset(_ id: AssetID) throws(KnotError) -> Asset? { state.assets[id] }
+        private var afterAssetRead: (@Sendable () async -> Void)?
+
+        public func afterNextAssetRead(_ hook: @escaping @Sendable () async -> Void) { afterAssetRead = hook }
+
+        public func asset(_ id: AssetID) async throws(KnotError) -> Asset? {
+            let asset = state.assets[id]
+            if let hook = afterAssetRead {
+                afterAssetRead = nil
+                await hook()
+            }
+            return asset
+        }
 
         /// Whether a row names the file of `asset`: its asset row, or a segment, as the real
         /// store asks before it removes a file. `FileAssetStore` asks it.

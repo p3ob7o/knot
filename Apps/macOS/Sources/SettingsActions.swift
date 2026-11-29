@@ -12,8 +12,12 @@ struct MacNotesExport: View {
     @Environment(\.timeZone) private var timeZone
     @State private var model: MacNotesExportModel
 
-    init(environment: AppEnvironment) {
-        _model = State(initialValue: MacNotesExportModel(environment: environment))
+    init(
+        environment: AppEnvironment,
+        attachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)? = nil
+    ) {
+        _model = State(
+            initialValue: MacNotesExportModel(environment: environment, attachmentMetadata: attachmentMetadata))
     }
 
     var body: some View {
@@ -50,7 +54,15 @@ private final class MacNotesExportModel {
     let environment: AppEnvironment
     private(set) var state: ExportResultRows.State = .idle
 
-    init(environment: AppEnvironment) { self.environment = environment }
+    private let attachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)?
+
+    init(
+        environment: AppEnvironment,
+        attachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)? = nil
+    ) {
+        self.environment = environment
+        self.attachmentMetadata = attachmentMetadata
+    }
 
     var exporting: Bool {
         if case .exporting = state { return true }
@@ -86,10 +98,13 @@ private final class MacNotesExportModel {
             let page = try await environment.notes.stream(after: position, limit: Exporter.pageSize)
             for record in page.notes {
                 for segment in record.liveSegments {
-                    guard let id = segment.assetID, let asset = try await environment.notes.asset(id),
-                        asset.availability != .local
-                    else { continue }
-                    _ = try? await environment.fetcher.fetch(asset) { _ in }
+                    guard !Task.isCancelled else { throw .cancelled }
+                    guard let id = segment.assetID else { continue }
+                    let asset = try await ExportAttachmentLookup.resolve(
+                        id, notes: environment.notes, metadata: attachmentMetadata)
+                    guard let asset else { continue }
+                    await ExportAttachmentLookup.downloadIfNeeded(
+                        asset, files: environment.assets, fetcher: environment.fetcher)
                 }
             }
             position = page.next

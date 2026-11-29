@@ -63,7 +63,8 @@ final class Shell {
         let environment = app.environment
         let context = app.context
         capture = NoteViewModel(
-            environment: environment, context: context, surface: .app, announcer: VoiceOverAnnouncer())
+            environment: environment, context: context, surface: .app, announcer: VoiceOverAnnouncer(),
+            fetchAttachmentMetadata: app.attachmentMetadata)
         let applicable: [SetupRow] =
             UIDevice.current.userInterfaceIdiom == .pad ? [.lockScreenControl] : SetupRow.allCases
         let setupSuite = app.live.map { $0.configuration.launchStateSuitePrefix + ".setup" }
@@ -260,7 +261,8 @@ final class Shell {
     /// A model for a note opened from the stream. Its field appends to that note (rule 5).
     func noteModel(_ id: NoteID) -> NoteViewModel {
         NoteViewModel(
-            environment: environment, context: context, surface: .app, opening: id, announcer: VoiceOverAnnouncer())
+            environment: environment, context: context, surface: .app, opening: id, announcer: VoiceOverAnnouncer(),
+            fetchAttachmentMetadata: app.attachmentMetadata)
     }
 }
 
@@ -473,7 +475,9 @@ struct SettingsScreen: View {
             .navigationDestination(item: $detail) { row in
                 switch row {
                 case .about: AboutScreen(actions: AboutActions(live: app.live))
-                case .exportAll: ExportScreen(model: NotesExport(environment: app.environment))
+                case .exportAll:
+                    ExportScreen(
+                        model: NotesExport(environment: app.environment, attachmentMetadata: app.attachmentMetadata))
                 default: EmptyView()
                 }
             }

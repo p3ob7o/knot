@@ -107,9 +107,15 @@ public final class AssetRepository: AssetStore {
     /// takes, so a row that comes to name the file meanwhile keeps it; and an ID a purge retired
     /// is taken by no capture again.
     public func remove(_ asset: AssetID, kind: AssetKind) async throws(KnotError) {
+        try await remove(asset, kind: kind, unpublished: false)
+    }
+
+    func remove(
+        _ asset: AssetID, kind: AssetKind, unpublished: Bool, confirmAbsence: Bool = false
+    ) async throws(KnotError) {
         try await database?.checkToolAccess()
         let url = try destination(asset, kind)
-        guard layer.entryKind(url) != nil else { return }
+        guard confirmAbsence || layer.entryKind(url) != nil else { return }
         guard let database else {
             try files.remove(url)
             return AssetPublishingLayer.release(url)
@@ -119,6 +125,16 @@ public final class AssetRepository: AssetStore {
         do {
             try await database.pool.write { db in
                 try database.checkToolTransaction(db)
+                if unpublished {
+                    let available =
+                        try Bool.fetchOne(
+                            db, sql: "SELECT EXISTS (SELECT 1 FROM asset WHERE id = ? AND availability = 'local')",
+                            arguments: [id]) ?? false
+                    guard !available else { return }
+                    try files.remove(url)
+                    AssetPublishingLayer.release(url)
+                    return
+                }
                 let named =
                     try Bool.fetchOne(
                         db,
@@ -126,8 +142,18 @@ public final class AssetRepository: AssetStore {
                             SELECT EXISTS (SELECT 1 FROM asset WHERE id = ?)
                                 OR EXISTS (SELECT 1 FROM segment WHERE asset_id = ?)
                             """, arguments: [id, id]) ?? false
+                if named, confirmAbsence { throw KnotError.assetConflict }
                 guard !named else { return }
                 try files.remove(url)
+                if confirmAbsence {
+                    // A lookup also fails when a parent directory cannot be searched.
+                    // Only ENOENT is proof that the retired file is gone.
+                    let outcome = url.withUnsafeFileSystemRepresentation { path in
+                        var info = stat()
+                        return lstat(path!, &info) == 0 ? EEXIST : errno
+                    }
+                    guard outcome == ENOENT else { throw KnotError.writeFailed.with(.init(posixError: outcome)) }
+                }
                 AssetPublishingLayer.release(url)
             }
         } catch let error as KnotError {

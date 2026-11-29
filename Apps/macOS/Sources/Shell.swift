@@ -67,12 +67,14 @@ final class Shell {
         let environment = composition.environment
         let context = composition.context
         capture = NoteViewModel(
-            environment: environment, context: context, surface: .macWindow, announcer: VoiceOverAnnouncer())
+            environment: environment, context: context, surface: .macWindow, announcer: VoiceOverAnnouncer(),
+            fetchAttachmentMetadata: composition.attachmentMetadata)
         stream = StreamViewModel(environment: environment, context: context)
         search = SearchViewModel(environment: environment, context: context)
         player = PlayerViewModel(player: environment.player)
         let panelModel = NoteViewModel(
-            environment: environment, context: context, surface: .macPanel, announcer: VoiceOverAnnouncer())
+            environment: environment, context: context, surface: .macPanel, announcer: VoiceOverAnnouncer(),
+            fetchAttachmentMetadata: composition.attachmentMetadata)
         panel = CapturePanel(model: panelModel)
         let recording = MacCaptureCoordinator(
             panel: panel, environment: environment,
@@ -108,7 +110,7 @@ final class Shell {
         guard captureFinished(outgoing) else { return false }
         openNote = NoteViewModel(
             environment: composition.environment, context: composition.context, surface: .macWindow, opening: id,
-            announcer: VoiceOverAnnouncer())
+            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
         detail = .note(id)
         return true
     }
