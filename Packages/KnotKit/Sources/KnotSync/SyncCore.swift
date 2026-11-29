@@ -6,7 +6,8 @@ actor SyncCore: SyncEngine {
     let repository: SyncRepository
     let transport: any SyncTransport
     private let clock: any WallClock
-    private let updates = SyncStatusUpdates()
+    let prepareAttachments: (@Sendable (StreamScope, SyncGeneration) async throws(KnotError) -> Void)?
+    private let updates: SyncStatusUpdates
     private let beginRun: @Sendable () async throws(KnotError) -> SyncGeneration
     private let endRun: @Sendable (SyncGeneration) async throws(KnotError) -> Void
     private let joiningStartup: (@Sendable () async -> Void)?
@@ -23,13 +24,16 @@ actor SyncCore: SyncEngine {
     private var stopping: (id: UUID, task: Task<Void, Never>)?
     private var unendedGeneration: SyncGeneration?
     private var operation: Task<KnotError?, Never>?
+    var recentOversize: KnotError?
     var oversizedOpaque: [SyncOpaqueKey: Int64] = [:]
 
     init(
         repository: SyncRepository, transport: any SyncTransport, clock: any WallClock,
         beginRun: (@Sendable () async throws(KnotError) -> SyncGeneration)? = nil,
         endRun: (@Sendable (SyncGeneration) async throws(KnotError) -> Void)? = nil,
-        joiningStartup: (@Sendable () async -> Void)? = nil
+        joiningStartup: (@Sendable () async -> Void)? = nil,
+        prepareAttachments: (@Sendable (StreamScope, SyncGeneration) async throws(KnotError) -> Void)? = nil,
+        updates: SyncStatusUpdates = SyncStatusUpdates()
     ) {
         self.repository = repository
         self.transport = transport
@@ -37,6 +41,8 @@ actor SyncCore: SyncEngine {
         self.beginRun = beginRun ?? { () throws(KnotError) in try await repository.beginRun() }
         self.endRun = endRun ?? { (generation) throws(KnotError) in try await repository.stop(generation) }
         self.joiningStartup = joiningStartup
+        self.prepareAttachments = prepareAttachments
+        self.updates = updates
     }
 
     nonisolated func statusUpdates() -> AsyncStream<SyncStatus> { updates.subscribe() }
@@ -108,6 +114,7 @@ actor SyncCore: SyncEngine {
         pauseWork = nil
         generation = nil
         oversizedOpaque = [:]
+        recentOversize = nil
         updates.publish(.off)
 
         let task = Task {
@@ -163,6 +170,7 @@ actor SyncCore: SyncEngine {
             return
         }
         guard let id = run, ready, generation != nil, fenceChange == nil, pauseWork == nil else { return }
+        recentOversize = nil
         let task = Task { await self.synchronize(id) }
         operation = task
         let result = await withTaskCancellationHandler {
@@ -352,11 +360,16 @@ actor SyncCore: SyncEngine {
     ) async throws(KnotError) -> SendRecovery? {
         try check(id, generation)
         updates.publish(.fetching)
-        try await fetch(scope, for: id, generation: generation, forceInventory: forceInventory)
+        do throws(KnotError) {
+            try await fetch(scope, for: id, generation: generation, forceInventory: forceInventory)
+        } catch  where error.code == KnotError.syncUnknownItem.code && !forceInventory {
+            try await fetch(scope, for: id, generation: generation, forceInventory: true)
+        }
         guard try await repository.question() == nil else { return nil }
         let pending = try await repository.diagnostics().pending
         try check(id, generation)
         updates.publish(.sending(remaining: pending))
+        try await prepareAttachments?(scope, generation)
         return try await send(scope, generation: generation)
     }
 

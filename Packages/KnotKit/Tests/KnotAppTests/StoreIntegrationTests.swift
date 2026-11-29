@@ -47,20 +47,25 @@ import Testing
                 .appending(path: "KnotTemporaryStore", directoryHint: .isDirectory)
                 .appending(path: name, directoryHint: .isDirectory)
             defer { try? FileManager.default.removeItem(at: temporaryContainer) }
-            let info = ["KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite]
+            let info = [
+                "KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite, "KnotCloudContainer": "iCloud.test.knot",
+            ]
             let normal = fixture.resolveConfiguration(info: info)
             #expect(normal.appGroup == .present(container: fixture.groupContainer))
+            #expect(normal.syncContainerIdentifier == "iCloud.test.knot")
             let configuration = fixture.resolveConfiguration(
                 info: info, arguments: [LiveConfiguration.temporaryStoreArgument, name])
             let prefix = "\(fixture.bundleID).v1.temporary.\(name)"
             #expect(configuration.settingsSuite == prefix)
             try #require(configuration.appContainer == temporaryContainer)
             #expect(configuration.appGroup == .absent)
+            #expect(configuration.syncContainerIdentifier == nil)
 
             let composition = fixture.compose(configuration: configuration)
             defer { fixture.remove(composition) }
             let locations = try #require(composition.locations)
             #expect(!locations.hasAppGroup)
+            #expect(composition.environment.sync is UnavailableSyncEngine)
             let base =
                 configuration.platform == .macOS
                 ? temporaryContainer.appending(path: "test", directoryHint: .isDirectory) : temporaryContainer

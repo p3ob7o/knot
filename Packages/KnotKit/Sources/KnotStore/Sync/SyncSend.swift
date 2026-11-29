@@ -28,6 +28,7 @@ extension SyncRepository {
     public func nextPendingRecords(
         send: UUID, generation: SyncGeneration,
         kinds: Set<SyncRecordKind> = [.note, .segment, .setting], limit: Int = 250, byteBudget: Int = 1_500_000,
+        requirePublishedAttachment: Bool = false,
         select: @escaping @Sendable (SyncPendingRecord) -> SyncBatchDecision
     ) async throws(KnotError) -> [SyncPendingRecord] {
         try await write { tx, control in
@@ -72,6 +73,12 @@ extension SyncRepository {
                         key: key, value: remoteDeleted && value?.deletedAt != nil ? nil : value?.wireValue,
                         systemFields: tx.store.syncPrivacy.open(row["system_fields"]),
                         opaqueFields: tx.store.syncPrivacy.open(row["opaque_fields"]), version: version, ticket: UUID())
+                    if requirePublishedAttachment, case .segment(let segment, _) = candidate.value,
+                        let id = segment.assetID, let asset = try tx.asset(id), asset.availability == .local,
+                        try tx.attachmentNeedsUpload(id, zone: zone)
+                    {
+                        continue
+                    }
                     switch select(candidate) {
                     case .skip: continue
                     case .recordTooLarge:

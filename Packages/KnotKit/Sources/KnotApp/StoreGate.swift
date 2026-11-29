@@ -24,8 +24,12 @@ public final class StoreGate: Sendable {
         public let settings: any SettingsStore
         public let fetcher: any AssetFetcher
         public let notifier: any ProcessNotifier
+        let assetMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)?
 
-        init(opened: OpenedStore, notes: (any NoteStore)? = nil) {
+        init(
+            opened: OpenedStore, notes: (any NoteStore)? = nil,
+            assetMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)? = nil
+        ) {
             let wired = KnotStoreLive.wire(.unavailable, store: opened)
             self.opened = opened
             self.notes = notes ?? wired.notes
@@ -33,6 +37,7 @@ public final class StoreGate: Sendable {
             settings = wired.settings
             fetcher = wired.fetcher
             notifier = wired.notifier
+            self.assetMetadata = assetMetadata
         }
     }
 
@@ -240,7 +245,11 @@ struct GatedNoteStore: NoteStore {
         try await notes().keptFiles(of: capture)
     }
 
-    func asset(_ id: AssetID) async throws(KnotError) -> Asset? { try await notes().asset(id) }
+    func asset(_ id: AssetID) async throws(KnotError) -> Asset? {
+        let ports = try gate.ports()
+        if let asset = try await ports.notes.asset(id) { return asset }
+        return try await ports.assetMetadata?(id)
+    }
 
     func stream(after position: StreamPosition?, limit: Int) async throws(KnotError) -> StreamPage {
         try await notes().stream(after: position, limit: limit)

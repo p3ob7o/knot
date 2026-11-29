@@ -59,7 +59,9 @@ extension SyncCore {
         do throws(KnotError) {
             while true {
                 try checkFence(generation)
-                let pending = try await repository.nextPendingRecords(send: send, generation: generation) { candidate in
+                let pending = try await repository.nextPendingRecords(
+                    send: send, generation: generation, requirePublishedAttachment: prepareAttachments != nil
+                ) { candidate in
                     guard let outgoing = try? Outgoing(candidate) else { return .skip }
                     switch outgoing.change {
                     case .delete: return .include(fieldBytes: 0)
@@ -195,7 +197,7 @@ extension SyncCore {
             try checkFence(generation)
             switch batch[0].source {
             case .known(let record):
-                try await repository.isolateOversize(record, generation: generation)
+                try await isolate(record, generation: generation)
             case .opaque(let record):
                 oversizedOpaque[record.key] = record.pendingVersion
             }
@@ -204,6 +206,18 @@ extension SyncCore {
         let middle = batch.count / 2
         try await sendBatch(Array(batch[..<middle]), in: scope, send: send, generation: generation)
         try await sendBatch(Array(batch[middle...]), in: scope, send: send, generation: generation)
+    }
+
+    private func isolate(_ record: SyncPendingRecord, generation: SyncGeneration) async throws(KnotError) {
+        try await repository.isolateOversize(record, generation: generation)
+        try checkFence(generation)
+        let context: ErrorContext
+        switch record.value {
+        case .note(let note): context = .init(noteID: note.id)
+        case .segment(let segment, _): context = .init(noteID: segment.noteID, segmentID: segment.id)
+        default: context = .empty
+        }
+        if recentOversize?.context.noteID == nil { recentOversize = .syncLimitExceeded.with(context) }
     }
 }
 

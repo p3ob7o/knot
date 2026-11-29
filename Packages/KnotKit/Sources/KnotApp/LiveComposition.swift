@@ -247,7 +247,8 @@ public final class LiveComposition: Sendable {
         environment.engine = TimedCaptureEngine(inner: engine, timings: timings)
         self.gatedQueue = gatedQueue
         self.ingest = ingest
-        self.environment = Self.wireModules(environment, gate: gate, seams: seams)
+        self.environment = Self.wireModules(
+            environment, gate: gate, seams: seams, syncContainer: configuration.syncContainerIdentifier)
         sequence.make(for: self)
     }
 
@@ -258,7 +259,9 @@ public final class LiveComposition: Sendable {
     /// KnotIntents comes last, after every module that fills a port: it registers the
     /// environment it is given for the intents, so that environment must be the composition's
     /// own, which a module wired after it would change (WP-22, row 22e).
-    private static func wireModules(_ environment: AppEnvironment, gate: StoreGate, seams: Seams) -> AppEnvironment {
+    private static func wireModules(
+        _ environment: AppEnvironment, gate: StoreGate, seams: Seams, syncContainer: String? = nil
+    ) -> AppEnvironment {
         var environment = environment
         func wire(_ name: String, _ entry: (AppEnvironment) -> AppEnvironment) {
             seams.wiring?(name, environment)
@@ -268,7 +271,11 @@ public final class LiveComposition: Sendable {
         environment.notifier = GatedProcessNotifier(gate: gate, bootstrap: environment.notifier)
         wire("KnotCapture", KnotCaptureLive.wire)
         wire("KnotInk", KnotInkLive.wire)
-        wire("KnotSync", KnotSyncLive.wire)
+        wire("KnotSync") { environment in
+            KnotSyncLive.wire(environment, containerIdentifier: syncContainer) { () throws(KnotError) in
+                try gate.ports().opened.sync
+            }
+        }
         wire("KnotExport", KnotExportLive.wire)
         wire("KnotUI", KnotUILive.wire)
         #if os(iOS)
@@ -315,7 +322,7 @@ public final class LiveComposition: Sendable {
                 notes: environment.notes, assets: environment.assets, transcriber: environment.transcriber,
                 cleaner: environment.cleaner, clock: clock, ids: ids, device: authoritativeID,
                 autoDrain: StraightThroughRunner()))
-        gate.open(.init(opened: opened))
+        gate.open(.init(opened: opened, assetMetadata: KnotSyncLive.assetMetadataLookup(environment.sync)))
     }
 
     /// What the view models need to know of this device and this build: the current device ID and whether
