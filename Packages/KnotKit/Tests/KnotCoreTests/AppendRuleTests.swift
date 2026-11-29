@@ -696,3 +696,45 @@ struct AppendRow: Sendable, CustomTestStringConvertible {
         #expect(OpenCaptureRule.decide(open: typing, start: hold) == .endOpenAndAppend(ended: id(1), note: Self.na))
     }
 }
+
+@Suite struct PlacementForecastTests {
+    @Test func finishedWindowClosesAtTheEndPlusTheWindow() {
+        let capture = prior(1, noteA, "12:00", "12:01")
+        let context = AppendContext(window: fiveMinutes, captures: [capture])
+        #expect(
+            AppendRule.forecast(request("12:02", source: .cli), in: context)
+                == PlacementForecast(decision: .join(noteA, .insideWindow), closesAt: at("12:06")))
+        #expect(
+            AppendRule.forecast(request("12:06", source: .cli), in: context)
+                == PlacementForecast(decision: .newNote(.outsideWindow)))
+    }
+
+    @Test(arguments: [SegmentOrigin.cli, .mcp, fromDevice])
+    func openCaptureHoldsTheWindow(source: SegmentOrigin) {
+        let open = prior(2, noteA, "12:00", nil)
+        let finished = prior(1, noteB, "11:58", "11:59")
+        let context = AppendContext(window: fiveMinutes, captures: [finished], openCapture: open)
+        let reason: AppendReason = source.isTool ? .insideWindow : .openCaptureOnDevice
+        #expect(
+            AppendRule.forecast(request("12:10", source: source), in: context)
+                == PlacementForecast(decision: .join(noteA, reason), heldOpenByCapture: true))
+    }
+
+    @Test func onlyWindowPlacementSuppliesADeadline() {
+        let closed = prior(1, noteA, "12:00", "12:01", noteClosed: "12:02")
+        let open = prior(2, noteB, "12:00", nil)
+        #expect(
+            AppendRule.forecast(
+                request("12:03", source: .cli), in: AppendContext(window: fiveMinutes, captures: [closed]))
+                == PlacementForecast(decision: .newNote(.latestNoteClosed)))
+        #expect(
+            AppendRule.forecast(
+                request("12:03", source: .cli), in: AppendContext(window: .off, captures: [], openCapture: open))
+                == PlacementForecast(decision: .newNote(.appendingOff)))
+        #expect(
+            AppendRule.forecast(
+                request("12:03", .named(noteB), source: .cli),
+                in: AppendContext(window: fiveMinutes, captures: [], openCapture: open))
+                == PlacementForecast(decision: .join(noteB, .namedNote)))
+    }
+}

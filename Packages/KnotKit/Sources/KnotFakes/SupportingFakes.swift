@@ -3,6 +3,14 @@
     import KnotCore
     import Synchronization
 
+    public struct FakeAppPresence: AppPresence {
+        public var isAppRunning: Bool
+
+        public init(isAppRunning: Bool = false) {
+            self.isAppRunning = isAppRunning
+        }
+    }
+
     /// A `SurfaceRouter` that records where each open landed.
     public final class RecordingSurfaceRouter: SurfaceRouter {
         private let opened = Mutex<[SurfaceDestination]>([])

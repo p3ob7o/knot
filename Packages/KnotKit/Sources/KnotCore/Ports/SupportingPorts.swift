@@ -96,3 +96,8 @@ public protocol Lifecycle: Sendable {
     /// Each event as it happens. When the consumer goes away, its subscription ends.
     func events() -> AsyncStream<LifecycleEvent>
 }
+
+/// Whether the Knot Mac app is running when the tool checks.
+public protocol AppPresence: Sendable {
+    var isAppRunning: Bool { get }
+}
