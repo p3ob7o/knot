@@ -129,6 +129,7 @@ public enum Agent {
             throw Failure(.usageInvalidArgument, command: CommandTable.help)
         case .commandHelp(let command): return render.usage(command)
         case .run(let command, let arguments):
+            guard command.needsStore else { throw Failure(.usageInvalidArgument, command: command) }
             let context: AgentContext
             do {
                 context = try open()
@@ -169,6 +170,7 @@ struct Session {
     let render: Render
 
     let metadata: StoreMetadata
+    var viaMCP = false
 
     var notes: any NoteStore { context.notes }
 
@@ -200,9 +202,9 @@ struct Session {
 
     func status() async throws(Failure) -> String {
         let cursor = try await store { () async throws(KnotError) in try await notes.cursor() }
-        let request = AppendRequest(startedAt: context.clock.now(), placement: .window, source: .cli)
+        let request = AppendRequest(startedAt: context.clock.now(), placement: .window, source: viaMCP ? .mcp : .cli)
         let forecast = try await store { () async throws(KnotError) in
-            try await notes.predictPlacementForecast(request, kind: .typed, surface: .commandLine)
+            try await notes.predictPlacementForecast(request, kind: .typed, surface: viaMCP ? .mcp : .commandLine)
         }
         return render.status(
             store: context.store, cursor: cursor, window: settings.appendWindow, forecast: forecast,
@@ -228,7 +230,8 @@ struct Session {
         let now = context.clock.now()
         let id = arguments.captureID ?? context.ids.make()
         let capture = NewCapture(
-            id: id, kind: .typed, origin: CaptureOrigin(source: .cli, surface: .commandLine),
+            id: id, kind: .typed,
+            origin: CaptureOrigin(source: viaMCP ? .mcp : .cli, surface: viaMCP ? .mcp : .commandLine),
             launchID: context.launchID, placement: placement,
             startedAt: now, endedAt: now, body: .text(text))
         let receipt: CaptureReceipt
@@ -243,7 +246,7 @@ struct Session {
 
     func requiredText(_ arguments: Arguments, command: Command) throws(Failure) -> String {
         guard let given = arguments.text else { throw Failure(.usageMissingText, command: command) }
-        let text = given == "-" ? try readInput(for: command) : given
+        let text = !viaMCP && given == "-" ? try readInput(for: command) : given
         guard text.utf8.count <= CommandTable.pipedTextBytes else { throw Failure(.textTooLong, command: command) }
         guard !CaptureText.isEmpty(text) else { throw Failure(.usageMissingText, command: command) }
         return text
@@ -270,7 +273,14 @@ struct Session {
         let since = arguments.times["--since"]
         let cursor = try await store { () async throws(KnotError) in try await notes.cursor() }
         var shown: [NoteRecord] = []
-        var position: StreamPosition?
+        if let page = arguments.noteListCursor {
+            do {
+                try page.store.check(storeID: cursor.storeID, generation: cursor.generation, counter: cursor.counter)
+            } catch {
+                throw Failure(error)
+            }
+        }
+        var position = arguments.noteListCursor?.position
         var more = false
         paging: while true {
             let after = position
@@ -288,7 +298,13 @@ struct Session {
             guard let next = page.next else { break }
             position = next
         }
-        return render.list(try await describe(shown), more: more, cursor: cursor, freshness: freshness)
+        let pageCursors =
+            viaMCP
+            ? shown.map {
+                NoteListCursor(store: cursor, position: StreamPosition($0.note)).token
+            } : nil
+        return render.list(
+            try await describe(shown), more: more, cursor: cursor, freshness: freshness, pageCursors: pageCursors)
     }
 
     func cursor() async throws(Failure) -> StoreCursor {

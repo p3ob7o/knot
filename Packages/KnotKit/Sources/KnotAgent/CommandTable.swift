@@ -1,9 +1,8 @@
 import Foundation
 import KnotCore
 
-/// The one command table (docs/architecture.md §15). The help, the usage errors, docs/cli.md
-/// and the golden tests come from these rows, and the MCP tools will too, so that none of
-/// them can say other than the table.
+/// The command table (docs/architecture.md §15). These rows define CLI help and usage,
+/// the docs and golden examples, and the MCP tool list.
 public enum CommandTable {
     /// The number of the JSON output's schema. It changes only on a breaking change
     /// (docs/product-spec.md §10).
@@ -17,13 +16,13 @@ public enum CommandTable {
     public static let json = Option(name: "--json", summary: "Prints the result, or the error, as JSON.")
 
     public static let status = Command(
-        name: "status", everyday: true, needsStore: true,
+        name: "status", toolName: "get_status", everyday: true, needsStore: true,
         summary: "Shows the store, how current it is, the open window and the versions in use.",
         options: [json],
         examples: [Example(["status"]), Example(["status", "--json"])])
 
     public static let add = Command(
-        name: "add", everyday: true, needsStore: true,
+        name: "add", toolName: "add_note", everyday: true, needsStore: true,
         summary: "Captures text, following the append window. `--new` forces a new note.",
         text: Positional(
             name: "<text>",
@@ -44,7 +43,7 @@ public enum CommandTable {
         ])
 
     public static let list = Command(
-        name: "list", everyday: true, needsStore: true,
+        name: "list", toolName: "list_notes", everyday: true, needsStore: true,
         summary: "Lists recent notes, newest first. Takes `--limit` and `--since`.",
         options: [
             Option(
@@ -76,12 +75,13 @@ public enum CommandTable {
     private static let exampleSegment = "d17c83f7"
 
     public static let append = Command(
-        name: "append", everyday: false, needsStore: true, summary: "Appends text to one note.",
+        name: "append", toolName: "append_note", everyday: false, needsStore: true,
+        summary: "Appends text to one note.",
         id: note, text: text, options: [captureID, json],
         examples: [Example(["append", exampleNote, "Check the warranty", "--json"])])
 
     public static let changes = Command(
-        name: "changes", everyday: false, needsStore: true,
+        name: "changes", toolName: "list_changes", everyday: false, needsStore: true,
         summary: "Reads changes in counter order, including deletions.",
         options: [
             Option(
@@ -91,21 +91,24 @@ public enum CommandTable {
         examples: [Example(["changes", "--limit", "1", "--json"])])
 
     public static let show = Command(
-        name: "show", everyday: true, needsStore: true, summary: "Prints a note as Markdown.",
+        name: "show", toolName: "show_note", everyday: true, needsStore: true, summary: "Prints a note as Markdown.",
         id: note, options: [json], examples: [Example(["show", exampleNote, "--json"])])
 
     public static let search = Command(
-        name: "search", everyday: false, needsStore: true, summary: "Finds notes that match every word in a query.",
+        name: "search", toolName: "search_notes", everyday: false, needsStore: true,
+        summary: "Finds notes that match every word in a query.",
         text: Positional(name: "<query>", summary: "The search text. A single `-` reads standard input."),
         options: [limit, json], examples: [Example(["search", "dentist", "--json"])])
 
     public static let edit = Command(
-        name: "edit", everyday: false, needsStore: true, summary: "Replaces a segment's text.",
+        name: "edit", toolName: "edit_segment", everyday: false, needsStore: true,
+        summary: "Replaces a segment's text.",
         id: segment, text: text, options: [revision, json],
         examples: [Example(["edit", exampleSegment, "Call the plumber on Monday", "--json"])])
 
     public static let title = Command(
-        name: "title", everyday: false, needsStore: true, summary: "Sets or clears a note's title.",
+        name: "title", toolName: "set_note_title", everyday: false, needsStore: true,
+        summary: "Sets or clears a note's title.",
         id: note, text: text,
         options: [Option(name: "--clear", summary: "Removes the title."), revision, json],
         examples: [
@@ -114,7 +117,7 @@ public enum CommandTable {
         ])
 
     public static let move = Command(
-        name: "move", everyday: false, needsStore: true,
+        name: "move", toolName: "move_segment", everyday: false, needsStore: true,
         summary: "Moves a segment into a new note or returns it to its former note.",
         id: segment,
         options: [
@@ -129,11 +132,12 @@ public enum CommandTable {
         ])
 
     public static let delete = Command(
-        name: "delete", everyday: false, needsStore: true, summary: "Soft-deletes a note or segment.",
+        name: "delete", toolName: "delete_item", everyday: false, needsStore: true,
+        summary: "Soft-deletes a note or segment.",
         id: eitherID, options: [json], examples: [Example(["delete", exampleSegment, "--json"])])
 
     public static let restore = Command(
-        name: "restore", everyday: false, needsStore: true,
+        name: "restore", toolName: "restore_item", everyday: false, needsStore: true,
         summary: "Undoes a delete or brings back replaced segment text.",
         id: eitherID, options: [json],
         examples: [Example(["restore", exampleSegment, "--json"]), Example(["restore", exampleSegment, "--json"])])
@@ -142,6 +146,11 @@ public enum CommandTable {
         name: "export", everyday: false, needsStore: true, summary: "Streams the export to standard output.",
         options: [Option(name: "--skip-missing", summary: "Export the files available on this device."), json],
         examples: [Example(["export", "--json"])])
+
+    public static let mcp = Command(
+        name: "mcp", everyday: false, needsStore: false,
+        summary: "Runs the MCP server on standard input and output.",
+        options: [], examples: [])
 
     public static let help = Command(
         name: "help", everyday: false, needsStore: false,
@@ -152,7 +161,7 @@ public enum CommandTable {
 
     /// Every command, in the order of the help and of docs/cli.md.
     public static let commands: [Command] = [
-        status, add, list, append, changes, show, search, edit, title, move, delete, restore, export, help,
+        status, add, list, append, changes, show, search, edit, title, move, delete, restore, export, mcp, help,
     ]
 
     public static func command(named name: String) -> Command? {
@@ -175,6 +184,7 @@ public enum CommandTable {
 /// A row of the command table.
 public struct Command: Sendable, Hashable {
     public let name: String
+    let toolName: String?
     /// True for the commands that `knot` with no arguments prints.
     public let everyday: Bool
     /// True when the command reads or writes the store, and so checks access first.
@@ -189,10 +199,12 @@ public struct Command: Sendable, Hashable {
     public let examples: [Example]
 
     init(
-        name: String, everyday: Bool, needsStore: Bool, summary: String, id: Positional? = nil, text: Positional? = nil,
+        name: String, toolName: String? = nil, everyday: Bool, needsStore: Bool, summary: String, id: Positional? = nil,
+        text: Positional? = nil,
         topic: Positional? = nil, options: [Option], examples: [Example]
     ) {
         self.name = name
+        self.toolName = toolName
         self.everyday = everyday
         self.needsStore = needsStore
         self.summary = summary

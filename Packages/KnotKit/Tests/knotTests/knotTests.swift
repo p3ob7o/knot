@@ -121,7 +121,7 @@ import Testing
         #expect(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)) == before)
     }
 
-    private final class ToolStore {
+    final class ToolStore {
         let root: URL
         let database: StoreDatabase
         private let suite: String
@@ -140,9 +140,11 @@ import Testing
             self.suite = suite
         }
 
-        func turnOnAccess() throws {
+        func turnOnAccess() throws { try setAccess(true) }
+
+        func setAccess(_ enabled: Bool) throws {
             let defaults = try #require(UserDefaults(suiteName: suite))
-            defaults.set(true, forKey: SettingKey.commandLineAccess.rawValue)
+            defaults.set(enabled, forKey: SettingKey.commandLineAccess.rawValue)
             #expect(defaults.synchronize())
         }
 

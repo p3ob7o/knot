@@ -274,15 +274,21 @@ struct Render {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    func list(_ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness) -> String {
+    func list(
+        _ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness, pageCursors: [String]? = nil
+    ) -> String {
         if json {
+            var pagination: [(String, JSON)] = []
+            if let pageCursors {
+                pagination.append(("page_cursors", .array(pageCursors.map { .string($0) })))
+            }
             return JSON.object(
                 [
                     ("schema", .int(CommandTable.schema)),
                     ("note_text", .string("data")),
                     ("notes", .array(notes.map(Self.note))),
                     ("more", .bool(more)), ("cursor", .string(cursor.token)),
-                ] + Self.freshness(freshness)
+                ] + pagination + Self.freshness(freshness)
             ).pretty + "\n"
         }
         var lines = notes.flatMap(Self.noteLines)
