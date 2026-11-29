@@ -195,18 +195,60 @@ import Testing
             do {
                 defer { gate.release() }
                 try #require(await gate.untilReached())
-                #expect(accessAtCommit.withLock { $0 } == [true])
+                #expect(accessAtCommit.withLock { $0 } == [false])
                 try await other.settings.save(.defaults)
                 #expect(!defaults.bool(forKey: key))
             }
             try await group.waitForAll()
         }
-        // SQLite traces COMMIT before execution, while each writer still holds the lock.
-        #expect(accessAtCommit.withLock { $0 } == [true, false])
+        // Neither SQL commit publishes a grant. The newer save supersedes the delayed grant.
+        #expect(accessAtCommit.withLock { $0 } == [false, false])
         #expect(!defaults.bool(forKey: key))
         await expectFailure(.accessOff) {
             try OpenedStore.open(locations: app.database.locations, role: .tool, settingsSuite: suite)
         }
+        var updates = other.settings.changes().makeAsyncIterator()
+        #expect(await updates.next()?.commandLineAccess == false)
+        try await other.settings.save(granted)
+        #expect(defaults.bool(forKey: key))
+        #expect(await updates.next()?.commandLineAccess == true)
+        let queuedSettings = try await other.database.pool.read { db in
+            try String.fetchAll(db, sql: "SELECT record_id FROM change_log WHERE record_type = 'setting'")
+        }
+        #expect(queuedSettings.allSatisfy { SettingKey(rawValue: $0)?.scope == .synced })
+    }
+
+    @Test func failedSettingsCommitDoesNotGrantToolAccess() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let suite = folders.settingsSuite()
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let key = SettingKey.commandLineAccess.rawValue
+        defaults.set(false, forKey: key)
+        let app = try OpenedStore.open(locations: .testing(root: folders.make()), role: .app, settingsSuite: suite)
+        defer { try? app.database.close() }
+        let initial = try await app.settings.load()
+        try await app.database.pool.writeWithoutTransaction { db in
+            db.add(transactionObserver: RefuseCommit(), extent: .nextTransaction)
+        }
+        var enabled = initial
+        enabled.commandLineAccess = true
+        enabled.cleanupEnabled.toggle()
+
+        await expectFailure(.diskFull) { try await app.settings.save(enabled) }
+        #expect(!defaults.bool(forKey: key))
+        #expect(try await app.settings.load() == initial)
+        await expectFailure(.accessOff) {
+            try OpenedStore.open(locations: app.database.locations, role: .tool, settingsSuite: suite)
+        }
+    }
+
+    private final class RefuseCommit: TransactionObserver {
+        func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool { false }
+        func databaseDidChange(with event: DatabaseEvent) {}
+        func databaseWillCommit() throws { throw KnotError.diskFull }
+        func databaseDidCommit(_ db: Database) {}
+        func databaseDidRollback(_ db: Database) {}
     }
 
     @Test func appIgnoresToolAccessWithoutReadingTheSchemaVersion() async throws {

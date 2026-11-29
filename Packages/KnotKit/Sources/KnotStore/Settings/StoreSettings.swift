@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GRDB
 import KnotCore
@@ -16,6 +17,8 @@ import Synchronization
 public final class StoreSettings: SettingsStore {
     private let database: StoreDatabase
     private let suiteName: String
+    /// A local save ID per suite. The key keeps the suite name out of the database.
+    private let deviceSaveKey: String
     private let view: View
     private let observer: UUID
 
@@ -29,6 +32,8 @@ public final class StoreSettings: SettingsStore {
     public init(database: StoreDatabase, suiteName: String) throws(KnotError) {
         self.database = database
         self.suiteName = suiteName
+        let suiteDigest = Data(SHA256.hash(data: Data(suiteName.utf8))).base64EncodedString()
+        deviceSaveKey = "local-device-settings-save-id/" + suiteDigest
         guard UserDefaults(suiteName: suiteName) != nil else { throw KnotError.unexpected }
         let synced: Synced
         do {
@@ -134,28 +139,49 @@ public final class StoreSettings: SettingsStore {
             onCancel: { continuation.finish() })
     }
 
-    /// Writes the synced settings, and this device's when given, in one transaction, and
-    /// publishes the result when it commits, on the writer's queue, so saves publish in order.
+    /// Commits the synced settings before publishing any device settings. Both phases run on
+    /// the writer's queue. The second phase checks whether another handle committed a newer save.
     private func write(synced: Synced, device: Settings?) async throws(KnotError) {
-        let suiteName = suiteName
+        let saveID = device.map { _ in UUID().uuidString }
         do {
-            try await database.pool.write { [self] db in
-                try database.checkToolTransaction(db)
-                try synced.write(in: db)
-                if let device {
-                    // Order consent writes across handles while SQLite still holds the writer
-                    // lock. Defaults are independent of a later SQLite commit failure.
-                    guard let defaults = UserDefaults(suiteName: suiteName) else { throw KnotError.unexpected }
-                    defaults.set(device.commandLineAccess, forKey: SettingKey.commandLineAccess.rawValue)
+            try await database.pool.writeWithoutTransaction { [self] db in
+                try db.inTransaction(.immediate) {
+                    try database.checkToolTransaction(db)
+                    try synced.write(in: db)
+                    if let saveID { try recordDeviceSave(saveID, in: db) }
+                    return .commit
                 }
-                db.afterNextTransaction { _ in
-                    if let device { Self.writeDevice(device, suiteName: suiteName) }
-                    self.database.syncSettings.publish(synced)
+                guard let device, let saveID else {
+                    database.syncSettings.publish(synced)
+                    return
+                }
+                try db.inTransaction(.immediate) {
+                    try database.checkToolTransaction(db)
+                    let latest = try String.fetchOne(
+                        db, sql: "SELECT value FROM setting WHERE key = ?", arguments: [deviceSaveKey])
+                    let current = try Self.synced(in: db)
+                    if latest == saveID { Self.writeDevice(device, suiteName: suiteName) }
+                    database.syncSettings.publish(current)
+                    return .rollback
                 }
             }
         } catch {
             throw StoreErrors.knotError(error)
         }
+    }
+
+    private func recordDeviceSave(_ id: String, in db: Database) throws {
+        try database.syncTriggers.duringApply {
+            try db.execute(
+                sql: """
+                    INSERT INTO setting (key, value) VALUES (?, ?)
+                    ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                    """, arguments: [deviceSaveKey, id])
+        }
+        // Versions before the sync trigger gate can still be opened by fixtures.
+        try db.execute(
+            sql: "DELETE FROM change_log WHERE record_type = 'setting' AND record_id = ?",
+            arguments: [deviceSaveKey])
     }
 
     // MARK: The synced settings
@@ -244,6 +270,7 @@ public final class StoreSettings: SettingsStore {
             defaults.removeObject(forKey: SettingKey.hotkey.rawValue)
         }
         defaults.set(settings.launchAtLogin, forKey: SettingKey.launchAtLogin.rawValue)
+        defaults.set(settings.commandLineAccess, forKey: SettingKey.commandLineAccess.rawValue)
     }
 
     private static func merge(_ synced: Synced, device: Settings) -> Settings {
