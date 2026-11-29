@@ -187,7 +187,7 @@ public final class LiveComposition: Sendable {
             environment.engine = RefusingCaptureEngine(error: error)
             // No store and no `Inbox/`: nothing is captured, so no ID is kept either.
             self.launchDeviceID = Mutex(ids.make())
-            let noStore = "\(configuration.settingsSuite).store.none"
+            let noStore = "\(configuration.launchStateSuitePrefix).store.none"
             self.launchStateSuite = noStore
             self.launchState = seams.launchState?(noStore) ?? DefaultsLaunchState(suiteName: noStore)
             self.locations = nil
@@ -202,7 +202,7 @@ public final class LiveComposition: Sendable {
         self.locations = locations
         self.locationsError = nil
         let launchStateSuite = Self.launchStateSuite(
-            settingsSuite: configuration.settingsSuite, storeRoot: locations.storeRoot)
+            settingsSuite: configuration.launchStateSuitePrefix, storeRoot: locations.storeRoot)
         self.launchStateSuite = launchStateSuite
         let launchState = seams.launchState?(launchStateSuite) ?? DefaultsLaunchState(suiteName: launchStateSuite)
         self.launchState = launchState
@@ -281,15 +281,15 @@ public final class LiveComposition: Sendable {
         return environment
     }
 
-    /// The suite of the launch state of the store at `storeRoot`: the settings suite's name, then
+    /// The suite of the launch state of the store at `storeRoot`: the app-local prefix, then
     /// `.store.` and the first 16 hexadecimal digits of the SHA-256 of the store folder's real
     /// path. The name holds nothing but that digest, and a path written with `/private` in front
     /// names the same suite, since the folder that holds the store exists by then.
-    static func launchStateSuite(settingsSuite: String, storeRoot: URL) -> String {
+    static func launchStateSuite(settingsSuite prefix: String, storeRoot: URL) -> String {
         let real = storeRoot.deletingLastPathComponent().resolvingSymlinksInPath()
             .appending(path: storeRoot.lastPathComponent).path
         let digest = SHA256.hash(data: Data(real.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        return "\(settingsSuite).store.\(digest)"
+        return "\(prefix).store.\(digest)"
     }
 
     /// The launch sequence of this composition, which the shell starts once its capture

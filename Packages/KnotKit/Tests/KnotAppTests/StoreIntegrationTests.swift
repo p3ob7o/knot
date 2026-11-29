@@ -10,6 +10,73 @@ import Testing
 @testable import KnotApp
 
 @Suite struct StoreIntegrationTests {
+    @Test func appGroupSettingsKeepLaunchStateLocal() throws {
+        let fixture = Fixture()
+        let group = "group.example.knot"
+        var configuration = fixture.resolveConfiguration(info: ["KnotSyncAvailable": "YES", "KnotAppGroup": group])
+        #expect(configuration.settingsSuite == group)
+
+        let composition = fixture.compose(configuration: configuration)
+        defer { fixture.remove(composition) }
+        try #require(composition.locations != nil)
+        #expect(composition.launchStateSuite.hasPrefix("\(fixture.bundleID).v1.device.store."))
+        #expect(composition.launchStateSuite.split(separator: ".").last?.count == 16)
+
+        configuration.appGroup = .present(container: nil)
+        let withoutStore = fixture.compose(configuration: configuration)
+        defer { fixture.remove(withoutStore) }
+        #expect(withoutStore.locationsError == .groupContainerMissing)
+        #expect(withoutStore.launchStateSuite == "\(fixture.bundleID).v1.device.store.none")
+    }
+
+    @Test(arguments: [
+        ["KnotSyncAvailable": "NO", "KnotAppGroup": "group.example.knot"],
+        ["KnotSyncAvailable": "YES"],
+    ])
+    func buildsWithoutAnAppGroupUseLocalSettings(info: [String: String]) {
+        let fixture = Fixture()
+        let configuration = fixture.resolveConfiguration(info: info)
+        #expect(configuration.settingsSuite == "\(fixture.bundleID).v1.device")
+    }
+
+    #if DEBUG
+        @Test func temporaryStoreUsesIsolatedDefaults() throws {
+            let fixture = Fixture()
+            let name = "settings-test"
+            let configuration = fixture.resolveConfiguration(
+                info: ["KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite],
+                arguments: [LiveConfiguration.temporaryStoreArgument, name])
+            let prefix = "\(fixture.bundleID).v1.temporary.\(name)"
+            #expect(configuration.settingsSuite == prefix)
+
+            let composition = fixture.compose(configuration: configuration)
+            defer { fixture.remove(composition) }
+            try #require(composition.locations != nil)
+            #expect(composition.launchStateSuite.hasPrefix("\(prefix).store."))
+        }
+    #endif
+
+    @Test func toolReadsCommandLineAccessSavedByTheApp() async throws {
+        let fixture = Fixture()
+        let configuration = fixture.resolveConfiguration(
+            info: ["KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite])
+        let composition = fixture.compose(configuration: configuration, identity: FakeInstallIdentity())
+        defer { fixture.remove(composition) }
+        let report = await composition.runLaunchSequence()
+        try #require(report.outcome(of: .openStore) == .done)
+
+        let settings = composition.environment.settings
+        var access = try await settings.load()
+        #expect(!access.commandLineAccess)
+        access.commandLineAccess = true
+        try await settings.save(access)
+
+        let tool = try OpenedStore.open(
+            locations: #require(composition.locations), role: .tool, settingsSuite: fixture.suite)
+        defer { try? tool.database.close() }
+        #expect(try await tool.settings.load().commandLineAccess)
+    }
+
     @Test func queriesReportGateErrors() async throws {
         let gate = StoreGate()
         let notes = GatedNoteStore(gate: gate, timings: SignpostTimings())
@@ -192,15 +259,31 @@ import Testing
 
     private struct Fixture {
         let suite = "knot.app-tests.\(UUID().uuidString)"
+        var bundleID: String { "\(suite).bundle" }
         var folder: URL { FileManager.default.temporaryDirectory.appending(path: suite) }
 
+        func resolveConfiguration(info: [String: String], arguments: [String] = []) -> LiveConfiguration {
+            var configuration = LiveConfiguration.current(
+                info: info, bundleID: bundleID, arguments: arguments, environment: ["KNOT_AGENT": "1"])
+            configuration.appContainer = folder
+            configuration.devStoreFolder = "test"
+            // Substitute a test folder for the entitled container while using the resolved suite names.
+            if case .present = configuration.appGroup, info["KnotAppGroup"] != nil {
+                configuration.appGroup = .present(container: folder)
+            }
+            return configuration
+        }
+
         func compose(
+            configuration: LiveConfiguration? = nil,
             transcriber: any Transcriber = ScriptedTranscriber(), identity: (any InstallIdentity)? = nil
         ) -> LiveComposition {
-            let configuration = LiveConfiguration(
-                flavour: .dev, platform: .macOS, appContainer: folder, appGroup: .absent, devStoreFolder: "test",
-                environment: ["KNOT_AGENT": "1"], milestoneLevel: nil, settingsSuite: suite,
-                build: BuildInfo(version: "0.3.0", build: "1", flavour: .dev, milestoneLevel: nil))
+            let configuration =
+                configuration
+                ?? LiveConfiguration(
+                    flavour: .dev, platform: .macOS, appContainer: folder, appGroup: .absent, devStoreFolder: "test",
+                    environment: ["KNOT_AGENT": "1"], milestoneLevel: nil, settingsSuite: suite,
+                    build: BuildInfo(version: "0.3.0", build: "1", flavour: .dev, milestoneLevel: nil))
             return LiveComposition(
                 configuration: configuration,
                 seams: .init(
@@ -213,7 +296,10 @@ import Testing
             try? FileManager.default.removeItem(at: folder)
             UserDefaults(suiteName: composition.launchStateSuite)?.removePersistentDomain(
                 forName: composition.launchStateSuite)
-            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            let settingsSuite = composition.configuration.settingsSuite
+            if settingsSuite.hasPrefix(suite) {
+                UserDefaults(suiteName: settingsSuite)?.removePersistentDomain(forName: settingsSuite)
+            }
         }
     }
 }
