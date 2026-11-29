@@ -72,7 +72,7 @@ The store commits each fetched batch before the delegate returns. CKSyncEngine d
 
 1. Apply a fetched batch in one transaction, idempotently. It returns the records the merge made or settled, already queued for upload (§11). The batch's deletions of notes are recorded as held, in the same transaction, and not applied.
 2. Save the engine's state in a transaction of its own, when the engine hands it over.
-3. Read pending candidates in order up to the requested count. The batch builder returns the records it accepted within the send scope and budget. Mark only those records as handed out, and clear that set at the beginning and end of each send.
+3. Read pending candidates within the send scope and exclude records already handed out in this send before applying the requested count limit. Read eligible records in queue order. The batch builder returns the records it accepted within the budget. Mark only those records as handed out, and clear that set at the beginning and end of each send.
 4. Record a sent batch and keep the system fields of each saved record in its partition. Remove a `change_log` row only when the acknowledgement matches the still-current local version (§7).
 5. Settle at the end of a successful whole fetch (§11). Count held deletions across batches, including deletions from inventory reconciliation. Apply them after checking the zone identity, or pause and ask when the count exceeds the threshold.
 6. Report a record over the size limit, and keep it apart (§11).
@@ -456,7 +456,7 @@ Use one CKSyncEngine over the private database and a Knot-owned adapter over GRD
 
 ### Wire schema
 
-Use two private custom zones. Note, Segment and Asset record names are their UUID strings. References to a Note use action `.none`. IDs crossing a zone boundary are strings. Dates use CloudKit Date/Time. Counts and generations use Int64. Enum tags use stable strings. Write encrypted strings through `encryptedValues` on first save and leave them unindexed.
+Use two private custom zones. Note, Segment and Asset record names are their UUID strings. References to a Note use action `.none`. IDs crossing a zone boundary are strings. Dates use CloudKit Date/Time. Counts and generations use Int64. Enum tags use stable strings. Write encrypted strings through `encryptedValues` on first save and leave them unindexed. A field's encryption choice is fixed once the schema ships to production.
 
 | Zone and record | Fields and wire types |
 |---|---|
