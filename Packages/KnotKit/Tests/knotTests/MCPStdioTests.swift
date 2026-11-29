@@ -202,6 +202,28 @@
         try client.finish()
     }
 
+    @Test func mcpRequiresObjectClientCapabilitiesForModernRequests() throws {
+        let client = try StdioClient()
+        let versionKey = "io.modelcontextprotocol/protocolVersion"
+        let capabilitiesKey = "io.modelcontextprotocol/clientCapabilities"
+        let invalidCapabilities: [Any?] = [nil, [String](), "invalid", true, 1, NSNull()]
+        for method in ["ping", "tools/list", "tools/call", "server/discover"] {
+            for value in invalidCapabilities {
+                var meta: Object = [versionKey: revision2026]
+                meta[capabilitiesKey] = value
+                // request also requires the response to preserve the request ID.
+                let reply = try client.request(method, ["_meta": meta, "name": "get_status"])
+                #expect((reply["error"] as? Object)?["code"] as? Int == -32602)
+                #expect((reply["error"] as? Object)?["message"] as? String == "Invalid params")
+            }
+        }
+        let unversioned = try client.request("server/discover", ["_meta": [capabilitiesKey: NSNull()]])
+        #expect((unversioned["error"] as? Object)?["code"] as? Int == -32602)
+        #expect(try client.result("server/discover")["resultType"] as? String == "complete")
+        #expect(try client.result("ping", ["_meta": modernMeta])["resultType"] as? String == "complete")
+        try client.finish()
+    }
+
     @Test func mcpRejectsInvalidFramesAndPreservesValidIDs() throws {
         let client = try StdioClient()
         let invalid: [(String, Int, Any)] = [

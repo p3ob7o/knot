@@ -46,6 +46,12 @@ public struct MCPServer: Sendable {
         if let raw = meta?[Self.versionKey], !(raw is String) {
             return Self.error(-32602, "Invalid params", id: id)
         }
+        let clientCapabilities = meta?["io.modelcontextprotocol/clientCapabilities"]
+        if requested == Self.modern || clientCapabilities != nil {
+            guard clientCapabilities is [String: Any] else {
+                return Self.error(-32602, "Invalid params", id: id)
+            }
+        }
         if let requested, !Self.versions.contains(requested) {
             return Self.unsupported(requested, id: id, supported: Self.versions)
         }
