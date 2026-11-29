@@ -27,7 +27,7 @@ extension SyncMerge {
         if value.deletedAt == nil {
             try supersedeHeld(key, with: record.serverDate)
         } else if let deleted = value.deletedAt {
-            if let declined: Double = base?["declined_delete_at"], declined >= record.serverDate.stored { return }
+            if declinesReplay(base, at: record.serverDate) { return }
             let local = try tx.syncValue(key)
             if let localDate = local?.deletedAt, localDate <= deleted {
                 try tx.markServerDelete(key, at: localDate, serverDate: record.serverDate, zone: zone)
@@ -57,7 +57,7 @@ extension SyncMerge {
                                 THEN sync_record.opaque_fields ELSE excluded.opaque_fields END,
                             opaque_fields_floor = CASE WHEN excluded.server_modified_at <= sync_record.opaque_fields_floor
                                 THEN sync_record.opaque_fields_floor ELSE excluded.opaque_fields_floor END,
-                            keep_local = 0, declined_delete_at = NULL,
+                            keep_local_at = NULL, declined_delete_at = NULL,
                             server_modified_at = excluded.server_modified_at, held_live_digest = excluded.held_live_digest
                         """,
                     arguments: zone + [

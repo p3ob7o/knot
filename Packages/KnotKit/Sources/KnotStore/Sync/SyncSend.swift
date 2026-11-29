@@ -160,6 +160,14 @@ extension SyncRepository {
 }
 
 extension StoreTransaction {
+    // SyncCore starts a new inventory once its persisted consent is this old.
+    var keepLocalConsentCutoff: Double { now().stored - 30 * 86_400 }
+
+    func hasActiveKeepLocalConsent(_ evidence: Row?) -> Bool {
+        guard let date: Double = evidence?["keep_local_at"] else { return false }
+        return date > keepLocalConsentCutoff
+    }
+
     func recoverUnknownItem(
         _ record: SyncPendingRecord, zone: StatementArguments, partition: StatementArguments
     ) throws {
@@ -174,7 +182,7 @@ extension StoreTransaction {
         guard let archive = record.systemFields else { return }
         guard try store.syncPrivacy.open(prior?["system_fields"]) == archive else { return }
         if key.kind == .note || key.kind == .segment,
-            (prior?["keep_local"] as Bool?) != true,
+            !hasActiveKeepLocalConsent(prior),
             (prior?["synced_digest"] as Data?) != nil || (prior?["held_live_digest"] as Data?) != nil
         {
             // A failed save alone cannot distinguish a purge from zone loss. Fetch
@@ -283,9 +291,9 @@ extension StoreTransaction {
                     opaque_fields_floor = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
                         AND excluded.server_modified_at <= sync_record.opaque_fields_floor
                         THEN sync_record.opaque_fields_floor ELSE excluded.opaque_fields_floor END,
-                    keep_local = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                    keep_local_at = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
                         AND excluded.synced_deleted_at IS NULL
-                        THEN sync_record.keep_local ELSE 0 END,
+                        THEN sync_record.keep_local_at END,
                     declined_delete_at = CASE WHEN excluded.synced_digest IS NOT NULL AND (
                         (excluded.synced_version IS NULL AND excluded.synced_deleted_at IS NULL)
                         OR (excluded.synced_version IS NOT NULL

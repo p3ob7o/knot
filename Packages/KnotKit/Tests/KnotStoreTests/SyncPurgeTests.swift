@@ -326,7 +326,7 @@ extension SyncStoreTests {
                     try Bool.fetchOne(
                         db,
                         sql: """
-                            SELECT keep_local = 0 AND declined_delete_at = ? FROM sync_record
+                            SELECT keep_local_at IS NULL AND declined_delete_at = ? FROM sync_record
                             WHERE record_type = 'note' AND record_id = ?
                             """, arguments: [date.stored, key.id])
                 } == true)

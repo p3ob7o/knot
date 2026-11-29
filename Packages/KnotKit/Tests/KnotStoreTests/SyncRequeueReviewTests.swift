@@ -62,7 +62,8 @@ extension SyncStoreTests {
         let key = newer.value.key
         let keepLocal = try await replica.db.pool.read { db in
             try Bool.fetchOne(
-                db, sql: "SELECT keep_local FROM sync_record WHERE record_type = 'note' AND record_id = ?",
+                db,
+                sql: "SELECT keep_local_at IS NOT NULL FROM sync_record WHERE record_type = 'note' AND record_id = ?",
                 arguments: [key.id])
         }
         #expect(keepLocal == false)
@@ -77,6 +78,47 @@ extension SyncStoreTests {
         try await fetchKnownRecords([second[1]], inventory: true, sync: replica.sync, generation: replica.generation)
         let afterPurge = try await reviewPending(in: replica, generation: replica.generation)
         #expect(!afterPurge.contains { $0.key == key })
+        expectConsistent(replica.db)
+    }
+
+    @Test(arguments: [false, true])
+    func keepLocalConsentExpiresAtThirtyDays(softDeletion: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let first = try makeReviewPair(in: replica)
+        let second = try makeReviewPair(in: replica)
+        try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
+        let inventoryRecords: [SyncFetchedRecord]
+        if softDeletion {
+            let deleted = try [first[0], second[0]].map { try reviewSoftDelete($0, in: replica, minute: 5) }
+            try await fetchKnownRecords(deleted, sync: replica.sync, generation: replica.generation)
+            inventoryRecords = deleted + [first[1], second[1]]
+        } else {
+            inventoryRecords = []
+            try await fetchReviewDeletes(first + second, in: replica, minute: 5)
+        }
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+
+        replica.captures.clock.advance(by: 30 * 86_400 - 1)
+        try await fetchKnownRecords(
+            inventoryRecords, inventory: true, sync: replica.sync, generation: replica.generation)
+        #expect(try await replica.sync.question() == nil)
+        let pending = try await reviewPending(in: replica, generation: replica.generation)
+        for record in [first[0], second[0]] {
+            let upload = try #require(pending.first { $0.key == record.value.key })
+            let value = try #require(upload.value)
+            #expect(value.deletedAt == nil)
+        }
+
+        replica.captures.clock.advance(by: 1)
+        try await fetchKnownRecords(
+            inventoryRecords, inventory: true, sync: replica.sync, generation: replica.generation)
+        #expect(try await replica.sync.question() == question)
+        #expect(try await replica.notes.stream(after: nil, limit: 10).notes.count == 2)
         expectConsistent(replica.db)
     }
 

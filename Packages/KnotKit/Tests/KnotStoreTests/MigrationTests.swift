@@ -41,7 +41,7 @@ import Testing
                 try Bool.fetchOne(
                     db,
                     sql: """
-                        SELECT keep_local = 0 AND declined_delete_at IS NULL AND opaque_fields_floor IS NULL
+                        SELECT keep_local_at IS NULL AND declined_delete_at IS NULL AND opaque_fields_floor IS NULL
                             AND opaque_fields = ? AND server_modified_at = 100
                         FROM sync_record WHERE account_digest = ? AND zone_identity = ?
                         """, arguments: [opaque, scope, zone])

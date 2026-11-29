@@ -192,21 +192,11 @@ public struct SyncRepository: Sendable {
             var fetched = false
             if case .largeDelete = question, let fetchID = control.fetchID, let zone = try control.activeZone() {
                 fetched = !SyncControl.requiresInventory(try control.state())
-                // A hard deletion invalidates the change tag. A required inventory
-                // still needs the rest of the server evidence to establish absence.
-                let resetEvidence =
-                    fetched
-                    ? """
-                    , synced_digest = NULL, synced_text_digest = NULL, synced_deleted_at = NULL,
-                    synced_version = NULL, held_live_digest = NULL,
-                    server_modified_at = NULL, server_deleted_at = NULL,
-                    opaque_fields_floor = COALESCE(opaque_fields_floor,
-                        CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
-                    """
-                    : ""
+                // A hard deletion invalidates the change tag. Inventory still needs
+                // the server evidence to establish absence once consent expires.
                 try tx.db.execute(
                     sql: """
-                        UPDATE sync_record SET system_fields = NULL\(resetEvidence)
+                        UPDATE sync_record SET system_fields = NULL
                         WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                             AND remote_deleted = 0
                             AND (record_type, record_id) IN (
@@ -215,15 +205,15 @@ public struct SyncRepository: Sendable {
                 try tx.db.execute(
                     sql: """
                         INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
-                            keep_local, declined_delete_at)
-                        SELECT ?, ?, ?, record_type, record_id, (? OR hard = 0), server_date
+                            keep_local_at, declined_delete_at)
+                        SELECT ?, ?, ?, record_type, record_id, CASE WHEN ? OR hard = 0 THEN ? END, server_date
                         FROM sync_held WHERE fetch_id = ? AND record_type != ?
                         ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
-                        DO UPDATE SET keep_local = MAX(sync_record.keep_local, excluded.keep_local),
+                        DO UPDATE SET keep_local_at = COALESCE(excluded.keep_local_at, sync_record.keep_local_at),
                             declined_delete_at = MAX(COALESCE(sync_record.declined_delete_at, excluded.declined_delete_at),
                                 excluded.declined_delete_at)
                         WHERE sync_record.remote_deleted = 0 OR sync_record.held_live_digest IS NOT NULL
-                        """, arguments: zone + [fetched, fetchID, SyncMerge.opaqueDeletionKind])
+                        """, arguments: zone + [fetched, tx.now().stored, fetchID, SyncMerge.opaqueDeletionKind])
                 try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
             }
             try control.clearFetch()
