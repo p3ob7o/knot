@@ -269,8 +269,8 @@ extension StoreTransaction {
             sql: """
                 INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
                     system_fields, synced_digest, synced_text_digest, synced_deleted_at, synced_version, remote_deleted,
-                    server_modified_at, server_deleted_at, opaque_fields)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    server_modified_at, server_deleted_at, opaque_fields, opaque_fields_floor)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id) DO UPDATE SET
                     system_fields = excluded.system_fields, synced_digest = excluded.synced_digest,
                     synced_text_digest = excluded.synced_text_digest, synced_deleted_at = excluded.synced_deleted_at,
@@ -282,9 +282,12 @@ extension StoreTransaction {
                         ELSE excluded.opaque_fields END,
                     opaque_fields_floor = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
                         AND excluded.server_modified_at <= sync_record.opaque_fields_floor
-                        THEN sync_record.opaque_fields_floor END,
+                        THEN sync_record.opaque_fields_floor ELSE excluded.opaque_fields_floor END,
                     keep_local = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        AND excluded.synced_deleted_at IS NULL
                         THEN sync_record.keep_local ELSE 0 END,
+                    declined_delete_at = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        AND excluded.synced_deleted_at IS NULL THEN sync_record.declined_delete_at END,
                     held_live_digest = NULL
                 WHERE sync_record.server_modified_at IS NULL
                     OR sync_record.server_modified_at <= excluded.server_modified_at
@@ -294,6 +297,7 @@ extension StoreTransaction {
                 softDeletedAt?.stored, version, digest == nil,
                 serverDate.stored, digest == nil ? serverDate.stored : nil,
                 try store.syncPrivacy.sealOpaqueFields(opaque),
+                digest != nil && opaque == nil ? serverDate.stored : nil,
             ])
     }
 

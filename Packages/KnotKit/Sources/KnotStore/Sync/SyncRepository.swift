@@ -200,8 +200,8 @@ public struct SyncRepository: Sendable {
                     , synced_digest = NULL, synced_text_digest = NULL, synced_deleted_at = NULL,
                     synced_version = NULL, held_live_digest = NULL, server_modified_at = NULL,
                     server_deleted_at = NULL,
-                    opaque_fields_floor = CASE WHEN opaque_fields IS NOT NULL
-                        THEN COALESCE(opaque_fields_floor, server_modified_at) END
+                    opaque_fields_floor = COALESCE(opaque_fields_floor,
+                        CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
                     """
                     : ""
                 try tx.db.execute(
@@ -214,12 +214,14 @@ public struct SyncRepository: Sendable {
                         """, arguments: zone + [fetchID])
                 try tx.db.execute(
                     sql: """
-                        UPDATE sync_record SET keep_local = 1
+                        UPDATE sync_record SET keep_local = 1, declined_delete_at = (
+                            SELECT server_date FROM sync_held AS h WHERE h.fetch_id = ?
+                                AND h.record_type = sync_record.record_type AND h.record_id = sync_record.record_id)
                         WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                             AND (remote_deleted = 0 OR held_live_digest IS NOT NULL)
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND (? OR hard = 0))
-                        """, arguments: zone + [fetchID, fetched])
+                        """, arguments: [fetchID] + zone + [fetchID, fetched])
                 try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
             }
             try control.clearFetch()

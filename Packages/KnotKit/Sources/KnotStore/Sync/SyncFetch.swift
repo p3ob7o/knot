@@ -49,7 +49,7 @@ extension SyncRepository {
                 }
                 for deletion in deletions {
                     try tx.observeServerDate(deletion.serverDate, partition: partition)
-                    guard try !merge.hasNewerSave(deletion.key, than: deletion.serverDate) else { continue }
+                    guard try !merge.supersedesDeletion(deletion.key, at: deletion.serverDate) else { continue }
                     try merge.hold(deletion.key, at: deletion.serverDate, serverDate: deletion.serverDate, hard: true)
                 }
                 for record in opaqueRecords {
@@ -225,8 +225,10 @@ struct SyncMerge {
         return try tx.syncValue(key)?.digest() != prior
     }
 
-    func hasNewerSave(_ key: SyncRecordKey, than date: Date) throws -> Bool {
-        let known: Double? = try tx.evidence(key, zone: zone)?["server_modified_at"]
+    func supersedesDeletion(_ key: SyncRecordKey, at date: Date) throws -> Bool {
+        let evidence = try tx.evidence(key, zone: zone)
+        if let declined: Double = evidence?["declined_delete_at"], declined >= date.stored { return true }
+        let known: Double? = evidence?["server_modified_at"]
         if let known, known > date.stored { return true }
         guard key.kind == .segment else { return false }
         return try Bool.fetchOne(
@@ -279,8 +281,12 @@ struct SyncMerge {
             let date = Date(stored: row["deleted_at"])
             let serverDate = Date(stored: row["server_date"])
             let hard: Bool = row["hard"]
-            guard try !hasNewerSave(key, than: serverDate) else { continue }
-            if hard, kind == .segment, try isUnsentCapture(key) { continue }
+            guard try !supersedesDeletion(key, at: serverDate) else { continue }
+            if hard, kind == .segment, try isUnsentCapture(key),
+                (try tx.evidence(key, zone: zone)?["declined_delete_at"] as Double?) == nil
+            {
+                continue
+            }
             if hard, kind == .setting || kind == .asset, try hasUnsentEdit(key) { continue }
             if !hard, try tx.isPurged(key) { continue }
             let softRecord: SyncFetchedRecord?

@@ -8,6 +8,78 @@ import Testing
 @testable import KnotStore
 
 extension SyncStoreTests {
+    @Test func decliningHardDeletesIgnoresOlderAndEqualReplaysButAppliesLaterDeletes() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let first = try makeReviewPair(in: replica)
+        let second = try makeReviewPair(in: replica)
+        try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
+        try await fetchReviewDeletes(first + second, in: replica, minute: 5)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+
+        for minute in [4.0, 5.0] {
+            try await fetchReviewDeletes(first, in: replica, minute: minute)
+            let pending = try await reviewPending(in: replica, generation: replica.generation)
+            for record in first {
+                let offered = try #require(pending.first { $0.key == record.value.key })
+                let value = try #require(offered.value)
+                #expect(value.deletedAt == nil)
+                #expect(offered.opaqueFields == record.opaqueFields)
+            }
+        }
+        try await fetchReviewDeletes(first, in: replica, minute: 6)
+        let pending = try await reviewPending(in: replica, generation: replica.generation)
+        #expect(first.allSatisfy { record in !pending.contains { $0.key == record.value.key } })
+        guard case .note(let note) = first[0].value, case .segment(let segment, _) = first[1].value else {
+            throw KnotError.unexpected
+        }
+        #expect(try await replica.notes.note(note.id)?.note.deletedAt == replica.captures.at(6))
+        #expect(try await replica.notes.segment(segment.id)?.segment.deletedAt == replica.captures.at(6))
+        expectConsistent(replica.db)
+    }
+
+    @Test func aNewerSoftDeleteEndsKeepLocalProtectionAndAllowsPurgeRecovery() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let first = try makeReviewPair(in: replica)
+        let second = try makeReviewPair(in: replica)
+        try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
+        let held = try [first[0], second[0]].map { try reviewSoftDelete($0, in: replica, minute: 5) }
+        try await fetchKnownRecords(held, sync: replica.sync, generation: replica.generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+
+        let newer = try reviewSoftDelete(first[0], in: replica, minute: 6)
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch([newer], fetch: fetch, generation: replica.generation)
+        let key = newer.value.key
+        let keepLocal = try await replica.db.pool.read { db in
+            try Bool.fetchOne(
+                db, sql: "SELECT keep_local FROM sync_record WHERE record_type = 'note' AND record_id = ?",
+                arguments: [key.id])
+        }
+        #expect(keepLocal == false)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        let pending = try await replica.pending(send)
+        let offered = try #require(pending.first { $0.key == key })
+        #expect(offered.value?.deletedAt == replica.captures.at(6))
+        try await replica.sync.recordSentBatch(
+            [SyncSentRecord(offered, outcome: .unknownItem)], send: send, generation: replica.generation)
+        #expect(try await replica.sync.needsInventory(at: replica.captures.at(6), generation: replica.generation))
+        try await fetchKnownRecords([second[1]], inventory: true, sync: replica.sync, generation: replica.generation)
+        let afterPurge = try await reviewPending(in: replica, generation: replica.generation)
+        #expect(!afterPurge.contains { $0.key == key })
+        expectConsistent(replica.db)
+    }
+
     @Test func keepingSoftHeldNotesProtectsAnOmittedNoteUntilSave() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
@@ -101,6 +173,70 @@ extension SyncStoreTests {
         expectConsistent(replica.db)
     }
 
+    @Test func returningInventoryCannotResurrectFieldsClearedByANewerRecord() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let original = try await fetchKnownFields(in: replica)
+        let second = try await enterReviewAccount(in: replica)
+        let cleared = original.map {
+            SyncFetchedRecord(value: $0.value, systemFields: Data([2]), serverDate: replica.captures.at(2))
+        }
+        try await fetchKnownRecords(cleared, sync: replica.sync, generation: second)
+        let returned = try await returnToReviewAccount(in: replica, generation: second)
+        try await fetchKnownRecords(original, inventory: true, sync: replica.sync, generation: returned)
+        let pending = try await reviewPending(in: replica, generation: returned)
+        for record in original {
+            let offered = try #require(pending.first { $0.key == record.value.key })
+            #expect(offered.value != nil)
+            #expect(offered.opaqueFields == nil)
+            #expect(offered.systemFields == record.systemFields)
+        }
+        expectConsistent(replica.db)
+    }
+
+    @Test(arguments: [false, true])
+    func returningRespectsNewerDestinationEvidence(hasObservedClear: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let original = try await fetchKnownFields(in: replica)
+        let second = try await enterReviewAccount(in: replica)
+        let fields = Data([22])
+        let source = original.map {
+            SyncFetchedRecord(
+                value: $0.value, systemFields: Data([2]), opaqueFields: fields, serverDate: replica.captures.at(1))
+        }
+        try await fetchKnownRecords(source, sync: replica.sync, generation: second)
+        let destinationDate = replica.captures.at(2)
+        let destinationZone = replica.zone.uuidString
+        try await replica.db.pool.write { db in
+            // A v7 evidence row has no record of whether a nil archive was observed or cleared locally.
+            try db.execute(
+                sql: """
+                    UPDATE sync_record SET opaque_fields = NULL, opaque_fields_floor = ?, server_modified_at = ?
+                    WHERE zone_identity = ?
+                    """,
+                arguments: [
+                    hasObservedClear ? destinationDate.stored : nil, destinationDate.stored, destinationZone,
+                ])
+        }
+        let returned = try await returnToReviewAccount(in: replica, generation: second)
+        let replay = original.map {
+            SyncFetchedRecord(value: $0.value, systemFields: $0.systemFields, serverDate: destinationDate)
+        }
+        try await fetchKnownRecords(replay, inventory: true, sync: replica.sync, generation: returned)
+        let pending = try await reviewPending(in: replica, generation: returned)
+        for record in original {
+            let offered = try #require(pending.first { $0.key == record.value.key })
+            #expect(offered.opaqueFields == (hasObservedClear ? nil : fields))
+            #expect(offered.systemFields == record.systemFields)
+        }
+        expectConsistent(replica.db)
+    }
+
     @Test func sameDestinationConsentPreservesInterruptedSoftDeleteEvidence() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
@@ -175,7 +311,7 @@ extension SyncStoreTests {
 
     #if os(macOS)
         @Test(arguments: [false, true])
-        func copyUpgradesReadableLegacyWithoutEditingTheLiveStore(asTool: Bool) async throws {
+        func copyUpgradesReadableLegacyAlongsideForeignArchivesWithoutEditingTheLiveStore(asTool: Bool) async throws {
             let folders = TemporaryFolders()
             defer { folders.removeAll() }
             let unavailable = KeychainInstallIdentity(
@@ -188,10 +324,20 @@ extension SyncStoreTests {
             let records = try await fetchKnownFields(in: replica)
             let setting = try #require(records.first { $0.value.key.kind == .setting })
             let legacy = try #require(try replica.db.syncPrivacy.seal(setting.opaqueFields))
+            let foreignPrivacy = SyncPrivacy(installID: UUID(), storeSecret: replica.db.secret)
+            let foreign = try #require(try foreignPrivacy.seal(Data("Foreign synthetic legacy fields".utf8)))
+            let missingID: NoteID = replica.captures.ids.make()
             try await replica.db.pool.write { db in
                 try db.execute(
                     sql: "UPDATE sync_record SET opaque_fields = ? WHERE record_type = 'setting'",
                     arguments: [legacy])
+                try db.execute(
+                    sql: """
+                        INSERT INTO sync_record (
+                            account_digest, environment, zone_identity, record_type, record_id, opaque_fields)
+                        SELECT account_digest, environment, zone_identity, 'note', ?, ?
+                        FROM sync_record WHERE record_type = 'setting'
+                        """, arguments: [missingID.description, foreign])
             }
             try replica.db.close()
 
@@ -201,6 +347,15 @@ extension SyncStoreTests {
             defer { try? source.close() }
             let copy = folders.make().appending(path: "export.sqlite")
             try source.writeCopy(to: copy)
+            let snapshot = try DatabaseQueue(
+                path: copy.path, configuration: StoreDatabase.configuration(readonly: true))
+            #expect(
+                try await snapshot.read { db in
+                    try Data.fetchOne(
+                        db, sql: "SELECT opaque_fields FROM sync_record WHERE record_id = ?",
+                        arguments: [missingID.description])
+                } == foreign)
+            try snapshot.close()
             #expect(
                 try await source.pool.read { db in
                     try Data.fetchOne(db, sql: "SELECT opaque_fields FROM sync_record WHERE record_type = 'setting'")
@@ -268,6 +423,17 @@ extension SyncStoreTests {
             SyncFetchedRecord(
                 value: $0, systemFields: Data([1]), opaqueFields: Data([11]), serverDate: Captures.base)
         }
+    }
+
+    private func reviewSoftDelete(
+        _ record: SyncFetchedRecord, in replica: Replica, minute: Double
+    ) throws -> SyncFetchedRecord {
+        guard case .note(var note) = record.value else { throw KnotError.unexpected }
+        let date = replica.captures.at(minute)
+        note.deletedAt = date
+        return SyncFetchedRecord(
+            value: .note(note), systemFields: Data([UInt8(minute)]), opaqueFields: record.opaqueFields, serverDate: date
+        )
     }
 
     private func fetchReviewDeletes(_ records: [SyncFetchedRecord], in replica: Replica, minute: Double) async throws {

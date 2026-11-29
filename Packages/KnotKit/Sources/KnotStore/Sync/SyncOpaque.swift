@@ -204,7 +204,10 @@ extension StoreTransaction {
     }
 
     private func rehomeKnownOpaqueFields(in zone: StatementArguments) throws {
-        let knownFields = "opaque_fields IS NOT NULL AND record_type IN ('note', 'segment', 'setting')"
+        let knownFields = """
+            (opaque_fields IS NOT NULL OR opaque_fields_floor IS NOT NULL)
+                AND record_type IN ('note', 'segment', 'setting')
+            """
         let sources = try Row.fetchAll(
             db,
             sql: """
@@ -228,7 +231,8 @@ extension StoreTransaction {
         for source in sources {
             guard let kind = SyncRecordKind(rawValue: source["record_type"]) else { throw KnotError.storeDamaged }
             let key = SyncRecordKey(kind, source["record_id"])
-            let fields = try store.syncPrivacy.upgradeOpaqueFields(source["opaque_fields"])
+            let archive: Data? = source["opaque_fields"]
+            let fields = try archive.map(store.syncPrivacy.upgradeOpaqueFields)
             guard moved.insert(key).inserted else { continue }
             if source["is_destination"] as Bool { continue }
             let fieldsDate = (source["fields_date"] as Double?) ?? Date.distantPast.stored
@@ -240,7 +244,9 @@ extension StoreTransaction {
                         opaque_fields, opaque_fields_floor)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
-                    DO UPDATE SET opaque_fields = excluded.opaque_fields, opaque_fields_floor = excluded.opaque_fields_floor
+                    DO UPDATE SET opaque_fields = excluded.opaque_fields,
+                        opaque_fields_floor = MAX(COALESCE(sync_record.server_modified_at, excluded.opaque_fields_floor),
+                            excluded.opaque_fields_floor)
                     """, arguments: zone + [kind.rawValue, key.id, fields, fieldsDate])
             // A tombstone still governs a locally trashed record. Only a live upload
             // with no held live evidence starts again without the old tombstone.
@@ -271,7 +277,7 @@ extension StoreTransaction {
         }
     }
 
-    static func rekeyLegacyOpaqueFields(in db: Database, privacy: SyncPrivacy, requireReadable: Bool = false) throws {
+    static func rekeyLegacyOpaqueFields(in db: Database, privacy: SyncPrivacy) throws {
         let format = SyncPrivacy.opaqueFieldsFormat
         let legacy = try Row.fetchAll(
             db,
@@ -283,8 +289,8 @@ extension StoreTransaction {
             let fields: Data
             do {
                 fields = try privacy.upgradeOpaqueFields(row["opaque_fields"])
-            } catch {
-                if requireReadable { throw error }
+            } catch let error as KnotError where error == .storeDamaged {
+                // The archives may belong to a different install. Keep their bytes in the copy.
                 continue
             }
             try db.execute(

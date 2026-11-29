@@ -165,8 +165,7 @@ public enum StoreCopies {
             if let exportPrivacy {
                 try plain.write { db in
                     if try db.tableExists("sync_record") {
-                        try StoreTransaction.rekeyLegacyOpaqueFields(
-                            in: db, privacy: exportPrivacy, requireReadable: true)
+                        try StoreTransaction.rekeyLegacyOpaqueFields(in: db, privacy: exportPrivacy)
                     }
                 }
             }
