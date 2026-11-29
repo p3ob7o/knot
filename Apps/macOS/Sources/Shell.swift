@@ -401,5 +401,8 @@ final class QuitReply {
         guard !sent else { return }
         sent = true
         application.reply(toApplicationShouldTerminate: true)
+        #if DEBUG
+            if TwoProcessGate.isEnabled { TwoProcessGate.wakeApplication(application) }
+        #endif
     }
 }

@@ -4,9 +4,20 @@
     import KnotCore
 
     /// The development-signed gate reads this app's visible window through AppKit. It needs
-    /// no accessibility grant for another process and sends no events to the desktop.
+    /// no accessibility grant for another process and sends no input to the desktop.
     @MainActor
     enum TwoProcessGate {
+        private struct Observation {
+            var hasWindow = false
+            var cursorReady = false
+            var ready = false
+            var noteVisible = false
+            var visitedCount = 0
+            var reported = false
+        }
+
+        private static var observation = Observation()
+
         static var isEnabled: Bool {
             let environment = ProcessInfo.processInfo.environment
             guard ProcessSigns.isAgent(environment), LiveConfiguration.currentFlavour() == .dev,
@@ -26,35 +37,39 @@
         }
 
         static func observeWindow(shell: Shell) async {
+            defer { reportIncompleteObservation() }
             guard let fixture = ProcessInfo.processInfo.environment["KNOT_TWO_PROCESS_NOTE"], !fixture.isEmpty else {
                 return
             }
             await shell.runLaunchSequence()
             guard (try? await shell.environment.notes.cursor()) != nil else { return }
-            var ready = false
+            observation.cursorReady = true
             while !Task.isCancelled {
-                if let window = MainWindowOpener.window, window.isVisible, !window.isMiniaturized,
-                    let content = window.contentView
-                {
-                    let found = contains(in: content, within: window.frame) {
-                        $0.accessibilityLabel()?.contains(fixture) == true
-                            || ($0.accessibilityValue() as? String)?.contains(fixture) == true
-                    }
-                    if ready, found {
-                        mark("two-process: note visible")
-                        return
-                    }
-                    if !ready {
-                        guard !found else { return }
+                let window = MainWindowOpener.window
+                observation.hasWindow = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
+                observation.visitedCount = 0
+                if let window, observation.hasWindow {
+                    if observation.ready {
                         if contains(
-                            in: content, within: window.frame,
+                            in: window,
                             matching: {
-                                $0.accessibilityIdentifier() == "stream.empty.loaded"
+                                $0.accessibilityLabel()?.contains(fixture) == true
+                                    || $0.accessibilityTitle()?.contains(fixture) == true
+                                    || ($0.accessibilityValue() as? String)?.contains(fixture) == true
                             })
                         {
-                            mark("two-process: app ready")
-                            ready = true
+                            observation.noteVisible = true
+                            mark("two-process: note visible")
+                            return
                         }
+                    } else if contains(
+                        in: window,
+                        matching: {
+                            $0.accessibilityIdentifier() == "stream.empty.loaded"
+                        })
+                    {
+                        observation.ready = true
+                        mark("two-process: app ready")
                     }
                 }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
@@ -62,15 +77,50 @@
         }
 
         private static func contains(
-            in element: any NSAccessibilityProtocol, within frame: NSRect, depth: Int = 0,
-            matching predicate: (any NSAccessibilityProtocol) -> Bool
+            in window: NSWindow, matching predicate: (any NSAccessibilityProtocol) -> Bool
         ) -> Bool {
-            guard depth < 50 else { return false }
-            if element.accessibilityFrame().intersects(frame), predicate(element) { return true }
-            return (element.accessibilityChildren() ?? []).contains {
-                guard let child = $0 as? any NSAccessibilityProtocol else { return false }
-                return contains(in: child, within: frame, depth: depth + 1, matching: predicate)
+            // Keep discovered elements alive for this scan so AppKit cannot reuse their identities.
+            var elements: [any NSAccessibilityProtocol] = [window]
+            var visited: Set<ObjectIdentifier> = [ObjectIdentifier(window)]
+            func append(_ children: [Any]) {
+                for case let child as any NSAccessibilityProtocol in children {
+                    if visited.insert(ObjectIdentifier(child as AnyObject)).inserted { elements.append(child) }
+                }
             }
+            if let content = window.contentView { append([content]) }
+            var index = 0
+            while index < elements.count {
+                let element = elements[index]
+                index += 1
+                observation.visitedCount = index
+                if predicate(element), isVisible(element, in: window) { return true }
+                append(element.accessibilityChildren() ?? [])
+                append(element.accessibilityChildrenInNavigationOrder() ?? [])
+                if let view = element as? NSView { append(view.subviews) }
+                if let table = element as? NSTableView { append(table.accessibilityVisibleRows() ?? []) }
+            }
+            return false
+        }
+
+        private static func isVisible(_ element: any NSAccessibilityProtocol, in window: NSWindow) -> Bool {
+            let frame = element.accessibilityFrame()
+            if let view = element as? NSView {
+                guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
+                if frame.isEmpty {
+                    return window.convertToScreen(view.convert(view.bounds, to: nil)).intersects(window.frame)
+                }
+            }
+            return frame.intersects(window.frame)
+        }
+
+        private static func reportIncompleteObservation() {
+            guard !observation.noteVisible, !observation.reported else { return }
+            observation.reported = true
+            let line =
+                "two-process: window observation incomplete "
+                + "hasWindow=\(observation.hasWindow) cursorReady=\(observation.cursorReady) "
+                + "ready=\(observation.ready) visitedCount=\(observation.visitedCount)\n"
+            FileHandle.standardError.write(Data(line.utf8))
         }
 
         private static func mark(_ line: String) {
@@ -81,10 +131,24 @@
             signal(SIGTERM, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
             source.setEventHandler {
-                MainActor.assumeIsolated { NSApp.terminate(nil) }
+                MainActor.assumeIsolated {
+                    reportIncompleteObservation()
+                    NSApp.terminate(nil)
+                    wakeApplication(NSApp)
+                }
             }
             source.resume()
             return source
+        }
+
+        static func wakeApplication(_ application: NSApplication) {
+            // Post a private AppKit event so an idle run loop can finish termination.
+            if let event = NSEvent.otherEvent(
+                with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
+            {
+                application.postEvent(event, atStart: true)
+            }
         }
 
         // Run before SwiftUI starts, with the same sandbox and worktree identifier. This

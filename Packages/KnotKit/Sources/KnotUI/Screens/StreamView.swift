@@ -80,11 +80,7 @@
                     }
                     .listRowSeparator(.hidden)
                 } else if let firstRun = stream.firstRun {
-                    FirstRunView(firstRun, onOpen: openSetupRow, onDismiss: stream.dismissSetupRow)
-                        #if DEBUG && os(macOS)
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier(initialLoadFinished ? "stream.empty.loaded" : "stream.empty")
-                        #endif
+                    emptyState(firstRun)
                 } else {
                     #if os(iOS)
                         ForEach(stream.rows) { row in
@@ -115,6 +111,16 @@
                 #endif
             }
             .task { await stream.observeChanges() }
+        }
+
+        private func emptyState(_ content: FirstRunContent) -> FirstRunView {
+            #if DEBUG && os(macOS)
+                var view = FirstRunView(content, onOpen: openSetupRow, onDismiss: stream.dismissSetupRow)
+                view.initialLoadFinished = initialLoadFinished
+                return view
+            #else
+                FirstRunView(content, onOpen: openSetupRow, onDismiss: stream.dismissSetupRow)
+            #endif
         }
 
         private func rowButton(_ row: StreamRowModel) -> some View {
