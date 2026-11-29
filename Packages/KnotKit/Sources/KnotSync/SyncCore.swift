@@ -237,13 +237,16 @@ actor SyncCore: SyncEngine {
         }
         let scope = StreamScope(destination: destination, identity: identity)
 
-        do {
-            do {
-                try await fetchAndSend(scope, for: id, generation: fence)
-            } catch  where error.code == KnotError.syncUnknownItem.code {
-                // The store invalidates the token when an acknowledged note or
-                // segment disappears. Reconcile once before retrying the queue.
-                try await fetchAndSend(scope, for: id, generation: fence)
+        do throws(KnotError) {
+            if let recovery = try await fetchAndSend(scope, for: id, generation: fence) {
+                // The store requests inventory for an acknowledged record that
+                // disappeared. An opaque collision also needs fresh tokens to
+                // see a record that may predate the incremental checkpoint.
+                if let repeated = try await fetchAndSend(
+                    scope, for: id, generation: fence, forceInventory: recovery == .opaqueConflict)
+                {
+                    throw repeated.error
+                }
             }
         } catch {
             if error.code == KnotError.syncZoneMissing.code {
@@ -256,21 +259,25 @@ actor SyncCore: SyncEngine {
         }
     }
 
-    private func fetchAndSend(_ scope: StreamScope, for id: UUID, generation: SyncGeneration) async throws(KnotError) {
+    private func fetchAndSend(
+        _ scope: StreamScope, for id: UUID, generation: SyncGeneration, forceInventory: Bool = false
+    ) async throws(KnotError) -> SendRecovery? {
         try check(id, generation)
         updates.publish(.fetching)
-        try await fetch(scope, for: id, generation: generation)
-        guard try await repository.question() == nil else { return }
+        try await fetch(scope, for: id, generation: generation, forceInventory: forceInventory)
+        guard try await repository.question() == nil else { return nil }
         let pending = try await repository.diagnostics().pending
         try check(id, generation)
         updates.publish(.sending(remaining: pending))
-        try await send(scope, generation: generation)
+        return try await send(scope, generation: generation)
     }
 
-    private func fetch(_ scope: StreamScope, for id: UUID, generation: SyncGeneration) async throws(KnotError) {
+    private func fetch(
+        _ scope: StreamScope, for id: UUID, generation: SyncGeneration, forceInventory: Bool
+    ) async throws(KnotError) {
         let savedState = try await repository.engineState(generation: generation)
         let stale = try await repository.needsInventory(at: clock.now(), generation: generation)
-        let inventory = savedState == nil || stale
+        let inventory = forceInventory || savedState == nil || stale
         let fetch = try await repository.beginFetch(
             fullInventory: inventory, restartInventory: inventory, generation: generation)
         try check(id, generation)

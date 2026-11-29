@@ -82,6 +82,22 @@ import Testing
         #expect(new.record.systemFields != old.record.systemFields)
         #expect(await sim.cloud.records(in: source)[unknown.address] == old)
         #expect(try await replica.store.sync.diagnostics().pending == 0)
+
+        await replica.transport.changeDestination(source)
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.accountChanged))
+        await replica.core.answer(.accountChanged, .upload)
+        let before = await replica.transport.operations().count
+        try await replica.sync()
+        #expect(
+            Array(await replica.transport.operations().dropFirst(before)) == [
+                .fetch(inventory: false), .send(1), .fetch(inventory: true),
+            ])
+        let retained = try #require(
+            try await replica.store.sync.opaqueRecord(unknown.address.opaqueKey, generation: replica.fence()))
+        #expect(try WireRecord(opaque: retained) == old.record)
+        #expect(await sim.cloud.records(in: source)[unknown.address] == old)
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
     }
 
     @Test(arguments: [false, true])

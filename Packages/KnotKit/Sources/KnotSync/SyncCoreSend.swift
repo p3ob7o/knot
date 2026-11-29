@@ -3,6 +3,18 @@ import KnotCore
 import KnotStore
 
 extension SyncCore {
+    enum SendRecovery {
+        case unknownItem
+        case opaqueConflict
+
+        var error: KnotError {
+            switch self {
+            case .unknownItem: .syncUnknownItem
+            case .opaqueConflict: .syncServerRecordChanged
+            }
+        }
+    }
+
     private struct Outgoing: Sendable {
         enum Source: Sendable {
             case known(SyncPendingRecord)
@@ -28,8 +40,22 @@ extension SyncCore {
         }
     }
 
-    func send(_ scope: StreamScope, generation: SyncGeneration) async throws(KnotError) {
+    func send(_ scope: StreamScope, generation: SyncGeneration) async throws(KnotError) -> SendRecovery? {
         let send = try await repository.beginSend(generation: generation)
+        let recovery: SendRecovery?
+        do throws(KnotError) {
+            recovery = try await sendPending(in: scope, send: send, generation: generation)
+        } catch {
+            try? await repository.endSend(send, generation: generation)
+            throw error
+        }
+        try await repository.endSend(send, generation: generation)
+        return recovery
+    }
+
+    private func sendPending(
+        in scope: StreamScope, send: UUID, generation: SyncGeneration
+    ) async throws(KnotError) -> SendRecovery? {
         do throws(KnotError) {
             while true {
                 try checkFence(generation)
@@ -47,12 +73,17 @@ extension SyncCore {
                 for entry in pending { batch.append(try Outgoing(entry)) }
                 try await sendBatch(batch, in: scope, send: send, generation: generation)
             }
-            try await sendOpaque(in: scope, send: send, generation: generation)
-        } catch {
-            try? await repository.endSend(send, generation: generation)
-            throw error
+        } catch  where error.code == KnotError.syncUnknownItem.code {
+            return .unknownItem
         }
-        try await repository.endSend(send, generation: generation)
+        do throws(KnotError) {
+            try await sendOpaque(in: scope, send: send, generation: generation)
+        } catch  where error.code == KnotError.syncServerRecordChanged.code {
+            // A previously used account can already have this record even when
+            // the retained local payload has no system fields for that account.
+            return .opaqueConflict
+        }
+        return nil
     }
 
     private func sendOpaque(in scope: StreamScope, send: UUID, generation: SyncGeneration) async throws(KnotError) {
