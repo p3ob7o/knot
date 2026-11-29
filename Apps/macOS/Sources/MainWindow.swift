@@ -55,7 +55,7 @@ struct MainWindow: View {
             }
             .background(theme.colors[.background])
         }
-        .environment(\.knotTheme, windowTheme)
+        .environment(\.knotTheme, theme.macWindow)
         .transaction { transaction in
             if shell.isTestLaunch {
                 transaction.animation = nil
@@ -105,7 +105,9 @@ struct MainWindow: View {
             }
         }
         .onChange(of: shell.detail) { noteActionsPresented = false }
-        .sheet(isPresented: $shell.showsRecentlyDeleted) { RecentlyDeleted() }
+        .sheet(isPresented: $shell.showsRecentlyDeleted) {
+            MacRecentlyDeleted(model: shell.recentlyDeleted)
+        }
         .sheet(item: $sharedFile) { file in
             VStack(spacing: 16) {
                 ShareLink(item: file.url) { Label("Share file", systemImage: "square.and.arrow.up") }
@@ -161,29 +163,6 @@ struct MainWindow: View {
         .padding(12)
     }
 
-    private var windowTheme: Theme {
-        var result = theme
-        // Keep small labels and notices readable in both columns.
-        result.colors = ColorPalette(
-            Dictionary(
-                uniqueKeysWithValues: ColorRole.allCases.map { role in
-                    let color =
-                        switch role {
-                        case .textPrimary, .textSecondary, .labelSecondary, .pending, .quietMark:
-                            theme.colors[.accent]
-                        case .surface: theme.colors[.background]
-                        default: theme.colors[role]
-                        }
-                    return (role, color)
-                }))
-        result.type = TypeRamp(
-            Dictionary(
-                uniqueKeysWithValues: TypeRole.allCases.map { role in
-                    (role, role == .notice || role == .banner ? .headline : theme.type[role])
-                }))
-        return result
-    }
-
     private func shareSegment(_ id: SegmentID) {
         let note = shell.detailModel
         Task {
@@ -223,15 +202,118 @@ struct MainWindow: View {
     }
 }
 
-struct RecentlyDeleted: View {
+struct MacRecentlyDeleted: View {
+    let model: RecentlyDeletedViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.knotTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var listBackground: Color { colorScheme == .dark ? .black : .white }
+
+    private var sheetTheme: Theme {
+        var result = theme.macWindow
+        let type = result.type
+        result.type = TypeRamp(
+            Dictionary(
+                uniqueKeysWithValues: TypeRole.allCases.map { role in
+                    (role, role == .metaLine ? .headline : type[role])
+                }))
+        return result
+    }
 
     var body: some View {
-        VStack {
-            ContentUnavailableView("Recently deleted", systemImage: "trash")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recently deleted")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            RecentlyDeletedView(model: model)
+                .environment(\.knotTheme, sheetTheme)
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(listBackground)
+                .accessibilityLabel("Recoverable items")
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(24)
+        .frame(minWidth: 420, minHeight: 320)
+        .background(RecentlyDeletedSheetAccessibility())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Recently deleted")
+        .accessibilityIdentifier("shell.recently-deleted")
+    }
+}
+
+/// AppKit exposes the sheet's hosting group and outline separately from the SwiftUI content.
+private struct RecentlyDeletedSheetAccessibility: NSViewRepresentable {
+    func makeNSView(context: Context) -> HostLabelView { HostLabelView() }
+
+    func updateNSView(_ view: HostLabelView, context: Context) {}
+
+    final class HostLabelView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didUpdateNotification, object: nil)
+            guard let window else { return }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowDidUpdate), name: NSWindow.didUpdateNotification, object: window)
+            DispatchQueue.main.async { [weak self] in self?.labelSheet() }
+        }
+
+        @objc private func windowDidUpdate(_ notification: Notification) {
+            labelSheet()
+        }
+
+        private func labelSheet() {
+            guard let window, window.sheetParent != nil, let content = window.contentView else { return }
+            let title = String(localized: "Recently deleted")
+            if content.accessibilityLabel() != title {
+                content.setAccessibilityLabel(title)
+            }
+            for case let group as any NSAccessibilityProtocol in window.accessibilityChildren() ?? []
+            where group.accessibilityRole() == .group && group.accessibilityFrame() == content.accessibilityFrame()
+                && (group.accessibilityLabel() ?? "").isEmpty
+            {
+                group.setAccessibilityLabel(title)
+            }
+            labelOutline(in: content)
+        }
+
+        private func labelOutline(in view: NSView) {
+            if let outline = view as? NSOutlineView {
+                let label = String(localized: "Recoverable items")
+                if (outline.accessibilityLabel() ?? "").isEmpty {
+                    outline.setAccessibilityLabel(label)
+                }
+                return
+            }
+            for child in view.subviews { labelOutline(in: child) }
+        }
+    }
+}
+
+extension Theme {
+    fileprivate var macWindow: Theme {
+        var result = self
+        // Keep small labels and notices readable in both columns and the Recently Deleted list.
+        result.colors = ColorPalette(
+            Dictionary(
+                uniqueKeysWithValues: ColorRole.allCases.map { role in
+                    let color =
+                        switch role {
+                        case .textPrimary, .textSecondary, .labelSecondary, .pending, .quietMark:
+                            colors[.accent]
+                        case .surface: colors[.background]
+                        default: colors[role]
+                        }
+                    return (role, color)
+                }))
+        result.type = TypeRamp(
+            Dictionary(
+                uniqueKeysWithValues: TypeRole.allCases.map { role in
+                    (role, role == .notice || role == .banner ? .headline : type[role])
+                }))
+        return result
     }
 }
 
