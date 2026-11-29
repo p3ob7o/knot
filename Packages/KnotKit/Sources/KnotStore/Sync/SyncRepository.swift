@@ -135,7 +135,7 @@ public struct SyncRepository: Sendable {
                     """, arguments: [observed, observed != nil, observed, observed] + partition)
             // Consent can precede creation of the replacement zone.
             if let observed, !ask, control.question == nil {
-                try tx.requeueOpaqueRecords(in: partition + [observed], includeCurrent: false)
+                try tx.requeueOpaquePayloads(in: partition + [observed], includeCurrent: false)
             }
             try tx.db.execute(
                 sql: """
@@ -191,15 +191,32 @@ public struct SyncRepository: Sendable {
             guard control.question == question, answer == .upload, control.signedIn else { return }
             var fetched = false
             if case .largeDelete = question, let fetchID = control.fetchID, let zone = try control.activeZone() {
+                fetched = !SyncControl.requiresInventory(try control.state())
+                // A hard deletion invalidates the change tag. Inventory still needs
+                // the server evidence to establish absence once consent expires.
                 try tx.db.execute(
                     sql: """
-                        UPDATE sync_record SET system_fields = NULL
+                        UPDATE sync_record SET system_fields = NULL,
+                            opaque_fields_floor = COALESCE(opaque_fields_floor,
+                                CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
                         WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                            AND (remote_deleted = 0 OR held_live_digest IS NOT NULL)
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
+                try tx.db.execute(
+                    sql: """
+                        INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
+                            keep_local_at, declined_delete_at)
+                        SELECT ?, ?, ?, record_type, record_id, CASE WHEN ? OR hard = 0 THEN ? END, server_date
+                        FROM sync_held WHERE fetch_id = ? AND record_type != ?
+                        ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
+                        DO UPDATE SET keep_local_at = COALESCE(excluded.keep_local_at, sync_record.keep_local_at),
+                            declined_delete_at = MAX(COALESCE(sync_record.declined_delete_at, excluded.declined_delete_at),
+                                excluded.declined_delete_at)
+                        WHERE sync_record.remote_deleted = 0 OR sync_record.held_live_digest IS NOT NULL
+                        """, arguments: zone + [fetched, tx.now().stored, fetchID, SyncMerge.opaqueDeletionKind])
                 try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
-                fetched = !SyncControl.requiresInventory(try control.state())
             }
             try control.clearFetch()
             try control.setQuestion(nil)
@@ -207,7 +224,7 @@ public struct SyncRepository: Sendable {
                 sql: "UPDATE sync_control SET fetch_ready = ? WHERE singleton = 1", arguments: [fetched])
             try tx.requeueRetainedRecords()
             if let zone = try control.activeZone() {
-                try tx.requeueOpaqueRecords(in: zone, includeCurrent: true)
+                try tx.requeueOpaquePayloads(in: zone, includeCurrent: true)
             }
         }
     }
