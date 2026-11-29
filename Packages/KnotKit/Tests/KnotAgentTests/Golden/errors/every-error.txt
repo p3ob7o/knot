@@ -41,10 +41,10 @@ knot: error[store_not_created_by_knot]: A database at the store's path that Knot
   more: knot help store_not_created_by_knot
 
 [exit 6]
-knot: error[store_not_open]: The store is not open yet, is migrating, or did not answer in time. Capture goes on into `Inbox/`.
+knot: error[store_not_open]: The store is not open yet, is migrating, or did not answer in time.
   fix: Try again a little later, unchanged. (wait_and_retry)
   retry: safe, as often as needed
-  written: kept_in_inbox
+  written: nothing
   more: knot help store_not_open
 
 [exit 1]
@@ -606,4 +606,18 @@ knot: error[unexpected]: Anything else. It carries a request ID once the logging
   retry: not safe
   written: unknown
   more: knot help unexpected
+
+[exit 8]
+knot: error[export_missing_assets]: Some assets could not be read. Pass --skip-missing to export the available files.
+  fix: Read the usage, which knot help prints, and run the command again as it says. (see_usage)
+  retry: safe, as often as needed
+  written: nothing
+  more: knot help export_missing_assets
+
+[exit 8]
+knot: error[export_became_incomplete]: An asset became unavailable during export. Run the export again.
+  fix: Try again now. (retry)
+  retry: safe, as often as needed
+  written: kept_up_to_failure
+  more: knot help export_became_incomplete
 

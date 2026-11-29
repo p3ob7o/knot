@@ -67,6 +67,8 @@ public final class LiveComposition: Sendable {
         public var cameForwardHandled: (@Sendable () -> Void)?
         /// The error a launch step fails with before its work, for the tests of a step's failure.
         public var stepFailure: (@Sendable (LaunchStep) -> KnotError?)?
+        /// The device-only install identity, instead of the app's Keychain.
+        public var installIdentity: (any InstallIdentity)?
 
         public init(
             input: (any AudioInput)? = nil, transcriber: (any Transcriber)? = nil,
@@ -77,7 +79,8 @@ public final class LiveComposition: Sendable {
             backgroundTime: (any BackgroundTimeHold)? = nil, cleaner: (any Cleaner)? = nil,
             speechCameForward: (@Sendable (AppEnvironment) async -> Void)? = nil,
             cameForwardHandled: (@Sendable () -> Void)? = nil,
-            stepFailure: (@Sendable (LaunchStep) -> KnotError?)? = nil
+            stepFailure: (@Sendable (LaunchStep) -> KnotError?)? = nil,
+            installIdentity: (any InstallIdentity)? = nil
         ) {
             self.input = input
             self.transcriber = transcriber
@@ -94,6 +97,7 @@ public final class LiveComposition: Sendable {
             self.speechCameForward = speechCameForward
             self.cameForwardHandled = cameForwardHandled
             self.stepFailure = stepFailure
+            self.installIdentity = installIdentity
         }
     }
 
@@ -107,7 +111,9 @@ public final class LiveComposition: Sendable {
     public let gate: StoreGate
     public let timings: SignpostTimings
     public let launchID: LaunchID
-    public let deviceID: DeviceID
+    private let launchDeviceID: Mutex<DeviceID>
+    /// The store's device ID once open, or the ID kept in launch state before then.
+    public var deviceID: DeviceID { launchDeviceID.withLock { $0 } }
     /// The named defaults suite of this store's launch state: the breaker's marks and the
     /// device ID. It is named for the store's folder, so that two builds that share a bundle ID
     /// and keep their stores apart, as two worktrees' development builds on one Mac do, never
@@ -180,8 +186,8 @@ public final class LiveComposition: Sendable {
             environment.fetcher = GatedAssetFetcher(gate: gate)
             environment.engine = RefusingCaptureEngine(error: error)
             // No store and no `Inbox/`: nothing is captured, so no ID is kept either.
-            self.deviceID = ids.make()
-            let noStore = "\(configuration.settingsSuite).store.none"
+            self.launchDeviceID = Mutex(ids.make())
+            let noStore = "\(configuration.launchStateSuitePrefix).store.none"
             self.launchStateSuite = noStore
             self.launchState = seams.launchState?(noStore) ?? DefaultsLaunchState(suiteName: noStore)
             self.locations = nil
@@ -189,19 +195,19 @@ public final class LiveComposition: Sendable {
             self.gatedQueue = nil
             self.recoveryLatch = RecoveryLatch()
             self.ingest = nil
-            self.environment = Self.wireModules(environment, seams: seams)
+            self.environment = Self.wireModules(environment, gate: gate, seams: seams)
             sequence.make(for: self)
             return
         }
         self.locations = locations
         self.locationsError = nil
         let launchStateSuite = Self.launchStateSuite(
-            settingsSuite: configuration.settingsSuite, storeRoot: locations.storeRoot)
+            settingsSuite: configuration.launchStateSuitePrefix, storeRoot: locations.storeRoot)
         self.launchStateSuite = launchStateSuite
         let launchState = seams.launchState?(launchStateSuite) ?? DefaultsLaunchState(suiteName: launchStateSuite)
         self.launchState = launchState
         let deviceID = DeviceIdentity(storage: launchState).current(ids: ids)
-        self.deviceID = deviceID
+        self.launchDeviceID = Mutex(deviceID)
 
         environment.notes = GatedNoteStore(gate: gate, timings: timings)
         environment.assets = GatedAssetStore(gate: gate)
@@ -221,12 +227,7 @@ public final class LiveComposition: Sendable {
         environment = KnotCleanupLive.wire(environment)
         if let cleaner = seams.cleaner { environment.cleaner = cleaner }
 
-        // The queue runs only the jobs of the segments this device processes (docs/architecture.md
-        // §11). The recogniser comes with WP-18, and stays unavailable until then.
-        let queue = StandardProcessingQueue(
-            notes: environment.notes, assets: environment.assets, transcriber: environment.transcriber,
-            cleaner: environment.cleaner, clock: clock, ids: ids, device: deviceID, autoDrain: StraightThroughRunner())
-        let gatedQueue = LaunchGatedQueue(queue)
+        let gatedQueue = LaunchGatedQueue()
         environment.queue = gatedQueue
         let launch = launchID
         let recoveryLatch = RecoveryLatch()
@@ -235,6 +236,9 @@ public final class LiveComposition: Sendable {
             notes: environment.notes, assets: environment.assets, recorder: environment.recorder, queue: gatedQueue,
             clock: clock, launchID: launchID, locations: locations, layer: layer,
             holds: { [recoveryLatch] manifest in recoveryLatch.holds(manifest, launch: launch) })
+        // This engine owns captures that start before the store opens. It keeps their session
+        // state for the whole launch. Its initializer takes a fixed origin, so a rotated ID
+        // reaches it on the next launch.
         let engine = StandardCaptureEngine(
             notes: environment.notes, assets: environment.assets, recorder: environment.recorder, queue: gatedQueue,
             clock: clock, ids: ids, deviceID: deviceID, launchID: launchID, locations: locations, layer: layer,
@@ -243,7 +247,7 @@ public final class LiveComposition: Sendable {
         environment.engine = TimedCaptureEngine(inner: engine, timings: timings)
         self.gatedQueue = gatedQueue
         self.ingest = ingest
-        self.environment = Self.wireModules(environment, seams: seams)
+        self.environment = Self.wireModules(environment, gate: gate, seams: seams)
         sequence.make(for: self)
     }
 
@@ -254,13 +258,14 @@ public final class LiveComposition: Sendable {
     /// KnotIntents comes last, after every module that fills a port: it registers the
     /// environment it is given for the intents, so that environment must be the composition's
     /// own, which a module wired after it would change (WP-22, row 22e).
-    private static func wireModules(_ environment: AppEnvironment, seams: Seams) -> AppEnvironment {
+    private static func wireModules(_ environment: AppEnvironment, gate: StoreGate, seams: Seams) -> AppEnvironment {
         var environment = environment
         func wire(_ name: String, _ entry: (AppEnvironment) -> AppEnvironment) {
             seams.wiring?(name, environment)
             environment = entry(environment)
         }
         wire("KnotStore", KnotStoreLive.wire)
+        environment.notifier = GatedProcessNotifier(gate: gate, bootstrap: environment.notifier)
         wire("KnotCapture", KnotCaptureLive.wire)
         wire("KnotInk", KnotInkLive.wire)
         wire("KnotSync", KnotSyncLive.wire)
@@ -276,15 +281,15 @@ public final class LiveComposition: Sendable {
         return environment
     }
 
-    /// The suite of the launch state of the store at `storeRoot`: the settings suite's name, then
+    /// The suite of the launch state of the store at `storeRoot`: the app-local prefix, then
     /// `.store.` and the first 16 hexadecimal digits of the SHA-256 of the store folder's real
     /// path. The name holds nothing but that digest, and a path written with `/private` in front
     /// names the same suite, since the folder that holds the store exists by then.
-    static func launchStateSuite(settingsSuite: String, storeRoot: URL) -> String {
+    static func launchStateSuite(settingsSuite prefix: String, storeRoot: URL) -> String {
         let real = storeRoot.deletingLastPathComponent().resolvingSymlinksInPath()
             .appending(path: storeRoot.lastPathComponent).path
         let digest = SHA256.hash(data: Data(real.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        return "\(settingsSuite).store.\(digest)"
+        return "\(prefix).store.\(digest)"
     }
 
     /// The launch sequence of this composition, which the shell starts once its capture
@@ -296,8 +301,24 @@ public final class LiveComposition: Sendable {
         await launch.run()
     }
 
-    /// What the view models need to know of this device and this build: the device ID the
-    /// engine stamps on every capture, the same across launches on the same store, and whether
+    /// Adopts the database's ID before publishing the store or letting recovery see its ports.
+    func publishStore(_ opened: OpenedStore) {
+        let authoritativeID = opened.database.deviceID
+        if authoritativeID != deviceID {
+            DeviceIdentity(storage: launchState).adopt(authoritativeID)
+            launchDeviceID.withLock { $0 = authoritativeID }
+            KnotLog(.app).log(.notice, "launch_device_id_from_store")
+        }
+        // The queue runs only the jobs owned by this device (docs/architecture.md §11).
+        gatedQueue?.install(
+            StandardProcessingQueue(
+                notes: environment.notes, assets: environment.assets, transcriber: environment.transcriber,
+                cleaner: environment.cleaner, clock: clock, ids: ids, device: authoritativeID,
+                autoDrain: StraightThroughRunner()))
+        gate.open(.init(opened: opened))
+    }
+
+    /// What the view models need to know of this device and this build: the current device ID and whether
     /// the build can sync, which it cannot until a package fills the sync engine and the build's
     /// `sync` gate is open.
     public var uiContext: UIContext {

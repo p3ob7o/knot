@@ -35,6 +35,8 @@ public struct LiveConfiguration: Sendable {
     public var milestoneLevel: MilestoneLevel?
     /// The named defaults suite of this device's settings, never the standard domain.
     public var settingsSuite: String
+    /// The app-local prefix for defaults suites that hold per-store launch state.
+    public var launchStateSuitePrefix: String
     /// What the diagnostics export says about the build.
     public var build: BuildInfo
     /// Why this build has no store place whatever `StoreLocations` would say: a temporary store
@@ -45,7 +47,8 @@ public struct LiveConfiguration: Sendable {
     public init(
         flavour: StoreLocations.Flavour, platform: StoreLocations.Platform, appContainer: URL,
         appGroup: StoreLocations.AppGroup, devStoreFolder: String?, environment: [String: String],
-        milestoneLevel: MilestoneLevel?, settingsSuite: String, build: BuildInfo, refusal: KnotError? = nil
+        milestoneLevel: MilestoneLevel?, settingsSuite: String, launchStateSuitePrefix: String? = nil,
+        build: BuildInfo, refusal: KnotError? = nil
     ) {
         self.flavour = flavour
         self.platform = platform
@@ -55,6 +58,7 @@ public struct LiveConfiguration: Sendable {
         self.environment = environment
         self.milestoneLevel = milestoneLevel
         self.settingsSuite = settingsSuite
+        self.launchStateSuitePrefix = launchStateSuitePrefix ?? settingsSuite
         self.build = build
         self.refusal = refusal
     }
@@ -70,7 +74,8 @@ public struct LiveConfiguration: Sendable {
     /// environment reads: `current()` gives it this process's, and the composition's smoke test
     /// gives it a temporary store's launch arguments, as a UI test launches the app with them.
     static func current(
-        info: [String: Any], bundleID: String, arguments: [String], environment: [String: String]
+        info: [String: Any], bundleID: String, arguments: [String], environment: [String: String],
+        groupContainerURL: (String) -> URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)
     ) -> LiveConfiguration {
         func value(_ key: String) -> String? {
             guard let text = info[key] as? String, !text.isEmpty, !text.hasPrefix("$(") else { return nil }
@@ -81,24 +86,27 @@ public struct LiveConfiguration: Sendable {
         // configuration of every agent, simulator and gate build carries neither the group nor
         // iCloud, and `KnotSyncAvailable` is `NO` there: both follow `KNOT_SIGNING`.
         let hasGroup = value("KnotSyncAvailable") == "YES"
-        let appGroup: StoreLocations.AppGroup
-        if hasGroup, let group = value("KnotAppGroup") {
-            appGroup = .present(
-                container: FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group))
+        let group = hasGroup ? value("KnotAppGroup") : nil
+        var appGroup: StoreLocations.AppGroup
+        if let group {
+            appGroup = .present(container: groupContainerURL(group))
         } else {
             appGroup = hasGroup ? .present(container: nil) : .absent
         }
         var appContainer = URL.applicationSupportDirectory
-        var settingsSuite = "\(bundleID).v1.device"
+        var launchStateSuitePrefix = "\(bundleID).v1.device"
+        var settingsSuite = launchStateSuitePrefix
         var refusal: KnotError?
         switch LaunchArguments.read(arguments, flavour: flavour).temporaryStore {
         case .none:
-            break
+            settingsSuite = group ?? launchStateSuitePrefix
         case .named(let name):
+            appGroup = .absent
             appContainer = FileManager.default.temporaryDirectory
                 .appending(path: "KnotTemporaryStore", directoryHint: .isDirectory)
                 .appending(path: name, directoryHint: .isDirectory)
-            settingsSuite = "\(bundleID).v1.temporary.\(name)"
+            launchStateSuitePrefix = "\(bundleID).v1.temporary.\(name)"
+            settingsSuite = launchStateSuitePrefix
         case .refused:
             refusal = .devStoreFolderInvalid
         }
@@ -106,7 +114,7 @@ public struct LiveConfiguration: Sendable {
             flavour: flavour, platform: .current, appContainer: appContainer, appGroup: appGroup,
             devStoreFolder: value("KnotDevStoreFolder"), environment: environment,
             milestoneLevel: value("KnotMilestoneLevel").flatMap(MilestoneLevel.init(infoValue:)),
-            settingsSuite: settingsSuite,
+            settingsSuite: settingsSuite, launchStateSuitePrefix: launchStateSuitePrefix,
             build: BuildInfo(
                 version: value("CFBundleShortVersionString") ?? "unversioned",
                 build: value("CFBundleVersion") ?? "unknown", flavour: flavour,

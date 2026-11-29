@@ -4,6 +4,10 @@ import KnotCore
 /// each next action. The command line renders them; a test fails when a sentence here differs
 /// from the entry, or when a code of `KnotError.catalog` has none.
 enum ErrorSentences {
+    static var entries: [CommandIssue] {
+        KnotError.catalog.map(CommandIssue.init) + IncompleteExport.allCases.map(\.issue)
+    }
+
     /// The first paragraph of each code's entry in `docs/errors.md`.
     static let meaning: [ErrorCode: String] = [
         "disk_full":

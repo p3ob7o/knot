@@ -128,9 +128,15 @@ public struct SyncRepository: Sendable {
             try tx.db.execute(
                 sql: """
                     UPDATE sync_state SET zone_identity = ?, known_zone = MAX(known_zone, ?), state_serialization = NULL,
-                        last_sync_at = NULL, newest_server_date = NULL
+                        last_sync_at = NULL, newest_server_date = NULL,
+                        inventory_zone_identity = CASE WHEN ? IS NULL OR inventory_zone_identity = ?
+                            THEN inventory_zone_identity END
                     WHERE account_digest = ? AND environment = ?
-                    """, arguments: [observed, observed != nil] + partition)
+                    """, arguments: [observed, observed != nil, observed, observed] + partition)
+            // Consent can precede creation of the replacement zone.
+            if let observed, !ask, control.question == nil {
+                try tx.requeueOpaqueRecords(in: partition + [observed], includeCurrent: false)
+            }
             try tx.db.execute(
                 sql: """
                     UPDATE sync_control SET account_generation = account_generation + 1,
@@ -192,13 +198,17 @@ public struct SyncRepository: Sendable {
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
-                fetched = true
+                try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
+                fetched = !SyncControl.requiresInventory(try control.state())
             }
             try control.clearFetch()
             try control.setQuestion(nil)
             try tx.db.execute(
                 sql: "UPDATE sync_control SET fetch_ready = ? WHERE singleton = 1", arguments: [fetched])
             try tx.requeueRetainedRecords()
+            if let zone = try control.activeZone() {
+                try tx.requeueOpaqueRecords(in: zone, includeCurrent: true)
+            }
         }
     }
 
@@ -207,7 +217,9 @@ public struct SyncRepository: Sendable {
     public func needsInventory(at now: Date, generation: SyncGeneration) async throws(KnotError) -> Bool {
         try await read { control in
             _ = try control.checked(generation)
-            guard let last: Double = try control.state()?["last_sync_at"] else { return true }
+            let state = try control.state()
+            if SyncControl.requiresInventory(state) { return true }
+            guard let last: Double = state?["last_sync_at"] else { return true }
             return now.timeIntervalSinceReferenceDate - last >= 30 * 86_400
         }
     }
@@ -225,6 +237,13 @@ public struct SyncRepository: Sendable {
                         sql: """
                             SELECT COUNT(*) FROM sync_record WHERE account_digest = ? AND environment = ?
                                 AND zone_identity = ? AND synced_digest IS NOT NULL AND remote_deleted = 0
+                            """, arguments: zone) ?? 0
+                synced +=
+                    try Int.fetchOne(
+                        db,
+                        sql: """
+                            SELECT COUNT(*) FROM sync_opaque_record
+                            WHERE \(StoreTransaction.opaqueZonePredicate) AND server_date IS NOT NULL
                             """, arguments: zone) ?? 0
                 oversized =
                     try Int.fetchOne(

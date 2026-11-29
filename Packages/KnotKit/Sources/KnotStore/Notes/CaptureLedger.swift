@@ -91,9 +91,10 @@ extension StoreTransaction {
         if ingesting, capture.arrival == .live, let asked = try inboxPlacement(capture) {
             decision = asked
         } else {
-            decision = try decide(
+            decision = try placementForecast(
                 request, kind: capture.kind, surface: capture.origin.surface, predicting: false,
-                openRule: !ingesting && !lateStart, shown: shownNote(of: capture))
+                openRule: !ingesting && !lateStart, shown: shownNote(of: capture)
+            ).decision
         }
         let noteID: NoteID
         let joined: Bool
@@ -251,10 +252,10 @@ extension StoreTransaction {
 
     /// Applies rule 15 and then the append rule, as the record-a-capture transaction does. A
     /// capture of another kind or surface ends the open one; a prediction ends nothing.
-    func decide(
+    func placementForecast(
         _ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface, predicting: Bool, openRule: Bool = true,
         shown: NoteID? = nil
-    ) throws -> AppendDecision {
+    ) throws -> PlacementForecast {
         if openRule, request.arrival == .live, let open = try openOnDevice(), let row = try captureRow(open.id) {
             let decision = OpenCaptureRule.decide(
                 open: OpenCapture(
@@ -267,7 +268,14 @@ extension StoreTransaction {
                 if !predicting {
                     _ = try save(ended, .asItStands, revision: 0, endingAt: nil, mode: .end)
                 }
-                return .join(note, .openCaptureOnDevice)
+                // Rule 15 has already selected the open capture's note over the requested placement.
+                // The open-capture step decides before the append window is used.
+                var followingOpenCapture = request
+                followingOpenCapture.placement = .window
+                let prior = PriorCapture(
+                    segmentID: SegmentID(ended), noteID: note, startedAt: open.startedAt, endedAt: nil)
+                return AppendRule.forecast(
+                    followingOpenCapture, in: AppendContext(window: .default, captures: [], openCapture: prior))
             case .continueOpen(let id), .recordingPress(let id):
                 throw KnotError.segmentCaptureOpen.about(capture: id)
             case .refused(let error):
@@ -275,10 +283,10 @@ extension StoreTransaction {
             }
         }
         // The note the surface showed, when it can still take the capture.
-        if let shown { return .join(shown, .insideWindow) }
+        if let shown { return PlacementForecast(decision: .join(shown, .insideWindow)) }
         var context = try appendContext(for: request)
         if !openRule { context.openCapture = nil }
-        return AppendRule.decide(request, in: context)
+        return AppendRule.forecast(request, in: context)
     }
 
     /// The append rule's view of the stream: the captures that can decide for `request`, the
@@ -584,6 +592,11 @@ extension StoreTransaction {
         }
         guard revision > (stored.keptRevision ?? 0) else { return false }
         let row = stored.capture
+        let leadID = SegmentID.keptSave(of: capture)
+        let lead = try segment(leadID)
+        let noteID = lead?.noteID ?? original.noteID
+        let noteGeneration = lead?.noteGeneration ?? original.noteGeneration
+        let conflictOf = lead == nil ? original.id : lead?.conflictOf
         let pieces = TextPieces.split(text)
         for (position, piece) in pieces.enumerated() {
             let id = SegmentID.keptSave(of: capture, position: position)
@@ -597,11 +610,11 @@ extension StoreTransaction {
             } else {
                 try put(
                     Segment(
-                        id: id, noteID: original.noteID, kind: .typed, noteGeneration: original.noteGeneration,
+                        id: id, noteID: noteID, kind: .typed, noteGeneration: noteGeneration,
                         origin: row.origin.source, startedAt: row.startedAt, endedAt: endingAt ?? row.endedAt,
-                        text: piece, textOrigin: .typed, state: .typed(.ready), conflictOf: original.id,
+                        text: piece, textOrigin: .typed, state: .typed(.ready), conflictOf: conflictOf,
                         revision: highestRevision(id) + 1, piece: position,
-                        pieceOf: position == 0 ? nil : SegmentID.keptSave(of: capture)))
+                        pieceOf: position == 0 ? nil : leadID))
             }
         }
         var position = pieces.count
@@ -613,7 +626,7 @@ extension StoreTransaction {
         stored.capture.revision = max(row.revision, revision)
         stored.capture.lastSavedAt = now()
         let counter = nextCounter()
-        try touch(original.noteID, counter: counter, at: now())
+        try touch(noteID, counter: counter, at: now())
         stored.receiptCounter = counter
         try put(stored)
         return true

@@ -96,15 +96,7 @@ import Testing
 
         let queries = Set(statements.all.filter(Self.isQuery))
         #expect(queries.count > 30, "The suite ran the store's queries: \(queries.count).")
-        let plans = try await database.pool.read { db -> [(sql: String, plan: [String])] in
-            try queries.sorted().map { sql in
-                let placeholders = sql.filter { $0 == "?" }.count
-                let rows = try Row.fetchAll(
-                    db, sql: "EXPLAIN QUERY PLAN \(sql)",
-                    arguments: StatementArguments(Array(repeating: DatabaseValue.null, count: placeholders)))
-                return (sql, rows.map { $0["detail"] as String })
-            }
-        }
+        let plans = try await Self.explain(queries, in: database)
         for (sql, plan) in plans {
             let scans = Self.unindexedScans(in: plan)
             #expect(scans.isEmpty, "A query with no index:\n\(sql)\n\(plan.joined(separator: "\n"))")
@@ -123,6 +115,47 @@ import Testing
         print(
             "The plan of every query in the NoteStore contract:\n"
                 + plans.map { "\($0.sql)\n    " + $0.plan.joined(separator: "\n    ") }.joined(separator: "\n\n"))
+    }
+
+    @Test func cliStatusAndLookupQueriesUseTheirIndexes() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let statements = Statements()
+        let replica = try await SyncStoreTests.Replica(
+            in: folders.make(), hooks: StoreHooks(statements: { statements.add($0) }))
+        defer { try? replica.db.close() }
+        try await replica.fetchReady()
+        let receipt = try await replica.record()
+        let note = receipt.noteID
+        let segment = try #require(receipt.segmentIDs.first)
+
+        statements.clear()
+        _ = try await replica.notes.storeMetadata()
+        #expect(statements.all.contains("PRAGMA user_version"))
+        _ = try await replica.notes.findNote(endingWith: note.description)
+        _ = try await replica.notes.findNote(endingWith: String(note.description.suffix(8)))
+        _ = try await replica.notes.findSegment(endingWith: segment.description)
+        _ = try await replica.notes.findSegment(endingWith: String(segment.description.suffix(35)))
+        _ = try await replica.notes.predictPlacementForecast(
+            AppendRequest(startedAt: replica.captures.at(2), source: .cli), kind: .typed, surface: .commandLine)
+
+        let plans = try await Self.explain(Set(statements.all.filter(Self.isQuery)), in: replica.db)
+        for (sql, plan) in plans {
+            #expect(Self.unindexedScans(in: plan).isEmpty, "A query with no index:\n\(sql)\n\(plan)")
+        }
+        for (sqlFragment, index) in [
+            ("FROM store_meta WHERE singleton =", "INTEGER PRIMARY KEY"),
+            ("FROM sync_control WHERE singleton =", "INTEGER PRIMARY KEY"),
+            ("FROM sync_state WHERE account_digest =", "PRIMARY KEY"),
+            ("FROM note WHERE id =", "sqlite_autoindex_note_1"),
+            ("FROM note WHERE substr(id, 29) =", "note_id_suffix"),
+            ("FROM segment WHERE id =", "sqlite_autoindex_segment_1"),
+            ("FROM segment WHERE substr(id, 29) =", "segment_id_suffix"),
+            ("segment.ended_at IS NOT NULL", "segment_window"),
+        ] {
+            let plan = try #require(plans.first { $0.sql.contains(sqlFragment) }?.plan)
+            #expect(plan.contains { $0.hasPrefix("SEARCH ") && $0.contains(index) }, "Expected \(index) in \(plan)")
+        }
     }
 
     @Test func syncQueriesUseTheirScopeAndRecordIndexes() async throws {
@@ -149,20 +182,28 @@ import Testing
         _ = try await replica.sync.settleFetch(
             fetch, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
         #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
+        let opaque = SyncStoreTests.opaque()
+        let opaqueFetch = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueRecords: [opaque], fetch: opaqueFetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(
+            opaqueFetch, everyZoneSucceeded: true, opaqueInventoryZones: ["Stream"], generation: replica.generation)
+        let opaqueSend = try await replica.sync.beginSend(generation: replica.generation)
+        _ = try await replica.sync.pendingOpaqueRecords(
+            send: opaqueSend, generation: replica.generation, after: opaque.key)
+        _ = try await replica.sync.opaqueRecord(opaque.key, generation: replica.generation)
+        let opaqueRemoval = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueDeletions: [SyncOpaqueDeletion(key: opaque.key, serverDate: replica.captures.at(20))],
+            fetch: opaqueRemoval, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(opaqueRemoval, everyZoneSucceeded: true, generation: replica.generation)
         _ = try await replica.sync.diagnostics()
         let queries = Set(
             statements.all.filter {
                 Self.isQuery($0)
                     && ($0.contains("sync_") || $0.contains("change_log") || $0.contains("COUNT(*) FROM note"))
             })
-        let plans = try await replica.db.pool.read { db in
-            try queries.sorted().map { sql in
-                let arguments = StatementArguments(
-                    Array(repeating: DatabaseValue.null, count: sql.filter { $0 == "?" }.count))
-                let details = try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN \(sql)", arguments: arguments)
-                return (sql, details.map { $0["detail"] as String })
-            }
-        }
+        let plans = try await Self.explain(queries, in: replica.db)
         #expect(plans.count > 15)
         #expect(plans.contains { $0.0.contains("COUNT(*) FROM note") })
         for (sql, plan) in plans {
@@ -177,9 +218,25 @@ import Testing
         for (fragment, index) in [
             ("FROM change_log AS c INDEXED BY", "change_log_send_order"),
             ("FROM sync_orphan INDEXED BY", "sync_orphan_parent"),
+            ("\nJOIN change_log AS c ON c.record_type = 'opaque'", "USING PRIMARY KEY"),
+            ("LEFT JOIN change_log AS c ON c.record_type = 'opaque'", "USING PRIMARY KEY"),
+            ("SELECT deleted_at FROM sync_opaque_tombstone", "USING PRIMARY KEY"),
         ] {
             let plan = try #require(plans.first { $0.0.contains(fragment) }?.1)
             #expect(plan.contains { $0.contains(index) }, "Expected \(index) in \(plan)")
+        }
+    }
+
+    private static func explain(_ queries: Set<String>, in database: StoreDatabase) async throws
+        -> [(sql: String, plan: [String])]
+    {
+        try await database.pool.read { db in
+            try queries.sorted().map { sql in
+                let arguments = StatementArguments(
+                    Array(repeating: DatabaseValue.null, count: sql.filter { $0 == "?" }.count))
+                let details = try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN \(sql)", arguments: arguments)
+                return (sql, details.map { $0["detail"] as String })
+            }
         }
     }
 

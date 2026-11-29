@@ -66,7 +66,7 @@ final class Shell {
             environment: environment, context: context, surface: .app, announcer: VoiceOverAnnouncer())
         let applicable: [SetupRow] =
             UIDevice.current.userInterfaceIdiom == .pad ? [.lockScreenControl] : SetupRow.allCases
-        let setupSuite = app.live.map { $0.configuration.settingsSuite + ".setup" }
+        let setupSuite = app.live.map { $0.configuration.launchStateSuitePrefix + ".setup" }
         let defaults = setupSuite.flatMap(UserDefaults.init(suiteName:))
         stream = StreamViewModel(
             environment: environment, context: context,

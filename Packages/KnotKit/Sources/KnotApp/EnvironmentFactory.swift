@@ -77,9 +77,19 @@ public struct AppComposition: Sendable {
     public let environment: AppEnvironment
     /// The live composition, `nil` on `.preview`.
     public let live: LiveComposition?
-    /// The context the view models take: on `.live`, this device's ID as the engine stamps it,
-    /// kept across launches, and whether the build can sync. On `.preview`, an ID of the process.
-    public let context: UIContext
+    private let initialContext: UIContext
+    /// The context view models take. On `.live` it reflects the current device ID and sync capability.
+    public var context: UIContext {
+        var context = initialContext
+        if let live { context.thisDevice = live.deviceID }
+        return context
+    }
+
+    init(environment: AppEnvironment, live: LiveComposition?, context: UIContext) {
+        self.environment = environment
+        self.live = live
+        self.initialContext = context
+    }
 
     /// Runs the launch sequence once the capture surface is on screen, and returns its report:
     /// `nil` on `.preview`, which has no launch. A second call waits for the first.
