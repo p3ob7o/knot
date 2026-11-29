@@ -101,6 +101,32 @@ import Testing
     }
 
     #if DEBUG
+        @Test func theTwoProcessGateExposesConsentWithoutChangingTheSuite() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "knot-gate-consent-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let worktree = "two-process-\(UUID())"
+            try FileManager.default.createDirectory(
+                at: root.appending(path: worktree), withIntermediateDirectories: true)
+            let suite = root.appending(path: "cli-settings").path
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            let key = SettingKey.commandLineAccess.rawValue
+            defaults.set(false, forKey: key)
+            #expect(defaults.synchronize())
+            let locations = try StoreLocations.resolve(
+                flavour: .dev, platform: .macOS, appContainer: root, appGroup: .present(container: root),
+                devStoreFolder: worktree, environment: [:])
+            let app = try StoreDatabase.open(locations: locations, role: .app)
+            defer { try? app.close() }
+
+            let live = LiveTool(
+                info: ["KnotSyncAvailable": "YES", "KnotAppGroup": suite, "KnotDevStoreFolder": worktree],
+                tool: ToolInfo(name: "knot-dev", version: "1", flavour: "dev"),
+                environment: ["KNOT_AGENT": "1", "KNOT_TWO_PROCESS_GATE": worktree])
+            let context = try live.open(output: StandardOutput(), groupContainer: { $0 == suite ? root : nil })
+            #expect(try await context.settings.load().commandLineAccess)
+            #expect(defaults.persistentDomain(forName: suite)?[key] as? Bool == false)
+        }
+
         @Test func theTwoProcessGateRefusesAMismatchedStoreFolder() {
             let tool = ToolInfo(name: "knot-dev", version: "1", flavour: "dev")
             let live = LiveTool(

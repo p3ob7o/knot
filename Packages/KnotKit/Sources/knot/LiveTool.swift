@@ -51,7 +51,10 @@
             return (nil, group)
         }
 
-        func open(output: any TextOutput, refreshAccess: Bool = false) throws(KnotError) -> AgentContext {
+        func open(
+            output: any TextOutput, refreshAccess: Bool = false,
+            groupContainer: (String) -> URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)
+        ) throws(KnotError) -> AgentContext {
             guard gates.isOpen(.commandLine) else { throw KnotError.accessOff }
             let (override, suite) = try settingsSelection()
             #if DEBUG
@@ -83,16 +86,21 @@
             } else {
                 locations = try StoreLocations.resolve(
                     flavour: flavour, platform: .macOS, appContainer: .applicationSupportDirectory,
-                    appGroup: .present(
-                        container: FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suite)),
+                    appGroup: .present(container: groupContainer(suite)),
                     devStoreFolder: worktree, environment: environment)
             }
 
             let store = try OpenedStore.open(
                 locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids,
                 toolAccessCheck: gateAccess)
-            let settings: any SettingsStore =
-                refreshAccess ? MCPSettings(store: store.settings, consent: consent) : store.settings
+            let settings: any SettingsStore
+            if let accessCheck = gateAccess {
+                settings = ConsentSettings(store: store.settings, accessCheck: accessCheck)
+            } else if refreshAccess {
+                settings = ConsentSettings(store: store.settings, accessCheck: consent.isOn)
+            } else {
+                settings = store.settings
+            }
             return AgentContext(
                 tool: tool, notes: store.notes, settings: settings, gates: gates,
                 clock: clock, ids: ids, notifier: store.notifier, launchID: launchID,
@@ -157,13 +165,13 @@
         }
     }
 
-    private struct MCPSettings: SettingsStore {
+    private struct ConsentSettings: SettingsStore {
         let store: StoreSettings
-        let consent: CommandLineConsent
+        let accessCheck: @Sendable () -> Bool
 
         func load() async throws(KnotError) -> Settings {
             var settings = try await store.load()
-            settings.commandLineAccess = consent.isOn()
+            settings.commandLineAccess = accessCheck()
             return settings
         }
 
