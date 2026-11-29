@@ -35,6 +35,7 @@ extension Session {
         let query = try requiredText(arguments, command: CommandTable.search)
         let limit = arguments.integers["--limit"] ?? 10
         let position = try await cursor()
+        if viaMCP { return try await searchPage(query, limit: limit, after: arguments.noteSearchCursor, at: position) }
         let ids = try await store { () async throws(KnotError) in try await notes.search(query, limit: limit + 1) }
         var records: [NoteRecord] = []
         for id in ids.prefix(limit) {
@@ -44,6 +45,36 @@ extension Session {
             }
         }
         return render.list(try await describe(records), more: ids.count > limit, cursor: position, freshness: freshness)
+    }
+
+    private func searchPage(
+        _ query: String, limit: Int, after: NoteSearchCursor?, at position: StoreCursor
+    ) async throws(Failure) -> String {
+        let digest = NoteSearchCursor.digest(query)
+        if let after, after.queryDigest != digest {
+            throw Failure(.usageInvalidArgument, command: CommandTable.search)
+        }
+        if let after, after.store != position { throw Failure(.cursorForeign) }
+        let offset = after?.offset ?? 0
+        guard offset < Int.max - limit else { throw Failure(.usageInvalidArgument, command: CommandTable.search) }
+        let end = offset + limit
+        let ids = try await store { () async throws(KnotError) in try await notes.search(query, limit: end + 1) }
+        if after != nil, ids.count <= offset { throw Failure(.usageInvalidArgument, command: CommandTable.search) }
+
+        var records: [NoteRecord] = []
+        for id in ids.prefix(end).dropFirst(offset) {
+            guard let record = try await store({ () async throws(KnotError) in try await notes.note(id) }),
+                record.isShown
+            else { throw Failure(.cursorForeign) }
+            records.append(record)
+        }
+        let listed = try await describe(records)
+        guard try await cursor() == position else { throw Failure(.cursorForeign) }
+        let pageCursors = records.indices.map {
+            NoteSearchCursor(store: position, queryDigest: digest, offset: offset + $0 + 1).token
+        }
+        return render.list(
+            listed, more: ids.count > end, cursor: position, freshness: freshness, pageCursors: pageCursors)
     }
 
     func changes(_ arguments: Arguments) async throws(Failure) -> String {
@@ -61,7 +92,7 @@ extension Session {
         let result = try await store { () async throws(KnotError) in
             try await notes.replaceText(
                 TextReplacement(
-                    segment: id, text: text, origin: .edited, writer: .commandLine,
+                    segment: id, text: text, origin: .edited, writer: viaMCP ? .mcp : .commandLine,
                     ifRevision: arguments.revision))
         }
         context.notifier.postStoreChanged()

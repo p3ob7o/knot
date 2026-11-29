@@ -124,7 +124,7 @@ A milestone build is made from `main` in a fresh worktree by the thread of the o
 | M1 | WP-22 PR 1 | WP-05; WP-06 PR 1; WP-06a; WP-10 PR 1; WP-12 PR 1; WP-17 PR 1; WP-21 PR 1; WP-30 PR 1; WP-32 PR 1; WP-33 PR 1 |
 | M2 | WP-30 PR 2 | WP-11 PR 2; WP-11 PR 3; WP-12 PR 3; WP-13 PR 1; WP-14; WP-15 PR 2; WP-19 PR 2; WP-31 PR 1; WP-22 PR 2; SP-1; the design direction |
 | M3 | WP-32 PR 2 | WP-17 PR 2; WP-19 PR 3; SP-2 |
-| M4 | WP-33 PR 2 | WP-16 PR 2; WP-34 PR 3; SP-3; SP-4; SP-5 |
+| M4 | WP-33 PR 2 | WP-16 PR 2; WP-34 PR 4; SP-3; SP-4; SP-5 |
 | M5 | WP-35 | WP-18; WP-11 PR 4; WP-16 PR 2; WP-19 PR 4; WP-31 PR 2 |
 | M6 | WP-40 | WP-40a; WP-40b; WP-40c; WP-40d; WP-41; WP-42; WP-32 PR 3; WP-31 PR 2 if M5 is cut |
 | M7 | WP-43 | WP-44; M6; WP-40a; WP-40b; WP-40c; WP-40d; WP-41; WP-42 |
@@ -289,7 +289,8 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-33 | 33a | Wire `RecentlyDeletedView` from both Mac entry points with synchronous Undo reconciliation and move `MacAbout` storage actions behind `MacAboutActions` | WP-33 PR 2; WP-21d; WP-22g |
 | WP-34 | 1 | `status`, `add`, `list`, the error contract and the access switch | WP-05 |
 | WP-34 | 2 | The other commands | WP-10 PR 2; WP-20; the contract pull request for what the tool shows that KnotCore gives no source for |
-| WP-34 | 3 | The MCP server, and the embedding of the tool in the Mac app | WP-34 PR 2; SP-3 for the embedding |
+| WP-34 | 3 | The MCP server, conformance tests, and CLI guide updates | WP-34 PR 2; WP-10f |
+| WP-34 | 4 | Mac Settings `exec` shim and the development-signed two-process app/tool gate (`two-process-app-and-tool-share-a-store`) | WP-34 PR 3; WP-22i; SP-3 |
 | WP-35 | 1 | The whole package, built from the direction's structure sheet for the iPad. Held until the keep-gate ruling. | the ruling; WP-18 PR 1; WP-11 PR 4; WP-21 PR 2; WP-30 PR 2 |
 | WP-40 | 1 | The theme: the tokens translated from the handoff, and `DESIGN.md` | the accepted handoff |
 | WP-40 | 40a | The iPhone's screens matched to the handoff | the accepted handoff; WP-40 PR 1; WP-30a |
