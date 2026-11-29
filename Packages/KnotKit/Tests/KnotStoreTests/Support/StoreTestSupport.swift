@@ -75,11 +75,13 @@ final class TemporaryFolders: Sendable {
 func openStore(
     in root: URL, clock: any WallClock = FakeClock(), ids: (any IDGenerator)? = nil, deviceID: DeviceID? = nil,
     generation: StoreGeneration = 0, hooks: StoreHooks = StoreHooks(),
-    migrations: [StoreSchema.Migration] = StoreSchema.migrations, role: StoreRole = .app
+    migrations: [StoreSchema.Migration] = StoreSchema.migrations, role: StoreRole = .app,
+    toolAccessCheck: (@Sendable () -> Bool)? = nil
 ) throws -> StoreDatabase {
     try StoreDatabase.open(
         locations: .testing(root: root), role: role, clock: clock, ids: ids ?? SeededIDGenerator(seed: 1, clock: clock),
-        creation: StoreCreation(deviceID: deviceID, generation: generation), migrations: migrations, hooks: hooks)
+        creation: StoreCreation(deviceID: deviceID, generation: generation), migrations: migrations, hooks: hooks,
+        toolAccessCheck: toolAccessCheck)
 }
 
 /// The real store on the contract's setup: a store of its own in a temporary folder, on the

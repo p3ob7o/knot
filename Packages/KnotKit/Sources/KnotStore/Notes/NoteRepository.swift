@@ -120,7 +120,8 @@ public final class NoteRepository: NoteStore {
     ) async throws(KnotError) -> Value {
         let store = database
         do {
-            return try await store.pool.read { db in try body(StoreTransaction(db, store: store, loadsCounter: counter))
+            return try await store.pool.read { db in
+                try body(StoreTransaction(db, store: store, loadsCounter: counter))
             }
         } catch {
             throw StoreErrors.knotError(error)
@@ -165,7 +166,8 @@ public final class NoteRepository: NoteStore {
             let notices = notifier.storeChanges()
             let local = signals.subscribe()
             let initial = try? database.pool.read { db in
-                try Int64.fetchOne(db, sql: "SELECT counter FROM store_meta WHERE singleton = 1")
+                try database.checkToolTransaction(db)
+                return try Int64.fetchOne(db, sql: "SELECT counter FROM store_meta WHERE singleton = 1")
             }
             let last = Mutex<Int64?>(initial)
             let refresh: @Sendable () async -> Void = { [self] in

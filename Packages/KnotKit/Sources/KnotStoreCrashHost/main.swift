@@ -99,7 +99,8 @@ func run() async {
                     usleep(5_000)
                 }
             }
-            let database = try StoreDatabase.open(locations: locations, role: .tool, hooks: hooks)
+            let database = try StoreDatabase.open(
+                locations: locations, role: .tool, hooks: hooks, toolAccessCheck: { true })
             let notifier = DarwinProcessNotifier()
             let notes = NoteRepository(database: database, notifier: mode == "notify" ? notifier : nil)
             let started = Date(timeIntervalSinceReferenceDate: seconds)
