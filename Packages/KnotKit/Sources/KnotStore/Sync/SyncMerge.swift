@@ -237,6 +237,7 @@ extension SyncMerge {
             }
             if merged.text != local.text || merged.textOrigin != local.textOrigin { merged.revision += 1 }
         }
+        if let asset = merged.assetID, try tx.isRetired(asset) { merged.assetID = nil }
         if merged != local {
             try tx.put(merged)
             if let local,

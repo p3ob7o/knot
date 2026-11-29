@@ -19,7 +19,7 @@ actor EngineCoordinator {
 
     private struct Send {
         var changes: [WireChange]
-        let addresses: [WireAddress]
+        var offered: [WireAddress] = []
         var results: [WireAddress: WireSendResult] = [:]
         var failure: KnotError?
         var finished = false
@@ -34,7 +34,10 @@ actor EngineCoordinator {
     private var fetch: Fetch?
     private var send: Send?
     private var zoneLoss: ZoneLoss?
-    private var manualFetch = false
+    private var scheduledFetch = false
+    private var replayRequired = false
+    private var checkpoint: (@Sendable (Data) async throws(KnotError) -> Void)?
+    private var stateFailure: KnotError?
     private var manualSend = false
 
     init(
@@ -69,14 +72,21 @@ actor EngineCoordinator {
         // A fresh engine may replay a historical loss. The next sentinel read
         // decides whether this applies to the current Stream.
         zoneLoss = loss
+        if scheduledFetch { wake() }
     }
 
     func reportedLoss() -> ZoneLoss? { zoneLoss }
 
     func clearReportedLoss() { zoneLoss = nil }
 
-    func startFetch(inventory: Bool, receive: @escaping Receiver) throws(KnotError) {
+    func needsReplay() -> Bool { replayRequired || stateFailure != nil }
+
+    func startFetch(
+        inventory: Bool, checkpoint: (@Sendable (Data) async throws(KnotError) -> Void)? = nil,
+        receive: @escaping Receiver
+    ) throws(KnotError) {
         try ensureValid()
+        self.checkpoint = checkpoint
         fetch = Fetch(receive: receive, inventory: inventory)
     }
 
@@ -84,42 +94,55 @@ actor EngineCoordinator {
         -> CKSyncEngine.FetchChangesOptions
     {
         var options = proposed
-        let stream = WireZone.stream.cloudID
-        options.scope = .zoneIDs(valid && !scheduled && fetch != nil && proposed.scope.contains(stream) ? [stream] : [])
+        options.scope = .allExcluding([WireZone.attachments.cloudID])
         options.prioritizedZoneIDs = options.prioritizedZoneIDs.filter { options.scope.contains($0) }
         return options
     }
 
-    func beganFetch(scheduled: Bool) { manualFetch = !scheduled }
+    func beganFetch(scheduled: Bool) { scheduledFetch = scheduled }
 
     func receivedRecords(_ records: [(record: CKRecord, serverDate: Date?)], deleted: [WireAddress]) async {
-        guard valid, manualFetch, let fetch, !fetch.finished, fetch.failure == nil else { return }
+        guard valid else { return }
+        let deletions = deleted.filter { $0.zone == .stream }
+        guard let fetch, !fetch.finished else {
+            if !deletions.isEmpty || records.contains(where: { $0.record.recordID.zoneID == WireZone.stream.cloudID }) {
+                replayRequired = true
+                wake()
+            }
+            return
+        }
+        guard fetch.failure == nil, !replayRequired else { return }
         do throws(KnotError) {
             // CloudKit provides no server date for a hard deletion. Reconcile
             // absence against a fresh inventory instead of fabricating a date.
-            if !fetch.inventory && !deleted.isEmpty { throw .syncUnknownItem }
+            if !fetch.inventory && !deletions.isEmpty { throw .syncUnknownItem }
             var mapped: [WireSave] = []
             for (record, date) in records where record.recordID.zoneID == WireZone.stream.cloudID {
                 guard let date else { throw .syncFinal }
                 mapped.append(WireSave(record: try WireRecord(cloud: record), serverDate: date))
             }
             try await fetch.receive(.batch(records: mapped, deletions: []))
+            if !deletions.isEmpty { try await fetch.receive(.inventoryRemovals(deletions)) }
         } catch {
             if valid { self.fetch?.failure = error }
         }
     }
 
     func receivedState(_ state: Data) async {
-        guard valid, manualFetch, let fetch, fetch.failure == nil else { return }
+        guard valid, !replayRequired, stateFailure == nil, fetch?.failure == nil else { return }
         do throws(KnotError) {
-            try await fetch.receive(.state(state))
+            if let fetch {
+                try await fetch.receive(.state(state))
+            } else {
+                try await checkpoint?(state)
+            }
         } catch {
-            if valid { self.fetch?.failure = error }
+            if fetch != nil { fetch?.failure = error } else { stateFailure = error }
         }
     }
 
     func finishedZone(_ zone: CKRecordZone.ID, failure: KnotError?) {
-        guard valid, manualFetch, zone == WireZone.stream.cloudID, fetch != nil else { return }
+        guard valid, zone == WireZone.stream.cloudID, fetch != nil else { return }
         if let failure {
             if fetch?.failure == nil { fetch?.failure = failure }
         } else {
@@ -129,27 +152,30 @@ actor EngineCoordinator {
 
     func finishedFetch(scheduled: Bool, streamHasChanges: Bool) {
         guard valid else { return }
-        if scheduled {
-            if streamHasChanges { wake() }
-        } else {
-            fetch?.finished = true
-        }
+        scheduledFetch = false
+        if fetch != nil { fetch?.finished = true }
+        if scheduled && (replayRequired || streamHasChanges) { wake() }
     }
 
     func endFetch(operationError: KnotError?) throws(KnotError) {
+        var complete = false
         defer {
             fetch = nil
-            manualFetch = false
+            if !complete { replayRequired = true }
         }
         try ensureValid()
+        if replayRequired { throw .syncTransient }
         if let operationError, operationError.code == KnotError.syncUnknownItem.code { throw operationError }
         if let failure = fetch?.failure ?? operationError { throw failure }
-        guard fetch?.finished == true, fetch?.streamFinished == true else { throw .syncFinal }
+        guard let fetch, fetch.finished, !fetch.inventory || fetch.streamFinished else { throw .syncFinal }
+        complete = true
     }
 
-    func startSend(_ changes: [WireChange]) throws(KnotError) {
+    @discardableResult
+    func startSend(_ changes: [WireChange]) throws(KnotError) -> Bool {
         try ensureValid()
-        send = Send(changes: changes, addresses: changes.map(\.address))
+        send = Send(changes: changes)
+        return !changes.isEmpty
     }
 
     func nextBatch(scope: CKSyncEngine.SendChangesOptions.Scope, scheduled: Bool)
@@ -160,13 +186,16 @@ actor EngineCoordinator {
             var saves: [CKRecord] = []
             var deletes: [CKRecord.ID] = []
             // SyncCore's builder has already applied the byte and count budgets.
-            for change in changes where change.address.zone == .stream && scope.contains(change.address.cloudID) {
+            let accepted = changes.filter { $0.address.zone == .stream && scope.contains($0.address.cloudID) }
+            for change in accepted {
                 switch change {
                 case .save(let record): saves.append(try record.cloudRecord())
                 case .delete(let address, _): deletes.append(address.cloudID)
                 }
             }
-            send?.changes = []
+            let keys = Set(accepted.map(\.address))
+            send?.offered.append(contentsOf: accepted.map(\.address))
+            send?.changes.removeAll { keys.contains($0.address) }
             guard !saves.isEmpty || !deletes.isEmpty else { return nil }
             return CKSyncEngine.RecordZoneChangeBatch(recordsToSave: saves, recordIDsToDelete: deletes)
         } catch {
@@ -178,7 +207,7 @@ actor EngineCoordinator {
     func beganSend(scheduled: Bool) { manualSend = !scheduled }
 
     func receivedSendResults(_ results: [CKRecord.ID: WireSendResult]) {
-        guard valid, manualSend, let addresses = send?.addresses else { return }
+        guard valid, manualSend, let addresses = send?.offered else { return }
         for address in addresses where address.zone == .stream {
             if let result = results[address.cloudID] { send?.results[address] = result }
         }
@@ -201,7 +230,7 @@ actor EngineCoordinator {
         if let operationError, send.results.isEmpty { throw operationError }
         guard send.finished || operationError != nil else { throw .syncFinal }
         var results = send.results
-        for address in send.addresses where results[address] == nil {
+        for address in send.offered where results[address] == nil {
             results[address] = .rejected(operationError ?? .syncFinal)
         }
         return results

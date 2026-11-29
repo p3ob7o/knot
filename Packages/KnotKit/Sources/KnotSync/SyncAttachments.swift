@@ -15,6 +15,8 @@ struct SyncingAssetFetcher: AssetFetcher {
     let files: any AssetStore
     let local: any AssetFetcher
     let source: any AttachmentSource
+    var authorize: @Sendable () async throws(KnotError) -> Void = {}
+    var discard: (@Sendable (Asset) async -> Void)? = nil
     let record: @Sendable (Asset) async throws(KnotError) -> Asset
 
     func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
@@ -32,16 +34,36 @@ struct SyncingAssetFetcher: AssetFetcher {
             let file = try await source.download(metadata) { url throws(KnotError) in
                 // Check before moving an immutable file under its permanent ID.
                 try Self.verifyStagedFile(url, against: metadata)
-                return try await files.move(url, as: asset.id, kind: asset.kind)
+                try await authorize()
+                guard !Task.isCancelled else { throw .cancelled }
+                let file = try await files.move(url, as: asset.id, kind: asset.kind)
+                do throws(KnotError) {
+                    try await authorize()
+                    guard !Task.isCancelled else { throw .cancelled }
+                } catch {
+                    if let discard {
+                        await Task.detached { await discard(asset) }.value
+                    } else {
+                        await Task.detached { try? await files.remove(asset.id, kind: asset.kind) }.value
+                    }
+                    throw error
+                }
+                return file
             }
             guard file.sha256 == metadata.sha256, file.byteCount == metadata.byteCount else {
                 throw .checksumMismatch
             }
-            progress(1)
-            guard !Task.isCancelled else { throw .cancelled }
-            var downloaded = metadata
-            downloaded.availability = .local
-            return try await record(downloaded)
+            do throws(KnotError) {
+                progress(1)
+                try await authorize()
+                guard !Task.isCancelled else { throw .cancelled }
+                var downloaded = metadata
+                downloaded.availability = .local
+                return try await record(downloaded)
+            } catch {
+                if let discard { await Task.detached { await discard(asset) }.value }
+                throw error
+            }
         } catch {
             var context = error.context
             context.assetID = asset.id
@@ -91,9 +113,8 @@ struct AttachmentRecords: AttachmentSource {
         guard let staged = (record["file"] as? CKAsset)?.fileURL else { throw .syncUnknownItem }
         // Keep the record (and thus CKAsset) alive until AssetStore has moved the file.
         defer { withExtendedLifetime(record) {} }
-        let stored = try await place(staged)
         try await authorize()
-        return stored
+        return try await place(staged)
     }
 
     func fetch(_ id: AssetID, keys: [CKRecord.FieldKey]) async throws(KnotError) -> CKRecord {
@@ -205,7 +226,7 @@ struct AttachmentUploader: Sendable {
     let store: SyncRepository
     let files: any AssetStore
     let source: any AttachmentUploadSource
-    var notifier: (any ProcessNotifier)? = nil
+    var notes: (any NoteStore)? = nil
 
     func send(generation: SyncGeneration) async throws(KnotError) {
         while true {
@@ -213,7 +234,8 @@ struct AttachmentUploader: Sendable {
             if pending.isEmpty { break }
             for asset in pending {
                 guard let file = try await files.find(asset.id, kind: asset.kind) else {
-                    throw .syncUnknownItem.with(.init(assetID: asset.id))
+                    try await store.markAttachmentMissing(asset, generation: generation)
+                    continue
                 }
                 guard file.sha256 == asset.sha256, file.byteCount == asset.byteCount else {
                     throw .checksumMismatch.with(.init(assetID: asset.id))
@@ -242,8 +264,6 @@ struct AttachmentUploader: Sendable {
                 try await source.remove(id)
             }
         } catch  where error.code == KnotError.syncUnknownItem.code {
-            // A cancelled upload may commit after this read. Keep an unacknowledged
-            // intent so a later pass still knows which cloud record it may remove.
             try await store.finishAttachmentRemoval(id, cloudRecordMissing: true, generation: generation)
             return
         }
@@ -253,7 +273,7 @@ struct AttachmentUploader: Sendable {
     private func upload(_ asset: Asset, file: StoredFile, generation: SyncGeneration) async throws(KnotError)
         -> WireSave
     {
-        let changes = notifier?.storeChanges()
+        let changes = notes?.changeSignals()
         let transfer = Task<Result<WireSave, KnotError>, Never> {
             do throws(KnotError) {
                 guard try await store.isCurrentAttachment(asset.id, generation: generation) else {

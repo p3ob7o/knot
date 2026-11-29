@@ -3,10 +3,16 @@ import GRDB
 import KnotCore
 
 extension SyncRepository {
+    public func discardUnpublishedAttachment(_ asset: Asset) async throws(KnotError) {
+        let database = notes.database
+        try await AssetRepository(locations: database.locations, database: database)
+            .remove(asset.id, kind: asset.kind, unpublished: true)
+    }
+
     /// Metadata is accepted only for an asset the current Stream still references.
     public func recordAttachment(_ asset: Asset, generation: SyncGeneration) async throws(KnotError) -> Asset {
         try await write { tx, control in
-            _ = try control.attachmentZone(generation)
+            let zone = try control.attachmentZone(generation)
             guard try tx.segment(asset.segmentID)?.assetID == asset.id, try !tx.isRetired(asset.id) else {
                 throw KnotError.syncUnknownItem
             }
@@ -18,8 +24,21 @@ extension SyncRepository {
                 if current.availability == .local { next.availability = .local }
             }
             next.upload = .published
+            let value = SyncValue.asset(next)
+            if try tx.evidence(value.key, zone: zone) == nil {
+                try tx.storeEvidence(value.key, zone: zone, digest: value.digest(), serverDate: .distantPast)
+            }
             if try tx.asset(asset.id) != next { try tx.put(next) }
             return next
+        }
+    }
+
+    public func markAttachmentMissing(_ asset: Asset, generation: SyncGeneration) async throws(KnotError) {
+        try await write { tx, control in
+            _ = try control.attachmentZone(generation)
+            guard var current = try tx.asset(asset.id), current == asset else { return }
+            current.availability = .remote
+            try tx.put(current)
         }
     }
 
@@ -86,17 +105,19 @@ extension SyncRepository {
     public func pendingAttachmentRemovals(
         generation: SyncGeneration, after: AssetID? = nil
     ) async throws(KnotError) -> [AssetID] {
-        try await read { control in
+        try await notes.read { tx in
+            let control = try SyncControl(tx.db)
             let zone = try control.attachmentZone(generation)
             return try String.fetchAll(
                 control.db,
                 sql: """
-                    SELECT r.record_id FROM sync_record AS r LEFT JOIN asset AS a ON r.record_id = a.id
+                    SELECT r.record_id FROM sync_record AS r
                     WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
-                        AND r.record_type = 'asset' AND a.id IS NULL AND r.record_id > ?
-                        AND (r.remote_deleted = 0 OR r.opaque_fields IS NOT NULL)
+                        AND r.record_type = 'asset' AND r.record_id > ?
+                        AND NOT EXISTS (SELECT 1 FROM segment AS s WHERE s.asset_id = r.record_id)
+                        AND (r.remote_deleted = 0 OR (r.opaque_fields IS NOT NULL AND r.server_deleted_at <= ?))
                     ORDER BY r.record_id LIMIT 250
-                    """, arguments: zone + [after?.description ?? ""]
+                    """, arguments: zone + [after?.description ?? "", tx.now().stored]
             ).map { try Stored.id($0) }
         }
     }
@@ -132,12 +153,25 @@ extension SyncRepository {
     ) async throws(KnotError) {
         try await write { tx, control in
             let zone = try control.attachmentZone(generation)
+            let key = SyncRecordKey(.asset, id.description)
+            if cloudRecordMissing, let row = try tx.evidence(key, zone: zone),
+                (row["opaque_fields"] as Data?) != nil, (row["synced_version"] as Int64?) == nil
+            {
+                // One delayed recheck covers a create that commits after cancellation.
+                // Asset intents never contribute their local clock to Stream retention.
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_record SET synced_version = 0, server_deleted_at = ?
+                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                            AND record_type = 'asset' AND record_id = ?
+                        """, arguments: [tx.now().addingTimeInterval(3600).stored] + zone + [id.description])
+                return
+            }
             try tx.db.execute(
                 sql: """
                     DELETE FROM sync_record WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                         AND record_type = 'asset' AND record_id = ?
-                        AND (? = 0 OR opaque_fields IS NULL)
-                    """, arguments: zone + [id.description, cloudRecordMissing])
+                    """, arguments: zone + [id.description])
         }
     }
 }

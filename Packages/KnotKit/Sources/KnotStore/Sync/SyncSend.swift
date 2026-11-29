@@ -22,6 +22,25 @@ extension SyncRepository {
         }
     }
 
+    public func sendableWorkCount() async throws(KnotError) -> Int {
+        try await read { control in
+            guard control.question == nil, let zone = try control.activeZone() else { return 0 }
+            return try Int.fetchOne(
+                control.db,
+                sql: """
+                    SELECT COUNT(*) FROM change_log AS c
+                    WHERE (c.record_type IN ('note', 'segment', 'setting') OR
+                        EXISTS (SELECT 1 FROM sync_opaque_record AS o
+                            WHERE c.record_type = 'opaque' AND c.record_id = o.queue_id
+                                AND o.account_digest = ? AND o.environment = ? AND o.zone_identity = ?))
+                    AND NOT EXISTS (SELECT 1 FROM sync_record AS r
+                        WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
+                            AND r.record_type = c.record_type AND r.record_id = c.record_id
+                            AND r.oversize_version = c.version)
+                    """, arguments: zone + zone) ?? 0
+        }
+    }
+
     /// `select` is a synchronous, side-effect-free builder decision. Pass the fields' byte
     /// count, skip an out-of-scope/unbuildable value, or isolate an oversized record.
     /// By default Attachments is excluded. It is transferred separately from CKSyncEngine.
@@ -29,19 +48,21 @@ extension SyncRepository {
         send: UUID, generation: SyncGeneration,
         kinds: Set<SyncRecordKind> = [.note, .segment, .setting], limit: Int = 250, byteBudget: Int = 1_500_000,
         requirePublishedAttachment: Bool = false,
+        didIsolate: @Sendable (SyncPendingRecord?) -> Void = { _ in },
         select: @escaping @Sendable (SyncPendingRecord) -> SyncBatchDecision
     ) async throws(KnotError) -> [SyncPendingRecord] {
-        try await write { tx, control in
+        let selection: ([SyncPendingRecord], SyncPendingRecord?) = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.sendID == send.uuidString else { throw KnotError.cancelled }
             guard control.question == nil, control.fetchReady, let zone = try control.activeZone(),
                 limit > 0, byteBudget > 0, !kinds.isEmpty
-            else { return [] }
+            else { return ([], nil) }
 
             let types = kinds.map(\.rawValue).sorted()
             let placeholders = Array(repeating: "?", count: types.count).joined(separator: ", ")
             var position: StatementArguments = [-1, "", ""]
             var result: [SyncPendingRecord] = []
+            var isolated: SyncPendingRecord?
             var bytes = 0
             while result.count < min(limit, 250) {
                 let page = try Row.fetchAll(
@@ -74,7 +95,8 @@ extension SyncRepository {
                         systemFields: tx.store.syncPrivacy.open(row["system_fields"]),
                         opaqueFields: tx.store.syncPrivacy.open(row["opaque_fields"]), version: version, ticket: UUID())
                     if requirePublishedAttachment, case .segment(let segment, _) = candidate.value,
-                        let id = segment.assetID, let asset = try tx.asset(id), asset.availability == .local,
+                        segment.deletedAt == nil, let id = segment.assetID, let asset = try tx.asset(id),
+                        asset.availability == .local,
                         try tx.attachmentNeedsUpload(id, zone: zone)
                     {
                         continue
@@ -83,20 +105,25 @@ extension SyncRepository {
                     case .skip: continue
                     case .recordTooLarge:
                         try tx.isolate(key, version: version, zone: zone)
+                        if isolated == nil || (isolated?.key.kind == .setting && key.kind != .setting) {
+                            isolated = candidate
+                        }
                     case .include(let size):
                         guard size >= 0 else { throw KnotError.unexpected }
-                        if !result.isEmpty && size > byteBudget - bytes { return result }
+                        if !result.isEmpty && size > byteBudget - bytes { return (result, isolated) }
                         try tx.db.execute(
                             sql: "INSERT INTO sync_handed_out VALUES (?, ?, ?, ?)",
                             arguments: [send.uuidString, type, id, candidate.ticket.uuidString])
                         result.append(candidate)
                         bytes = min(size, byteBudget - bytes) + bytes
-                        if result.count == min(limit, 250) || bytes == byteBudget { return result }
+                        if result.count == min(limit, 250) || bytes == byteBudget { return (result, isolated) }
                     }
                 }
             }
-            return result
+            return (result, isolated)
         }
+        didIsolate(selection.1)
+        return selection.0
     }
 
     public func recordSentBatch(

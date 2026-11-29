@@ -391,7 +391,12 @@ actor SyncCore: SyncEngine {
         let fetch = try await repository.beginFetch(
             fullInventory: inventory, restartInventory: inventory, generation: generation)
         try check(id, generation)
-        try await transport.fetch(WireFetch(scope: scope, state: inventory ? nil : checkpoint.token)) {
+        let request = WireFetch(
+            scope: scope, state: inventory ? nil : checkpoint.token,
+            checkpoint: { (state) throws(KnotError) in
+                try await self.saveCheckpoint(state, generation: generation)
+            })
+        try await transport.fetch(request) {
             (event) throws(KnotError) in
             try await self.receive(
                 event, fetch: fetch, scope: scope, for: id, generation: generation,
@@ -450,9 +455,22 @@ actor SyncCore: SyncEngine {
             _ = try await repository.applyFetchedBatch(
                 mapped, deletions: removed, opaqueRecords: opaque, opaqueDeletions: removedOpaque, fetch: fetch,
                 generation: generation)
+        case .inventoryRemovals(let addresses):
+            try await repository.removeFromInventory(
+                known: addresses.compactMap(\.storeKey),
+                opaque: addresses.filter { $0.storeKey == nil }.map(\.opaqueKey),
+                fetch: fetch, generation: generation)
         case .state(let state):
             try await repository.saveEngineState(mode.encode(state), generation: generation)
         }
+    }
+
+    private func saveCheckpoint(_ state: Data, generation: SyncGeneration) async throws(KnotError) {
+        try checkFence(generation)
+        guard try await repository.question() == nil else { return }
+        let current = SyncCheckpoint(try await repository.engineState(generation: generation))
+        try checkFence(generation)
+        try await repository.saveEngineState(current.mode.encode(state), generation: generation)
     }
 
     private func bindAccount(

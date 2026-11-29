@@ -16,25 +16,38 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     private let local: any AssetFetcher
     private let files: any AssetStore
     private let settings: any SettingsStore
-    private let notifier: any ProcessNotifier
+    private let notes: any NoteStore
     private let clock: any WallClock
     private let updates = SyncStatusUpdates()
     private var run: Run?
-    private var stopping: Task<Void, Never>?
+    private var stopping: (id: UUID, task: Task<Void, Never>)?
     private var settingsWatch: Task<Void, Never>?
     private var accountWatch: Task<Void, Never>?
     private var changeWatch: Task<Void, Never>?
     private var work: Task<Void, Never>?
     private var retry: Task<Void, Never>?
     private var retryDelay: TimeInterval = 2
-    private var transfers: [UUID: @Sendable () -> Void] = [:]
+    struct Transfer: Sendable {
+        let cancel: @Sendable () -> Void
+        let join: @Sendable () async -> Void
+
+        static func cancelAndJoin(
+            _ transfers: [Self], cancelEngine: @Sendable () async -> Void
+        ) async {
+            for transfer in transfers { transfer.cancel() }
+            await cancelEngine()
+            for transfer in transfers { await transfer.join() }
+        }
+    }
+    private var transfers: [UUID: Transfer] = [:]
+    private var fetchingAssets: Set<AssetID> = []
     private var requested = false
     private var lastSwitch: Bool?
     private var closed = false
 
     init(
         signed: SignedCloudConfiguration, store: @escaping @Sendable () throws(KnotError) -> SyncRepository,
-        local: any AssetFetcher, files: any AssetStore, settings: any SettingsStore, notifier: any ProcessNotifier,
+        local: any AssetFetcher, files: any AssetStore, settings: any SettingsStore, notes: any NoteStore,
         clock: any WallClock
     ) {
         self.signed = signed
@@ -42,7 +55,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         self.local = local
         self.files = files
         self.settings = settings
-        self.notifier = notifier
+        self.notes = notes
         self.clock = clock
     }
 
@@ -59,7 +72,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     func monitor() {
         guard !closed, settingsWatch == nil else { return }
         let settingsChanges = settings.changes()
-        let storeChanges = notifier.storeChanges()
+        let storeChanges = notes.changeSignals()
         settingsWatch = Task { [weak self] in
             for await value in settingsChanges {
                 await self?.settingChanged(value.syncEnabled)
@@ -82,7 +95,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     }
 
     func start() async {
-        await stopping?.value
+        await stopping?.task.value
         guard run == nil, !closed, lastSwitch != false else { return }
         let repository: SyncRepository
         do throws(KnotError) {
@@ -98,10 +111,13 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             accountChanged: { [weak self] epoch, question in Task { await self?.accountChanged(epoch, question) } })
         let core = SyncCore(
             repository: repository, transport: transport, clock: clock,
-            prepareAttachments: { [files, notifier] (scope, generation) throws(KnotError) in
+            prepareAttachments: { [weak self, files, notes] (scope, generation) throws(KnotError) in
                 let source = CloudAttachments(transport: transport, scope: scope)
-                try await AttachmentUploader(store: repository, files: files, source: source, notifier: notifier)
-                    .send(generation: generation)
+                guard let self else { throw .cancelled }
+                let uploader = AttachmentUploader(store: repository, files: files, source: source, notes: notes)
+                try await self.transfer { () throws(KnotError) in
+                    try await uploader.send(generation: generation)
+                }
             }, updates: updates)
         let next = Run(core: core, transport: transport, repository: repository)
         run = next
@@ -122,7 +138,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
 
     private func stopRun() async {
         guard let previous = run else {
-            await stopping?.value
+            await stopping?.task.value
             return
         }
         run = nil
@@ -132,19 +148,18 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         retryDelay = 2
         let active = work
         work = nil
-        let cancelTransfers = transfers.values
+        let cancelTransfers = Array(transfers.values)
         transfers.removeAll()
         updates.publish(.off)
         let stop = Task {
             // Invalidate the SQLite run before cancelling CKSyncEngine or any task.
             await previous.core.stop()
-            for cancel in cancelTransfers { cancel() }
-            await previous.transport.stop()
             active?.cancel()
+            await Transfer.cancelAndJoin(cancelTransfers) { await previous.transport.stop() }
         }
-        stopping = stop
+        stopping = (previous.id, stop)
         await stop.value
-        stopping = nil
+        if stopping?.id == previous.id { stopping = nil }
     }
 
     func syncNow() async throws(KnotError) {
@@ -218,11 +233,8 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             return
         }
         try? await run.core.pause(question, generation: generation)
-        if self.run?.id == run.id {
-            for cancel in transfers.values { cancel() }
-            transfers.removeAll()
-        }
-        await run.transport.discardAccount(epoch)
+        let active = self.run?.id == run.id ? Array(transfers.values) : []
+        await Transfer.cancelAndJoin(active) { await run.transport.discardAccount(epoch) }
         if self.run?.id == run.id { wake() }
     }
 
@@ -241,6 +253,8 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     }
 
     func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
+        guard fetchingAssets.insert(asset.id).inserted else { throw .syncTransient }
+        defer { fetchingAssets.remove(asset.id) }
         if try await files.find(asset.id, kind: asset.kind) != nil || run == nil {
             return try await local.fetch(asset, progress: progress)
         }
@@ -248,6 +262,11 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         let (source, generation) = try await attachmentAccess(run)
         let fetcher = SyncingAssetFetcher(
             files: files, local: local, source: source,
+            authorize: { () throws(KnotError) in
+                try await source.authorize()
+                try await run.core.checkFence(generation)
+            },
+            discard: { value in try? await run.repository.discardUnpublishedAttachment(value) },
             record: { (value) throws(KnotError) in
                 try await run.core.checkFence(generation)
                 return try await run.repository.recordAttachment(value, generation: generation)
@@ -260,12 +279,12 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     private func transfer<Value: Sendable>(
         _ body: @escaping @Sendable () async throws(KnotError) -> Value
     ) async throws(KnotError) -> Value {
-        guard !Task.isCancelled else { throw .cancelled }
+        guard run != nil, !Task.isCancelled else { throw .cancelled }
         let id = UUID()
         let task = Task<Result<Value, KnotError>, Never> {
             do throws(KnotError) { return .success(try await body()) } catch { return .failure(error) }
         }
-        transfers[id] = { task.cancel() }
+        transfers[id] = Transfer(cancel: { task.cancel() }, join: { _ = await task.value })
         defer { transfers.removeValue(forKey: id) }
         let result = await withTaskCancellationHandler {
             await task.value

@@ -77,6 +77,40 @@ extension SyncRepository {
         return changed
     }
 
+    /// A CloudKit hard deletion has no timestamp. The completed inventory supplies
+    /// the verified absence and its server-date horizon at settlement.
+    public func removeFromInventory(
+        known: [SyncRecordKey], opaque: [SyncOpaqueKey], fetch: UUID, generation: SyncGeneration
+    ) async throws(KnotError) {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard control.fetchID == fetch.uuidString, control.inventory, control.question == nil,
+                let zone = try control.activeZone()
+            else { throw KnotError.cancelled }
+            for key in known {
+                try tx.db.execute(
+                    sql: "DELETE FROM sync_seen WHERE fetch_id = ? AND record_type = ? AND record_id = ?",
+                    arguments: [fetch.uuidString, key.kind.rawValue, key.id])
+                if key.kind == .segment {
+                    try tx.db.execute(
+                        sql: """
+                            DELETE FROM sync_orphan WHERE account_digest = ? AND environment = ?
+                                AND zone_identity = ? AND record_id = ?
+                            """,
+                        arguments: zone + [key.id])
+                }
+            }
+            for key in opaque {
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_opaque_record SET seen_fetch = NULL WHERE \(StoreTransaction.opaqueZonePredicate)
+                            AND zone_name = ? AND record_type = ? AND record_id = ?
+                        """,
+                    arguments: zone + [key.zoneName, key.recordType, key.recordID])
+            }
+        }
+    }
+
     /// A partial fetch cannot delete or orphan anything. The next successful fetch can
     /// settle staging left by earlier batches and earlier launches.
     /// Pass the zone names where the adapter enumerated unknown record kinds in a full inventory.

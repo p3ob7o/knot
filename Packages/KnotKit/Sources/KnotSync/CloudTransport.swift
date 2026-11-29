@@ -107,12 +107,11 @@ actor CloudTransport: SyncTransport {
         let run = lifetime
         try await requireDestination(request.scope.destination)
         try ensureLifetime(run)
-        let current = try await engine(for: request, run: run)
-        try await current.coordinator.startFetch(inventory: request.state == nil, receive: receive)
+        let current = try await engine(for: request, run: run, receive: receive)
         try await refreshPending(current)
         var operationError: KnotError?
         do {
-            try await current.engine.fetchChanges(.init(scope: .zoneIDs([WireZone.stream.cloudID])))
+            try await current.engine.fetchChanges(.init(scope: .allExcluding([WireZone.attachments.cloudID])))
         } catch {
             operationError = CloudFailure.translate(error)
             if let error = error as? CKError {
@@ -142,7 +141,7 @@ actor CloudTransport: SyncTransport {
         guard let current = session, current.scope.identity == scope.identity,
             current.scope.destination == scope.destination
         else { throw .cancelled }
-        try await current.coordinator.startSend(changes)
+        current.engine.state.hasPendingUntrackedChanges = try await current.coordinator.startSend(changes)
         var operationError: KnotError?
         do {
             try await current.engine.sendChanges(.init(scope: .zoneIDs([WireZone.stream.cloudID])))
@@ -208,13 +207,19 @@ actor CloudTransport: SyncTransport {
         guard lifetime == run, !Task.isCancelled else { throw .cancelled }
     }
 
-    private func engine(for request: WireFetch, run: UUID) async throws(KnotError) -> Session {
+    private func engine(
+        for request: WireFetch, run: UUID, receive: @escaping EngineCoordinator.Receiver
+    ) async throws(KnotError) -> Session {
         if let session {
             if request.state != nil, session.scope.identity == request.scope.identity,
                 session.scope.destination == request.scope.destination
             {
                 try await session.coordinator.ensureValid()
-                return session
+                if await !session.coordinator.needsReplay() {
+                    try await session.coordinator.startFetch(
+                        inventory: false, checkpoint: request.checkpoint, receive: receive)
+                    return session
+                }
             }
             await discard(session)
             try ensureLifetime(run)
@@ -227,8 +232,13 @@ actor CloudTransport: SyncTransport {
         }
         let coordinator = EngineCoordinator(
             epoch: UUID(), expectedAccount: request.scope.destination.account,
-            pendingCount: { [repository] () throws(KnotError) in try await repository.diagnostics().pending },
+            pendingCount: { [repository] () throws(KnotError) in try await repository.sendableWorkCount() },
             wake: wake, accountChanged: accountChanged)
+        // Install the receiver before construction. A scheduled fetch may coalesce
+        // with the explicit request as soon as the engine is initialized.
+        try await coordinator.startFetch(
+            inventory: request.state == nil, checkpoint: request.checkpoint, receive: receive)
+        try ensureLifetime(run)
         let delegate = CloudEngineDelegate(coordinator)
         let configuration = CKSyncEngine.Configuration(
             database: database, stateSerialization: state, delegate: delegate)

@@ -322,7 +322,7 @@ public final class LiveComposition: Sendable {
                 notes: environment.notes, assets: environment.assets, transcriber: environment.transcriber,
                 cleaner: environment.cleaner, clock: clock, ids: ids, device: authoritativeID,
                 autoDrain: StraightThroughRunner()))
-        gate.open(.init(opened: opened, assetMetadata: KnotSyncLive.assetMetadataLookup(environment.sync)))
+        gate.open(.init(opened: opened))
     }
 
     /// What the view models need to know of this device and this build: the current device ID and whether
@@ -468,5 +468,11 @@ private final class LaunchSequenceBox: Sendable {
 
     var value: LaunchSequence {
         stored.withLock { $0! }  // Set in the composition's initialiser, before anyone can ask.
+    }
+}
+
+extension AppComposition {
+    public var attachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)? {
+        KnotSyncLive.assetMetadataLookup(environment.sync)
     }
 }

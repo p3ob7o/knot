@@ -150,6 +150,8 @@ struct AttachmentTests {
         _ = try await replica.notes.removeRecording(of: asset.segmentID)
         #expect(try await repository.pendingAttachmentRemovals(generation: generation) == [assetID])
         try await repository.finishAttachmentRemoval(assetID, cloudRecordMissing: true, generation: generation)
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation).isEmpty)
+        replica.clock.advance(by: 3601)
         #expect(try await repository.pendingAttachmentRemovals(generation: generation) == [assetID])
         #expect(try await repository.pendingAttachmentRemovals(generation: generation, after: assetID).isEmpty)
         #expect(try await repository.isCurrentAttachment(assetID, generation: generation) == false)
@@ -157,6 +159,141 @@ struct AttachmentTests {
         var unrelated = asset
         unrelated.sha256 = String(repeating: "0", count: 64)
         #expect(try await repository.ownsAttachment(unrelated, generation: generation) == false)
+        try await repository.finishAttachmentRemoval(assetID, cloudRecordMissing: true, generation: generation)
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation).isEmpty)
+        #expect(try await repository.ownsAttachment(asset, generation: generation) == false)
+    }
+
+    @Test func revokedAuthorizationRefusesPlacementEvenAfterReceivingTheFile() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let staged = sim.root.appending(path: "revoked-asset")
+        let bytes = Data([1, 9])
+        try bytes.write(to: staged)
+        let asset = makeAsset(bytes)
+        let allowed = Mutex(true)
+        let source = AttachmentRecords(
+            read: { (_, keys) throws(KnotError) in
+                let record = try WireRecord(.asset(asset)).cloudRecord()
+                if keys.contains("file") {
+                    record["file"] = CKAsset(fileURL: staged)
+                    allowed.withLock { $0 = false }
+                }
+                return record
+            },
+            authorize: { () throws(KnotError) in
+                guard allowed.withLock({ $0 }) else { throw .cancelled }
+            })
+        let fetcher = SyncingAssetFetcher(
+            files: replica.store.assets, local: replica.store.fetcher, source: source, record: { $0 })
+        await expectSyncError(.cancelled) { _ = try await fetcher.fetch(asset) { _ in } }
+        #expect(try await replica.store.assets.find(asset.id, kind: asset.kind) == nil)
+    }
+
+    @Test func receiverRemovalPersistsCloudEvidenceAndWakesLocalObservers() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let owner = try sim.replica(0)
+        let receiver = try sim.replica(1)
+        let capture: CaptureID = owner.ids.make()
+        let id: AssetID = owner.ids.make()
+        let file = try await owner.store.assets.place(Data([3]), as: id, kind: .audio)
+        var asset = Asset(id: id, segmentID: SegmentID(capture), kind: .audio, byteCount: 1, sha256: file.sha256)
+        _ = try await owner.notes.record(
+            NewCapture(
+                id: capture, kind: .voice, origin: .init(source: .device(owner.store.database.deviceID), surface: .app),
+                launchID: owner.ids.make(), placement: .newNote, startedAt: owner.clock.now(),
+                endedAt: owner.clock.now(), body: .file(asset, duration: .seconds(1)), revision: 1))
+        try await owner.edit(asset.segmentID, "Keep the synthetic transcript")
+        try await owner.sync()
+        let ownerGeneration = try await owner.fence()
+        try await owner.store.sync.finishAttachmentUpload(
+            asset, systemFields: Data([5]), serverDate: owner.clock.now(), generation: ownerGeneration)
+        try await receiver.sync()
+        let receiverGeneration = try await receiver.fence()
+        #expect(try await receiver.notes.asset(id) == nil)
+        asset.availability = .remote
+        _ = try await receiver.store.sync.recordAttachment(asset, generation: receiverGeneration)
+        var changes = receiver.notes.changeSignals().makeAsyncIterator()
+        _ = try await receiver.notes.removeRecording(of: asset.segmentID)
+        #expect(await changes.next() != nil)
+        #expect(try await receiver.store.sync.pendingAttachmentRemovals(generation: receiverGeneration) == [id])
+        #expect(try await receiver.store.sync.ownsAttachment(asset, generation: receiverGeneration))
+        try await receiver.sync()
+        try await owner.sync()
+        #expect(try await owner.notes.segment(asset.segmentID)?.segment.assetID == nil)
+        #expect(try await owner.store.sync.pendingAttachmentRemovals(generation: ownerGeneration) == [id])
+    }
+
+    @Test func missingFilesAndUnpublishedTombstonesDoNotBlockStream() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let text = try await replica.capture("Independent synthetic note")
+        var recordings: [Asset] = []
+        for _ in 0..<2 {
+            let capture: CaptureID = replica.ids.make()
+            let id: AssetID = replica.ids.make()
+            let file = try await replica.store.assets.place(Data([3]), as: id, kind: .audio)
+            let asset = Asset(id: id, segmentID: SegmentID(capture), kind: .audio, byteCount: 1, sha256: file.sha256)
+            _ = try await replica.notes.record(
+                NewCapture(
+                    id: capture, kind: .voice,
+                    origin: .init(source: .device(replica.store.database.deviceID), surface: .app),
+                    launchID: replica.ids.make(), placement: .newNote, startedAt: replica.clock.now(),
+                    endedAt: replica.clock.now(), body: .file(asset, duration: .seconds(1)), revision: 1))
+            recordings.append(asset)
+        }
+        try await replica.sync()
+        let missing = recordings[0]
+        let file = try #require(try await replica.store.assets.find(missing.id, kind: missing.kind))
+        try FileManager.default.removeItem(at: file.url)
+        try await replica.edit(missing.segmentID, "Still sync this text")
+        let tombstone = recordings[1]
+        _ = try await replica.notes.delete(.segment(tombstone.segmentID))
+        _ = try await replica.notes.setTitle("Independent edit", of: text.noteID, ifRevision: nil)
+        let repository = replica.store.sync
+        let generation = try await replica.fence()
+        let uploader = AttachmentUploader(
+            store: repository, files: replica.store.assets,
+            source: AttachmentUploadStub(notes: replica.notes, failure: .syncFinal))
+        try await uploader.send(generation: generation)
+        #expect(try await replica.notes.asset(missing.id)?.availability == .remote)
+        let send = try await repository.beginSend(generation: generation)
+        let pending = try await repository.nextPendingRecords(
+            send: send, generation: generation, requirePublishedAttachment: true
+        ) { _ in .include(fieldBytes: 0) }
+        #expect(pending.contains { $0.key == SyncRecordKey(.note, text.noteID.description) })
+        #expect(pending.contains { $0.key == SyncRecordKey(.segment, tombstone.segmentID.description) })
+        #expect(pending.contains { $0.key == SyncRecordKey(.segment, missing.segmentID.description) })
+    }
+
+    @Test func transferTeardownJoinsTheCancelledWorker() async {
+        let joined = Mutex(false)
+        let cancelled = Mutex(false)
+        let waiter = AsyncStream<Void>.makeStream()
+        let progress = AsyncStream<Void>.makeStream()
+        let transfer = LiveSyncEngine.Transfer(
+            cancel: { cancelled.withLock { $0 = true } },
+            join: {
+                progress.continuation.yield(())
+                for await _ in waiter.stream { break }
+                joined.withLock { $0 = true }
+            })
+        let stop = Task {
+            await LiveSyncEngine.Transfer.cancelAndJoin([transfer]) {
+                #expect(cancelled.withLock { $0 })
+            }
+            #expect(joined.withLock { $0 })
+        }
+        var arrivals = progress.stream.makeAsyncIterator()
+        _ = await arrivals.next()
+        #expect(!joined.withLock { $0 })
+        waiter.continuation.yield(())
+        await stop.value
+        waiter.continuation.finish()
+        progress.continuation.finish()
     }
 
     private func makeAsset(_ bytes: Data) -> Asset {

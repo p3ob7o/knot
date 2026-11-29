@@ -25,6 +25,8 @@ extension WireRecord {
         }
         var fields: [String: WireField] = [:]
         for key in record.allKeys() {
+            // System-field saves leave omitted keys alone, including future file fields.
+            if let value = record[key], value is CKAsset || value is [CKAsset] { continue }
             if let encrypted = record.encryptedValues[key] {
                 fields[key] = try WireField(cloud: encrypted, encrypted: true)
             } else if let value = record[key], !(address.zone == .attachments && key == "file") {

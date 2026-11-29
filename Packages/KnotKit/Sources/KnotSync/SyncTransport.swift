@@ -23,10 +23,12 @@ struct WireFetch: Sendable {
     let scope: StreamScope
     /// Nil starts at fresh tokens. Stream is the only zone in the fetch scope.
     let state: Data?
+    var checkpoint: (@Sendable (Data) async throws(KnotError) -> Void)? = nil
 }
 
 enum WireFetchEvent: Sendable {
     case batch(records: [WireSave], deletions: [WireDeletion])
+    case inventoryRemovals([WireAddress])
     case state(Data)
 }
 

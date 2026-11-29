@@ -23,26 +23,106 @@ struct EngineCoordinatorTests {
             let manual = await coordinator.fetchOptions(options, scheduled: false)
             #expect(!manual.scope.contains(attachments))
             #expect(!manual.prioritizedZoneIDs.contains(attachments))
-            #expect(manual.scope.contains(stream) == scope.contains(stream))
+            #expect(manual.scope.contains(stream))
             let scheduled = await coordinator.fetchOptions(options, scheduled: true)
             #expect(!scheduled.scope.contains(attachments))
-            #expect(!scheduled.scope.contains(stream))
+            #expect(scheduled.scope.contains(stream))
         }
         await coordinator.invalidate()
         let stopped = await coordinator.fetchOptions(.init(), scheduled: false)
-        #expect(!stopped.scope.contains(stream))
+        #expect(!stopped.scope.contains(attachments))
+    }
+
+    @Test func scheduledFetchCoalescesWithPreparedReceiverAndWakesOnZoneLoss() async throws {
+        let wakes = Mutex(0)
+        let states = Mutex<[Data]>([])
+        let coordinator = EngineCoordinator(
+            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 },
+            wake: { wakes.withLock { $0 += 1 } }, accountChanged: { _, _ in })
+        try await coordinator.startFetch(
+            inventory: false, checkpoint: { value in states.withLock { $0.append(value) } }, receive: { _ in })
+        await coordinator.beganFetch(scheduled: true)
+        await coordinator.reportedZoneLoss(.purged, zone: WireZone.stream.cloudID)
+        await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+        try await coordinator.endFetch(operationError: nil)
+        await coordinator.receivedState(Data([1]))
+        #expect(states.withLock { $0 } == [Data([1])])
+        #expect(wakes.withLock { $0 } == 1)
+        await coordinator.invalidate()
+        await coordinator.receivedState(Data([2]))
+        #expect(states.withLock { $0 } == [Data([1])])
+    }
+
+    @Test func unconsumedScheduledChangesRequireReplayBeforePersistingState() async throws {
+        let coordinator = makeCoordinator()
+        await coordinator.beganFetch(scheduled: true)
+        let record = try WireRecord.identity(UUID()).cloudRecord()
+        await coordinator.receivedRecords([(record, Date())], deleted: [])
+        #expect(await coordinator.needsReplay())
+    }
+
+    @Test func laterInventoryDeletionRemovesAnEarlierSaveFromSeenSet() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        let generation = try await replica.fence()
+        let repository = replica.store.sync
+        let fetch = try await repository.beginFetch(fullInventory: true, generation: generation)
+        let note = Note(id: replica.ids.make(), createdAt: replica.clock.now())
+        let key = SyncRecordKey(.note, note.id.description)
+        let wire = try WireRecord(.note(note))
+        let coordinator = makeCoordinator()
+        try await coordinator.startFetch(inventory: true) { (event) throws(KnotError) in
+            switch event {
+            case .batch(let records, _):
+                for record in records {
+                    if case .value(let value) = try record.record.decode(serverDate: record.serverDate) {
+                        _ = try await repository.applyFetchedBatch([value], fetch: fetch, generation: generation)
+                    }
+                }
+            case .inventoryRemovals(let keys):
+                try await repository.removeFromInventory(
+                    known: keys.compactMap(\.storeKey), opaque: [], fetch: fetch, generation: generation)
+            case .state: break
+            }
+        }
+        let date = replica.clock.now()
+        await coordinator.receivedRecords([(try wire.cloudRecord(), date)], deleted: [])
+        await coordinator.receivedRecords([], deleted: [wire.address, WireAddress(.asset, UUID().uuidString)])
+        await coordinator.finishedZone(WireZone.stream.cloudID, failure: nil)
+        await coordinator.finishedFetch(scheduled: false, streamHasChanges: false)
+        try await coordinator.endFetch(operationError: nil)
+        _ = try await repository.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        let send = try await repository.beginSend(generation: generation)
+        let pending = try await repository.nextPendingRecords(send: send, generation: generation) { _ in
+            .include(fieldBytes: 0)
+        }
+        #expect(pending.allSatisfy { $0.key != key || $0.value == nil })
+        #expect(try await replica.notes.note(note.id)?.note.deletedAt != nil)
+    }
+
+    @Test(arguments: [
+        CKError.Code.limitExceeded, .zoneNotFound, .quotaExceeded, .serverResponseLost, .assetNotAvailable,
+    ])
+    func partialFailurePreservesItsActionableCause(_ code: CKError.Code) {
+        let error = CKError(code)
+        let wrapped = CKError(.partialFailure, userInfo: [CKPartialErrorsByItemIDKey: ["synthetic": error]])
+        #expect(CloudFailure.translate(wrapped).code == CloudFailure.translate(error).code)
+        #expect(CloudFailure.translate(wrapped).code != KnotError.syncFinal.code)
     }
 
     @Test func aWholeFetchRequiresACompletedStreamAndTheLastEvent() async throws {
-        let coordinator = makeCoordinator()
         let stream = WireZone.stream.cloudID
         for failure: KnotError? in [.syncTransient, nil] {
+            let coordinator = makeCoordinator()
             try await coordinator.startFetch(inventory: true) { _ in }
             await coordinator.beganFetch(scheduled: false)
             await coordinator.finishedZone(stream, failure: failure)
             if failure != nil { await coordinator.finishedFetch(scheduled: false, streamHasChanges: false) }
             await expectSyncError(failure ?? .syncFinal) { try await coordinator.endFetch(operationError: nil) }
         }
+        let coordinator = makeCoordinator()
         try await coordinator.startFetch(inventory: true) { _ in }
         await coordinator.beganFetch(scheduled: false)
         await coordinator.finishedZone(stream, failure: nil)
@@ -55,7 +135,7 @@ struct EngineCoordinatorTests {
         let states = Mutex<[Data]>([])
         try await coordinator.startFetch(inventory: true) { (event) throws(KnotError) in
             switch event {
-            case .batch: throw .storeBusy
+            case .batch, .inventoryRemovals: throw .storeBusy
             case .state(let state): states.withLock { $0.append(state) }
             }
         }
@@ -89,16 +169,19 @@ struct EngineCoordinatorTests {
         let accepted = WireRecord.identity(UUID())
         let other = WireAddress(.note, UUID().uuidString)
         let attachment = WireAddress(.asset, UUID().uuidString)
-        try await coordinator.startSend([
+        #expect(try await coordinator.pendingWork() == false)
+        let mustSignal = try await coordinator.startSend([
             .save(accepted), .delete(other, systemFields: nil), .delete(attachment, systemFields: nil),
         ])
+        #expect(mustSignal)
         await coordinator.beganSend(scheduled: false)
         let batch = try #require(
             await coordinator.nextBatch(
                 scope: .recordIDs([accepted.address.cloudID, attachment.cloudID]), scheduled: false))
         #expect(batch.recordsToSave.map(\.recordID) == [accepted.address.cloudID])
         #expect(batch.recordIDsToDelete.isEmpty)
-        #expect(await coordinator.nextBatch(scope: .all, scheduled: false) == nil)
+        let remaining = await coordinator.nextBatch(scope: .all, scheduled: false)
+        #expect(remaining?.recordIDsToDelete == [other.cloudID])
 
         await coordinator.changedAccount("another-synthetic-account")
         await coordinator.receivedSendResults([

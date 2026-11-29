@@ -18,6 +18,10 @@ struct SignedCloudConfiguration: Sendable {
         switch entitlements["com.apple.developer.icloud-container-environment"] as? String {
         case "Development": environment = .development
         case "Production": environment = .production
+        case nil where entitlements["com.apple.developer.icloud-container-environment"] == nil:
+            let push = entitlements["com.apple.developer.aps-environment"] ?? entitlements["aps-environment"]
+            guard push as? String == "development" else { return nil }
+            environment = .development
         default: return nil
         }
         self.identifier = identifier
@@ -32,6 +36,7 @@ struct SignedCloudConfiguration: Sendable {
                 "com.apple.developer.icloud-container-identifiers",
                 "com.apple.developer.icloud-services",
                 "com.apple.developer.icloud-container-environment",
+                "com.apple.developer.aps-environment",
             ]
             let values = SecTaskCopyValuesForEntitlements(task, keys as CFArray, nil) as? [String: Any] ?? [:]
             return Self(identifier: identifier, entitlements: values)

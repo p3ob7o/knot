@@ -1,6 +1,7 @@
 import Foundation
 import KnotCore
 import KnotStore
+import Synchronization
 
 extension SyncCore {
     enum SendRecovery {
@@ -59,17 +60,21 @@ extension SyncCore {
         do throws(KnotError) {
             while true {
                 try checkFence(generation)
+                let isolated = Mutex<SyncPendingRecord?>(nil)
                 let pending = try await repository.nextPendingRecords(
-                    send: send, generation: generation, requirePublishedAttachment: prepareAttachments != nil
-                ) { candidate in
-                    guard let outgoing = try? Outgoing(candidate) else { return .skip }
-                    switch outgoing.change {
-                    case .delete: return .include(fieldBytes: 0)
-                    case .save(let record):
-                        return record.recordBytes > WireRecord.recordLimit
-                            ? .recordTooLarge : .include(fieldBytes: record.fieldBytes)
-                    }
-                }
+                    send: send, generation: generation, requirePublishedAttachment: prepareAttachments != nil,
+                    didIsolate: { records in isolated.withLock { $0 = records } },
+                    select: { candidate in
+                        guard let outgoing = try? Outgoing(candidate) else { return .skip }
+                        switch outgoing.change {
+                        case .delete: return .include(fieldBytes: 0)
+                        case .save(let record):
+                            return record.recordBytes > WireRecord.recordLimit
+                                ? .recordTooLarge : .include(fieldBytes: record.fieldBytes)
+                        }
+                    })
+                try checkFence(generation)
+                if let record = isolated.withLock({ $0 }) { reportOversize(record) }
                 if pending.isEmpty { break }
                 var batch: [Outgoing] = []
                 for entry in pending { batch.append(try Outgoing(entry)) }
@@ -211,6 +216,10 @@ extension SyncCore {
     private func isolate(_ record: SyncPendingRecord, generation: SyncGeneration) async throws(KnotError) {
         try await repository.isolateOversize(record, generation: generation)
         try checkFence(generation)
+        reportOversize(record)
+    }
+
+    private func reportOversize(_ record: SyncPendingRecord) {
         let context: ErrorContext
         switch record.value {
         case .note(let note): context = .init(noteID: note.id)

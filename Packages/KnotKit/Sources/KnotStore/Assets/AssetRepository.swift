@@ -107,6 +107,10 @@ public final class AssetRepository: AssetStore {
     /// takes, so a row that comes to name the file meanwhile keeps it; and an ID a purge retired
     /// is taken by no capture again.
     public func remove(_ asset: AssetID, kind: AssetKind) async throws(KnotError) {
+        try await remove(asset, kind: kind, unpublished: false)
+    }
+
+    func remove(_ asset: AssetID, kind: AssetKind, unpublished: Bool) async throws(KnotError) {
         try await database?.checkToolAccess()
         let url = try destination(asset, kind)
         guard layer.entryKind(url) != nil else { return }
@@ -119,6 +123,16 @@ public final class AssetRepository: AssetStore {
         do {
             try await database.pool.write { db in
                 try database.checkToolTransaction(db)
+                if unpublished {
+                    let available =
+                        try Bool.fetchOne(
+                            db, sql: "SELECT EXISTS (SELECT 1 FROM asset WHERE id = ? AND availability = 'local')",
+                            arguments: [id]) ?? false
+                    guard !available else { return }
+                    try files.remove(url)
+                    AssetPublishingLayer.release(url)
+                    return
+                }
                 let named =
                     try Bool.fetchOne(
                         db,

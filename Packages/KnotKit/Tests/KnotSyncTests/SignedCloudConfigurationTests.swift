@@ -1,4 +1,5 @@
 import Foundation
+import KnotCore
 import Testing
 
 @testable import KnotSync
@@ -20,6 +21,28 @@ struct SignedCloudConfigurationTests {
         #expect(SignedCloudConfiguration(identifier: "iCloud.test.other", entitlements: values) == nil)
         #expect(SignedCloudConfiguration(identifier: identifier, entitlements: [:]) == nil)
         #expect(MachOEntitlements.read(Data(executable.dropLast())) == nil)
+    }
+
+    @Test(arguments: ["aps-environment", "com.apple.developer.aps-environment"])
+    func missingCloudEnvironmentRequiresDevelopmentPush(_ key: String) {
+        let id = "iCloud.test.knot"
+        var signed: [String: Any] = [
+            "com.apple.developer.icloud-container-identifiers": [id],
+            "com.apple.developer.icloud-services": ["CloudKit"],
+        ]
+        #expect(SignedCloudConfiguration(identifier: id, entitlements: signed) == nil)
+        signed[key] = "production"
+        #expect(SignedCloudConfiguration(identifier: id, entitlements: signed) == nil)
+        signed[key] = "development"
+        #expect(SignedCloudConfiguration(identifier: id, entitlements: signed)?.environment == .development)
+        signed["com.apple.developer.icloud-container-environment"] = "Production"
+        #expect(SignedCloudConfiguration(identifier: id, entitlements: signed)?.environment == .production)
+    }
+
+    @Test func hostedTestProcessCannotConstructCloudKit() {
+        let test = ProcessSigns(environment: [ProcessSigns.testEnvironment[0]: "synthetic"])
+        #expect(!KnotSyncLive.permitsCloudKit(in: test))
+        #expect(KnotSyncLive.permitsCloudKit(in: ProcessSigns(environment: [:])))
     }
 
     private func signedExecutable(_ plist: Data) -> Data {

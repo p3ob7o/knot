@@ -197,16 +197,19 @@ public final class NoteViewModel {
     /// Follows the running recording's capture, which can end by itself.
     private var recordingWatch: Task<Void, Never>?
     private var arrivalsCleared = false
+    private let fetchAttachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)?
 
     public init(
         environment: AppEnvironment, context: UIContext, surface: CaptureSurface = .app, opening note: NoteID? = nil,
-        announcer: any Announcer, recordingClock: RecordingClock = .continuous
+        announcer: any Announcer, recordingClock: RecordingClock = .continuous,
+        fetchAttachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)? = nil
     ) {
         self.environment = environment
         self.context = context
         self.surface = surface
         self.announcer = announcer
         self.recordingClock = recordingClock
+        self.fetchAttachmentMetadata = fetchAttachmentMetadata
         self.mode = note.map(Mode.note) ?? .capture
     }
 
@@ -305,7 +308,11 @@ public final class NoteViewModel {
         }
         var found: [AssetID: Asset] = [:]
         for assetID in read.liveSegments.compactMap(\.assetID) {
-            if let asset = try? await environment.notes.asset(assetID) { found[assetID] = asset }
+            if let asset = try? await environment.notes.asset(assetID) {
+                found[assetID] = asset
+            } else if let asset = try? await fetchAttachmentMetadata?(assetID) {
+                found[assetID] = asset
+            }
         }
         guard !followingWindow || canFollowWindow else { return }
         assets = found
