@@ -198,6 +198,7 @@ public final class NoteViewModel {
     private var recordingWatch: Task<Void, Never>?
     private var arrivalsCleared = false
     private var showGeneration: UInt64 = 0
+    private var requestedNoteID: NoteID?
     private(set) var metadataTask: Task<Void, Never>?
     private var metadataNote: NoteID?
     private var remoteMetadata: [AssetID: Asset] = [:]
@@ -299,6 +300,7 @@ public final class NoteViewModel {
 
     private func show(_ id: NoteID, followingWindow: Bool = false, currentOnly: Bool = false) async {
         showGeneration += 1
+        requestedNoteID = id
         let token = showGeneration
         let read: NoteRecord?
         do { read = try await environment.notes.note(id) } catch { return }
@@ -370,6 +372,7 @@ public final class NoteViewModel {
 
     private func clearNote() {
         showGeneration += 1
+        requestedNoteID = nil
         metadataTask?.cancel()
         metadataTask = nil
         metadataNote = nil
@@ -1091,7 +1094,9 @@ public final class NoteViewModel {
             if local == nil { updated = true }
             if (try? await environment.fetcher.fetch(asset) { _ in }) != nil { updated = true }
         }
-        if updated, !Task.isCancelled, record?.note.id == note { await show(note, currentOnly: true) }
+        if updated, !Task.isCancelled, requestedNoteID == note, record?.note.id == note {
+            await show(note, currentOnly: true)
+        }
     }
 
     public private(set) var speechDownloading = false

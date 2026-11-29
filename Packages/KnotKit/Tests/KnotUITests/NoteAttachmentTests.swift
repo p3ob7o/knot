@@ -24,6 +24,49 @@ import Testing
         #expect(fetcher.fetchCount == 1)
     }
 
+    @Test func finishingAnAttachmentDownloadDoesNotInterruptLoadingAnotherNote() async throws {
+        let rig = StoreRig()
+        let older = try await rig.recording(at: rig.clock.now(), availability: .remote)
+        rig.clock.advance(by: 43)
+        let fetcher = SuspendedAssetFetcher()
+        rig.environment.fetcher = fetcher
+        let model = rig.capture()
+        await model.refresh()
+        try #require(model.noteID == older.noteID)
+        let attachment = try #require(model.remoteAttachmentIDs.first)
+
+        defer { fetcher.release.continuation.finish() }
+        let download = Task {
+            defer { fetcher.started.continuation.finish() }
+            await model.fetchAttachments()
+        }
+        var downloads = fetcher.started.stream.makeAsyncIterator()
+        try #require(await downloads.next() == attachment)
+
+        let newer = try await rig.recording(at: rig.clock.now(), placement: .newNote)
+        rig.clock.advance(by: 43)
+        let reading = AsyncStream<Void>.makeStream()
+        let releaseRead = AsyncStream<Void>.makeStream()
+        defer { releaseRead.continuation.finish() }
+        await rig.notes.afterNextAssetRead {
+            reading.continuation.yield(())
+            for await _ in releaseRead.stream { break }
+        }
+        let refresh = Task {
+            defer { reading.continuation.finish() }
+            await model.refresh()
+        }
+        var reads = reading.stream.makeAsyncIterator()
+        try #require(await reads.next() != nil)
+        #expect(model.noteID == older.noteID)
+
+        fetcher.release.continuation.finish()
+        await download.value
+        releaseRead.continuation.finish()
+        await refresh.value
+        #expect(model.noteID == newer.noteID)
+    }
+
     @Test func missingMetadataDoesNotBlockLocalRendering() async throws {
         let clock = FakeClock()
         let ids = SeededIDGenerator(seed: 8, clock: clock)
@@ -160,5 +203,20 @@ import Testing
         let share = try await model.shareFile(segment.id, timeZone: .gmt)
         #expect(share?.content == .file(file.url))
         #expect(share?.suggestedName?.hasSuffix(".m4a") == true)
+    }
+}
+
+private struct SuspendedAssetFetcher: AssetFetcher {
+    let started = AsyncStream<AssetID>.makeStream()
+    let release = AsyncStream<Void>.makeStream()
+
+    func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
+        started.continuation.yield(asset.id)
+        for await _ in release.stream { break }
+        guard !Task.isCancelled else { throw .cancelled }
+        var local = asset
+        local.availability = .local
+        progress(1)
+        return local
     }
 }
