@@ -59,9 +59,10 @@
             var frame = accessibilityFrame(of: object)
             if let view = object as? NSView {
                 guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
-                if frame.isEmpty {
-                    frame = window.convertToScreen(view.convert(view.bounds, to: nil))
-                }
+                let visible = view.bounds.intersection(view.visibleRect)
+                guard !visible.isEmpty else { return false }
+                let visibleFrame = window.convertToScreen(view.convert(visible, to: nil))
+                frame = frame.isEmpty ? visibleFrame : frame.intersection(visibleFrame)
             }
             let overlap = frame.intersection(window.frame)
             return !overlap.isNull && overlap.width > 0 && overlap.height > 0

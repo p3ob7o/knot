@@ -19,6 +19,32 @@
             #expect(GateWindowAccessibility.scan(window, for: .identifier(identifier)).found)
         }
 
+        @Test func excludesARowOutsideItsClipView() throws {
+            let frame = NSRect(x: 0, y: 0, width: 240, height: 240)
+            let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let clip = NSClipView(frame: NSRect(x: 0, y: 0, width: 200, height: 80))
+            let document = NSView(frame: frame)
+            clip.documentView = document
+            let content = try #require(window.contentView)
+            content.addSubview(clip)
+            let row = NSView(frame: NSRect(x: 10, y: 140, width: 160, height: 24))
+            let identifier = "gate.synthetic.clipped-row"
+            row.setAccessibilityIdentifier(identifier)
+            document.addSubview(row)
+            clip.scroll(to: .zero)
+
+            let rowFrame = window.convertToScreen(row.convert(row.bounds, to: nil))
+            try #require(!rowFrame.intersection(window.frame).isEmpty)
+            try #require(row.bounds.intersection(row.visibleRect).isEmpty)
+            #expect(!GateWindowAccessibility.scan(window, for: .identifier(identifier)).found)
+
+            clip.scroll(to: NSPoint(x: 0, y: 120))
+            try #require(!row.bounds.intersection(row.visibleRect).isEmpty)
+            #expect(GateWindowAccessibility.scan(window, for: .identifier(identifier)).found)
+        }
+
         @Test func findsTheLoadedEmptyStateAndTheInsertedRow() async throws {
             let root = FileManager.default.temporaryDirectory.appending(path: "KnotGateRows-\(UUID())")
             defer { try? FileManager.default.removeItem(at: root) }
