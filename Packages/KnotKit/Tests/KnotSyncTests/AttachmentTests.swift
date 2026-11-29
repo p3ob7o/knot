@@ -2,6 +2,7 @@ import CloudKit
 import CryptoKit
 import Foundation
 import KnotCore
+import KnotFakes
 import KnotStore
 import KnotTestSupport
 import Synchronization
@@ -191,10 +192,12 @@ struct AttachmentTests {
         #expect(try await replica.store.assets.find(asset.id, kind: asset.kind) == nil)
     }
 
-    @Test func receiverRemovalPersistsCloudEvidenceAndWakesLocalObservers() async throws {
+    @Test(arguments: [false, true])
+    func receiverRemovalClearsPeaksAndRetriesFailedUnlinksAfterReopen(unlinkFails: Bool) async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
-        let owner = try sim.replica(0)
+        let install = FakeInstallIdentity()
+        let owner = try sim.replica(0, install: install)
         let receiver = try sim.replica(1)
         let capture: CaptureID = owner.ids.make()
         let id: AssetID = owner.ids.make()
@@ -206,6 +209,9 @@ struct AttachmentTests {
                 launchID: owner.ids.make(), placement: .newNote, startedAt: owner.clock.now(),
                 endedAt: owner.clock.now(), body: .file(asset, duration: .seconds(1)), revision: 1))
         try await owner.edit(asset.segmentID, "Keep the synthetic transcript")
+        let peaks = RecordingPeaks(framesPerValue: 2_400, values: [1, 2, 3]).encoded()
+        try await owner.notes.setPeaks(peaks, of: asset.segmentID)
+        #expect(try await owner.notes.peaks(of: asset.segmentID) == peaks)
         try await owner.sync()
         let ownerGeneration = try await owner.fence()
         try await owner.store.sync.finishAttachmentUpload(
@@ -221,11 +227,29 @@ struct AttachmentTests {
         #expect(try await receiver.store.sync.pendingAttachmentRemovals(generation: receiverGeneration) == [id])
         #expect(try await receiver.store.sync.ownsAttachment(asset, generation: receiverGeneration))
         try await receiver.sync()
+        let parkedFile = sim.root.appending(path: "parked-recording")
+        if unlinkFails {
+            // POSIX unlink refuses a directory. Restore the file after the first removal attempt.
+            try FileManager.default.moveItem(at: file.url, to: parkedFile)
+            try FileManager.default.createDirectory(at: file.url, withIntermediateDirectories: false)
+        }
         try await owner.sync()
         #expect(try await owner.notes.segment(asset.segmentID)?.segment.assetID == nil)
         #expect(try await owner.notes.asset(id) == nil)
-        #expect(try await owner.store.assets.find(id, kind: .audio) == nil)
+        #expect(try await owner.notes.peaks(of: asset.segmentID) == nil)
         #expect(try await owner.store.sync.pendingAttachmentRemovals(generation: ownerGeneration) == [id])
+        if unlinkFails {
+            try FileManager.default.removeItem(at: file.url)
+            try FileManager.default.moveItem(at: parkedFile, to: file.url)
+            await owner.core.stop()
+            try owner.store.database.close()
+            let reopened = try sim.replica(0, install: install)
+            #expect(try await reopened.store.assets.find(id, kind: .audio) != nil)
+            try await reopened.sync()
+            #expect(try await reopened.store.assets.find(id, kind: .audio) == nil)
+        } else {
+            #expect(try await owner.store.assets.find(id, kind: .audio) == nil)
+        }
     }
 
     @Test func missingFilesAndUnpublishedTombstonesDoNotBlockStream() async throws {

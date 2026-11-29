@@ -239,9 +239,18 @@ extension SyncMerge {
         }
         if let asset = merged.assetID, try tx.isRetired(asset) { merged.assetID = nil }
         if let previous = local?.assetID, merged.assetID == nil {
-            if let asset = try tx.asset(previous) { retiredAttachments.append(asset) }
-            try tx.removeAsset(previous)
-            try tx.retireAsset(previous)
+            try tx.setPeaks(nil, of: merged.id)
+            if try !tx.namesAsset(previous, besides: merged.id) {
+                let kind = try tx.asset(previous)?.kind ?? (merged.kind == .voice ? .audio : nil)
+                try tx.removeAsset(previous)
+                try tx.retireAsset(previous)
+                if let kind, !kind.isUnknown {
+                    try db.execute(
+                        sql: "UPDATE retired_asset SET pending_file_kind = ? WHERE id = ?",
+                        arguments: [kind.rawValue, previous.description])
+                    retiredFile = true
+                }
+            }
         }
         if merged != local {
             try tx.put(merged)

@@ -35,7 +35,7 @@ extension SyncRepository {
         generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
         let settingsPublication = Mutex<(settings: StoreSettings.Synced, order: Int)?>(nil)
-        let result: (Set<SyncRecordKey>, [Asset]) = try await write { tx, control in
+        let result: (Set<SyncRecordKey>, Bool) = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.fetchID == fetch.uuidString, control.question == nil,
                 let zone = try control.activeZone(), let partition = control.partition
@@ -68,13 +68,13 @@ extension SyncRepository {
                         settingsPublication.withLock { $0 = (synced, order) }
                     }
                 }
-                return (try merge.finish(), merge.retiredAttachments)
+                return (try merge.finish(), merge.retiredFile)
             }
         }
         if let publication = settingsPublication.withLock({ $0 }) {
             notes.database.syncSettings.publish(publication.settings, order: publication.order)
         }
-        await removeRetiredAttachments(result.1)
+        if result.1 { await removeRetiredFiles() }
         return result.0
     }
 
@@ -119,12 +119,12 @@ extension SyncRepository {
         _ fetch: UUID, everyZoneSucceeded: Bool, largeDeleteShare: Double = 0.1,
         opaqueInventoryZones: Set<String> = [], generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
-        let result: (Set<SyncRecordKey>, [Asset]) = try await write { tx, control in
+        let result: Set<SyncRecordKey> = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.fetchID == fetch.uuidString, control.question == nil,
                 let zone = try control.activeZone(), let partition = control.partition
             else { throw KnotError.cancelled }
-            guard everyZoneSucceeded else { return ([], []) }
+            guard everyZoneSucceeded else { return [] }
             guard (0...1).contains(largeDeleteShare) else { throw KnotError.unexpected }
             return try tx.store.syncTriggers.duringApply {
                 var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
@@ -144,7 +144,7 @@ extension SyncRepository {
                                 """, arguments: partition)
                     }
                     try control.setQuestion(.largeDelete(notes: counts.deleted, ofTotal: counts.total))
-                    return ([], [])
+                    return []
                 }
 
                 try merge.applyHeldDeletions()
@@ -159,21 +159,42 @@ extension SyncRepository {
                             inventory_zone_identity = CASE WHEN ? THEN zone_identity END
                             WHERE account_digest = ? AND environment = ?;
                         """, arguments: [!requiresInventory, tx.now().stored, requiresInventory] + partition)
-                return (try merge.finish(), merge.retiredAttachments)
+                return try merge.finish()
             }
         }
-        await removeRetiredAttachments(result.1)
-        return result.0
+        if everyZoneSucceeded { await removeRetiredFiles() }
+        return result
     }
 
-    private func removeRetiredAttachments(_ assets: [Asset]) async {
-        guard !assets.isEmpty else { return }
+    private func removeRetiredFiles() async {
         let database = notes.database
         let repository = AssetRepository(locations: database.locations, database: database)
-        // The database transaction already retired the IDs. Even if this fetch is
-        // cancelled after committing, finish removing the now-unreferenced files.
+        // The intent survives a failed unlink or an interruption after the merge commits.
         await Task.detached {
-            for asset in assets { try? await repository.remove(asset.id, kind: asset.kind) }
+            let pending = try? await read { control in
+                let rows = try Row.fetchAll(
+                    control.db,
+                    sql: "SELECT id, pending_file_kind FROM retired_asset WHERE pending_file_kind IS NOT NULL")
+                return rows.compactMap { row -> (AssetID, AssetKind)? in
+                    guard let uuid = UUID(uuidString: row["id"]) else { return nil }
+                    let kind = AssetKind(rawValue: row["pending_file_kind"])
+                    guard !kind.isUnknown else { return nil }
+                    return (AssetID(uuid: uuid), kind)
+                }
+            }
+            for (id, kind) in pending ?? [] {
+                do {
+                    try await repository.remove(id, kind: kind, unpublished: false, confirmAbsence: true)
+                    try await write { tx, _ in
+                        try tx.db.execute(
+                            sql: "UPDATE retired_asset SET pending_file_kind = NULL WHERE id = ?",
+                            arguments: [id.description])
+                    }
+                } catch {
+                    // Retry the retained intent after a subsequent fetch.
+                    continue
+                }
+            }
         }.value
     }
 }
@@ -185,7 +206,7 @@ struct SyncMerge {
     var queued: Set<SyncRecordKey> = []
     var touched: Set<NoteID> = []
     var settingsChanged = false
-    var retiredAttachments: [Asset] = []
+    var retiredFile = false
 
     var db: Database { tx.db }
 

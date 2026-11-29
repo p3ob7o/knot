@@ -58,6 +58,8 @@ enum WireSendResult: Sendable {
     case saved(systemFields: Data, serverDate: Date)
     case deleted(serverDate: Date)
     case rejected(KnotError)
+    /// The operation failed before producing an authoritative result for this record.
+    case interrupted(KnotError)
 }
 
 /// Separates the server protocol from the local merge. Fetch calls receive serially, awaits

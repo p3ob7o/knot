@@ -154,9 +154,9 @@ final class NotesExport {
                     guard let id = segment.assetID else { continue }
                     let asset = try await ExportAttachmentLookup.resolve(
                         id, notes: environment.notes, metadata: attachmentMetadata)
-                    guard let asset, asset.availability != .local else { continue }
-                    // A failed fetch is listed in KnotExport's report.
-                    _ = try? await environment.fetcher.fetch(asset) { _ in }
+                    guard let asset else { continue }
+                    await ExportAttachmentLookup.downloadIfNeeded(
+                        asset, files: environment.assets, fetcher: environment.fetcher)
                 }
             }
             position = page.next

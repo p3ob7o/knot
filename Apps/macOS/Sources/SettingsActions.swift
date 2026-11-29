@@ -98,11 +98,13 @@ private final class MacNotesExportModel {
             let page = try await environment.notes.stream(after: position, limit: Exporter.pageSize)
             for record in page.notes {
                 for segment in record.liveSegments {
+                    guard !Task.isCancelled else { throw .cancelled }
                     guard let id = segment.assetID else { continue }
                     let asset = try await ExportAttachmentLookup.resolve(
                         id, notes: environment.notes, metadata: attachmentMetadata)
-                    guard let asset, asset.availability != .local else { continue }
-                    _ = try? await environment.fetcher.fetch(asset) { _ in }
+                    guard let asset else { continue }
+                    await ExportAttachmentLookup.downloadIfNeeded(
+                        asset, files: environment.assets, fetcher: environment.fetcher)
                 }
             }
             position = page.next

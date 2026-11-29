@@ -110,10 +110,12 @@ public final class AssetRepository: AssetStore {
         try await remove(asset, kind: kind, unpublished: false)
     }
 
-    func remove(_ asset: AssetID, kind: AssetKind, unpublished: Bool) async throws(KnotError) {
+    func remove(
+        _ asset: AssetID, kind: AssetKind, unpublished: Bool, confirmAbsence: Bool = false
+    ) async throws(KnotError) {
         try await database?.checkToolAccess()
         let url = try destination(asset, kind)
-        guard layer.entryKind(url) != nil else { return }
+        guard confirmAbsence || layer.entryKind(url) != nil else { return }
         guard let database else {
             try files.remove(url)
             return AssetPublishingLayer.release(url)
@@ -140,8 +142,18 @@ public final class AssetRepository: AssetStore {
                             SELECT EXISTS (SELECT 1 FROM asset WHERE id = ?)
                                 OR EXISTS (SELECT 1 FROM segment WHERE asset_id = ?)
                             """, arguments: [id, id]) ?? false
+                if named, confirmAbsence { throw KnotError.assetConflict }
                 guard !named else { return }
                 try files.remove(url)
+                if confirmAbsence {
+                    // A lookup also fails when a parent directory cannot be searched.
+                    // Only ENOENT is proof that the retired file is gone.
+                    let outcome = url.withUnsafeFileSystemRepresentation { path in
+                        var info = stat()
+                        return lstat(path!, &info) == 0 ? EEXIST : errno
+                    }
+                    guard outcome == ENOENT else { throw KnotError.writeFailed.with(.init(posixError: outcome)) }
+                }
                 AssetPublishingLayer.release(url)
             }
         } catch let error as KnotError {

@@ -485,4 +485,12 @@ public enum ExportAttachmentLookup {
         if let local = try await notes.asset(id) { return local }
         return try? await metadata?(id)
     }
+
+    public static func downloadIfNeeded(
+        _ asset: Asset, files: any AssetStore, fetcher: any AssetFetcher
+    ) async {
+        if asset.availability == .local, (try? await files.find(asset.id, kind: asset.kind)) != nil { return }
+        // A failed fetch is listed in KnotExport's report.
+        _ = try? await fetcher.fetch(asset) { _ in }
+    }
 }

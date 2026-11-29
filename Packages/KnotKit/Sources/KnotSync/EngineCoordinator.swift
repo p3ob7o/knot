@@ -231,16 +231,16 @@ actor EngineCoordinator {
         if let operationError, send.results.isEmpty { throw operationError }
         guard send.finished || operationError != nil else { throw .syncFinal }
         var results = send.results
-        if let operationError, operationError.code == KnotError.syncLimitExceeded.code {
+        if let operationError, operationError.code != KnotError.syncFinal.code {
             for (address, result) in send.results {
                 if case .rejected(let error) = result, error.context.engineCode == CKError.batchRequestFailed.rawValue {
-                    results[address] = .rejected(operationError)
+                    results[address] = .interrupted(operationError)
                 }
             }
         }
         let candidates = operationError == nil ? send.offered : send.offered + send.changes.map(\.address)
         for address in candidates where address.zone == .stream && results[address] == nil {
-            results[address] = .rejected(operationError ?? .syncFinal)
+            results[address] = .interrupted(operationError ?? .syncFinal)
         }
         return results
     }

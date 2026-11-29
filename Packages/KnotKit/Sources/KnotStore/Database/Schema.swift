@@ -23,7 +23,7 @@ public enum StoreSchema {
         Migration(version: 1, apply: createVersion1), Migration(version: 2, apply: migrateToVersion2),
         Migration(version: 3, apply: migrateToVersion3), Migration(version: 4, apply: migrateToVersion4),
         Migration(version: 5, apply: migrateToVersion5), Migration(version: 6, apply: migrateToVersion6),
-        Migration(version: 7, apply: migrateToVersion7),
+        Migration(version: 7, apply: migrateToVersion7), Migration(version: 8, apply: migrateToVersion8),
     ]
 
     /// One numbered step of the schema. It runs inside the migration's transaction.
@@ -40,6 +40,14 @@ public enum StoreSchema {
     /// The tables, indexes and triggers of schema version 1.
     static func createVersion1(_ db: Database) throws {
         try db.execute(sql: version1)
+    }
+
+    static func migrateToVersion8(_ db: Database) throws {
+        try db.execute(
+            sql: """
+                ALTER TABLE retired_asset ADD COLUMN pending_file_kind TEXT;
+                CREATE INDEX retired_asset_removals ON retired_asset (id) WHERE pending_file_kind IS NOT NULL;
+                """)
     }
 
     /// Every valid shortened UUID ends in the eight characters starting at position 29.

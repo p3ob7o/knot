@@ -196,6 +196,7 @@ actor SimulatedTransport: SyncTransport {
     private var current: SyncDestination?
     private var failure: KnotError?
     private var sendFailure: KnotError?
+    private var sendResults: [WireSendResult]?
     private var partialLimit = false
     private var tokens: [Data?] = []
     private(set) var deletionsDelivered = 0
@@ -229,6 +230,7 @@ actor SimulatedTransport: SyncTransport {
         self.interruptRecovery = interruptRecovery
     }
     func partiallyLimitNextBatch() { partialLimit = true }
+    func respondToNextSend(with results: [WireSendResult]) { sendResults = results }
     func fetchTokens() -> [Data?] { tokens }
     func failNextFetch(_ error: KnotError) { failure = error }
     func loseOnNextSend(_ loss: ZoneLoss) { lossOnSend = loss }
@@ -313,6 +315,10 @@ actor SimulatedTransport: SyncTransport {
             interruptInventory = interruptRecovery
             interruptRecovery = false
             throw sendFailure
+        }
+        if let sendResults {
+            self.sendResults = nil
+            return Dictionary(uniqueKeysWithValues: zip(changes.map(\.address), sendResults))
         }
         if let maxBatch, changes.count > maxBatch { throw .syncLimitExceeded }
         if changes.contains(where: { oversized.contains($0.address) }) { throw .syncLimitExceeded }

@@ -192,14 +192,15 @@ struct EngineCoordinatorTests {
         #expect(accounts.withLock { $0 } == [.accountChanged])
     }
 
-    @Test func partialLimitIgnoresCascadeAndReachesUnrequestedStreamChanges() async throws {
+    @Test(arguments: [CKError.Code.limitExceeded, .zoneBusy])
+    func partialFailurePreservesTheOperationCauseForCascadedAndUnrequestedChanges(_ cause: CKError.Code) async throws {
         let partial = CKError(
             .partialFailure,
             userInfo: [
-                CKPartialErrorsByItemIDKey: ["limit": CKError(.limitExceeded), "cascade": CKError(.batchRequestFailed)]
+                CKPartialErrorsByItemIDKey: ["cause": CKError(cause), "cascade": CKError(.batchRequestFailed)]
             ])
         let failure = CloudFailure.translate(partial)
-        #expect(failure.code == KnotError.syncLimitExceeded.code)
+        #expect(failure.code == CloudFailure.translate(CKError(cause)).code)
         let first = WireAddress(.note, UUID().uuidString)
         let second = WireAddress(.note, UUID().uuidString)
         let coordinator = makeCoordinator()
@@ -210,16 +211,36 @@ struct EngineCoordinatorTests {
             first.cloudID: .rejected(CloudFailure.translate(CKError(.batchRequestFailed)))
         ])
         let results = try await coordinator.endSend(operationError: failure)
-        guard case .rejected(let reported) = results[second] else {
+        guard case .interrupted(let reported) = results[second] else {
             Issue.record("Missing failure for the unrequested record")
             return
         }
         #expect(reported.code == failure.code)
-        if case .rejected(let cascade) = results[first] {
+        if case .interrupted(let cascade) = results[first] {
             #expect(cascade.code == failure.code)
         } else {
             Issue.record("Missing failure for the cascaded record")
         }
+    }
+
+    @Test func operationUnknownItemDoesNotAcknowledgeAnUnrequestedDelete() async throws {
+        let offered = WireAddress(.note, UUID().uuidString)
+        let unoffered = WireAddress(.note, UUID().uuidString)
+        let coordinator = makeCoordinator()
+        try await coordinator.startSend([.delete(offered, systemFields: nil), .delete(unoffered, systemFields: nil)])
+        await coordinator.beganSend(scheduled: false)
+        let batch = await coordinator.nextBatch(scope: .recordIDs([offered.cloudID]), scheduled: false)
+        #expect(batch?.recordIDsToDelete == [offered.cloudID])
+        await coordinator.receivedSendResults([offered.cloudID: .rejected(.syncUnknownItem)])
+        let response = try await coordinator.endSend(operationError: .syncUnknownItem)
+        guard case .rejected(let itemError) = response[offered],
+            case .interrupted(let operationError) = response[unoffered]
+        else {
+            Issue.record("Only a record-specific rejection can acknowledge absence")
+            return
+        }
+        #expect(itemError.code == KnotError.syncUnknownItem.code)
+        #expect(operationError.code == KnotError.syncUnknownItem.code)
     }
 
     @Test func onlySyncedSettingEditsWakeAnAlreadyEnabledEngine() {

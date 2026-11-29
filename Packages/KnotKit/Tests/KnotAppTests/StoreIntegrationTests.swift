@@ -10,6 +10,23 @@ import Testing
 @testable import KnotApp
 
 @Suite struct StoreIntegrationTests {
+    @Test func exportDownloadsMissingFilesEvenWhenMetadataSaysLocal() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = FileAssetStore(locations: .testing(root: root), layer: PosixFileLayer())
+        let id = AssetID(uuid: UUID())
+        let asset = Asset(
+            id: id, segmentID: SegmentID(uuid: UUID()), kind: .audio, byteCount: 1,
+            sha256: String(repeating: "a", count: 64), availability: .local)
+        let fetcher = ExportFetchSpy()
+        await ExportAttachmentLookup.downloadIfNeeded(asset, files: files, fetcher: fetcher)
+        #expect(await fetcher.requests == [asset])
+        _ = try await files.place(Data([7]), as: id, kind: .audio)
+        await ExportAttachmentLookup.downloadIfNeeded(asset, files: files, fetcher: fetcher)
+        #expect(await fetcher.requests == [asset])
+    }
+
     @Test func exportLooksUpUnopenedAttachmentMetadataAndToleratesOffline() async throws {
         let id = AssetID(uuid: UUID())
         let asset = Asset(
@@ -372,5 +389,14 @@ import Testing
                 }
             #endif
         }
+    }
+}
+
+private actor ExportFetchSpy: AssetFetcher {
+    private(set) var requests: [Asset] = []
+
+    func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
+        requests.append(asset)
+        return asset
     }
 }

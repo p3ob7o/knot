@@ -197,9 +197,10 @@ public final class NoteViewModel {
     /// Follows the running recording's capture, which can end by itself.
     private var recordingWatch: Task<Void, Never>?
     private var arrivalsCleared = false
-    private var metadataTask: Task<Void, Never>?
+    private var showGeneration: UInt64 = 0
+    private(set) var metadataTask: Task<Void, Never>?
     private var metadataNote: NoteID?
-    private var requestedMetadata: Set<AssetID> = []
+    private var remoteMetadata: [AssetID: Asset] = [:]
     private let fetchAttachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)?
 
     public init(
@@ -297,25 +298,33 @@ public final class NoteViewModel {
     }
 
     private func show(_ id: NoteID, followingWindow: Bool = false, currentOnly: Bool = false) async {
+        showGeneration += 1
+        let token = showGeneration
         let read: NoteRecord?
         do { read = try await environment.notes.note(id) } catch { return }
-        guard !followingWindow || canFollowWindow, !currentOnly || record?.note.id == id else { return }
+        guard showGeneration == token, !followingWindow || canFollowWindow,
+            !currentOnly || record?.note.id == id
+        else { return }
         guard let read else {
             // Purged: gone everywhere.
             if case .note = mode, !isClosed { isDeletedElsewhere = true }
             clearNote()
             return
         }
+        let liveIDs = Set(read.liveSegments.compactMap(\.assetID))
+        var found: [AssetID: Asset] = [:]
+        for assetID in liveIDs {
+            let asset = try? await environment.notes.asset(assetID)
+            guard showGeneration == token else { return }
+            found[assetID] = asset
+        }
+        guard !followingWindow || canFollowWindow, !currentOnly || record?.note.id == id else { return }
         if case .note = mode {
             isDeletedElsewhere = read.note.deletedAt != nil && !isClosed
         }
-        var found: [AssetID: Asset] = [:]
-        for assetID in read.liveSegments.compactMap(\.assetID) {
-            if let asset = try? await environment.notes.asset(assetID) {
-                found[assetID] = asset
-            }
-        }
-        guard !followingWindow || canFollowWindow, !currentOnly || record?.note.id == id else { return }
+        if metadataNote != id { remoteMetadata = [:] }
+        remoteMetadata = remoteMetadata.filter { liveIDs.contains($0.key) }
+        for assetID in liveIDs where found[assetID] == nil { found[assetID] = remoteMetadata[assetID] }
         assets = found
         record = read
         items = SegmentPresenter.items(
@@ -324,21 +333,19 @@ public final class NoteViewModel {
         requestMetadata(for: read)
     }
 
-    private func requestMetadata(for note: NoteRecord) {
+    private func requestMetadata(for note: NoteRecord, excluding attempted: Set<AssetID> = []) {
         guard let fetchAttachmentMetadata else { return }
         let id = note.note.id
         if metadataNote != id {
             metadataTask?.cancel()
             metadataTask = nil
-            requestedMetadata.removeAll()
             metadataNote = id
         }
         guard metadataTask == nil else { return }
-        let missing = note.liveSegments.compactMap(\.assetID).filter {
-            assets[$0] == nil && !requestedMetadata.contains($0)
+        let missing = Set(note.liveSegments.compactMap(\.assetID)).filter {
+            assets[$0] == nil && !attempted.contains($0)
         }
         guard !missing.isEmpty else { return }
-        requestedMetadata.formUnion(missing)
         metadataTask = Task { [weak self] in
             var found: [Asset] = []
             for asset in missing {
@@ -349,20 +356,25 @@ public final class NoteViewModel {
             self.metadataTask = nil
             let currentIDs = Set(current.liveSegments.compactMap(\.assetID))
             for asset in found where currentIDs.contains(asset.id) && self.assets[asset.id] == nil {
+                self.remoteMetadata[asset.id] = asset
                 self.assets[asset.id] = asset
             }
             self.items = SegmentPresenter.items(
                 for: current, assets: self.assets, thisDevice: self.context.thisDevice, speech: self.speech,
                 excluding: self.typedCapture.map(SegmentID.init))
-            self.requestMetadata(for: current)
+            // Pick up attachments that appeared during this lookup. A later refresh
+            // can retry failures without spinning while CloudKit is offline.
+            self.requestMetadata(for: current, excluding: attempted.union(missing))
         }
     }
 
     private func clearNote() {
+        showGeneration += 1
         metadataTask?.cancel()
         metadataTask = nil
         metadataNote = nil
-        requestedMetadata.removeAll()
+        remoteMetadata = [:]
+        assets = [:]
         record = nil
         items = []
     }

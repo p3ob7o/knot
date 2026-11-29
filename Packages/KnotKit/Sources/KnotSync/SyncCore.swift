@@ -25,7 +25,6 @@ actor SyncCore: SyncEngine {
     private var unendedGeneration: SyncGeneration?
     private var operation: Task<KnotError?, Never>?
     var recentOversize: KnotError?
-    var oversizedOpaque: [SyncOpaqueKey: Int64] = [:]
 
     init(
         repository: SyncRepository, transport: any SyncTransport, clock: any WallClock,
@@ -113,7 +112,6 @@ actor SyncCore: SyncEngine {
         fenceChange = nil
         pauseWork = nil
         generation = nil
-        oversizedOpaque = [:]
         recentOversize = nil
         updates.publish(.off)
 
@@ -504,7 +502,6 @@ actor SyncCore: SyncEngine {
             do {
                 let next = try await change()
                 if self.run == id {
-                    if self.generation != next { self.oversizedOpaque = [:] }
                     self.generation = next
                     self.fenceChange = nil
                 }
@@ -531,6 +528,12 @@ actor SyncCore: SyncEngine {
             let revision = questionRevision
             let diagnostics = try await repository.diagnostics()
             let question = try await repository.question()
+            let oversizedOpaque =
+                if diagnostics.recordTooLarge > 0 {
+                    try await repository.hasOversizeOpaqueRecords()
+                } else {
+                    false
+                }
             guard run == id else { return nil }
             guard revision == questionRevision else { continue }
             if let question {
@@ -539,7 +542,7 @@ actor SyncCore: SyncEngine {
                 updates.publish(.waiting(until: failure.context.retryAt))
             } else if let failure, failure.code != KnotError.cancelled.code {
                 updates.publish(.failed(failure.code))
-            } else if !oversizedOpaque.isEmpty {
+            } else if oversizedOpaque {
                 updates.publish(.paused(.recordTooLarge(count: diagnostics.recordTooLarge)))
             } else if diagnostics.recordTooLarge > 0 {
                 updates.publish(.failed(KnotError.syncLimitExceeded.code))
