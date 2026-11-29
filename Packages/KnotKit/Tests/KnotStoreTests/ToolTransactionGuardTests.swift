@@ -43,6 +43,7 @@ import Testing
         let daily = try tool.database.makeDailyCopy()
         var existingWatcher = tool.settings.changes().makeAsyncIterator()
         #expect(await existingWatcher.next() != nil)
+        let buffered = tool.settings.changes()
         _ = try await tool.notes.storeMetadata()
 
         if injected {
@@ -51,6 +52,8 @@ import Testing
             defaults.set(false, forKey: key)
         }
         try await expectNoteTransactionsRefused(.accessOff, by: tool.notes, capture: capture, app: app)
+        var bufferedWatcher = buffered.makeAsyncIterator()
+        #expect(await bufferedWatcher.next() == nil)
         await expectFailure(.accessOff) { try await tool.settings.load() }
         await expectFailure(.accessOff) { try await tool.settings.save(.defaults) }
         var refusedWatcher = tool.settings.changes().makeAsyncIterator()
@@ -155,13 +158,13 @@ import Testing
         #expect(try await captureCount(app) == 0)
     }
 
-    @Test func settingsRevokesAccessBeforeCommitAndGrantsItAfterCommit() async throws {
+    @Test func settingsOrdersGrantsAndRevocationsAcrossWriters() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let suite = folders.settingsSuite()
         let key = SettingKey.commandLineAccess.rawValue
         let defaults = try #require(UserDefaults(suiteName: suite))
-        defaults.set(true, forKey: key)
+        defaults.set(false, forKey: key)
         let accessAtCommit = Mutex<[Bool]>([])
         let hooks = StoreHooks(statements: { sql in
             if sql == "COMMIT TRANSACTION" {
@@ -174,20 +177,36 @@ import Testing
             locations: .testing(root: folders.make()), role: .app, settingsSuite: suite,
             hooks: hooks)
         defer { try? app.database.close() }
-        let tool = try OpenedStore.open(locations: app.database.locations, role: .tool, settingsSuite: suite)
-        defer { try? tool.database.close() }
+        let other = try OpenedStore.open(
+            locations: app.database.locations, role: .app, settingsSuite: suite, hooks: hooks)
+        defer { try? other.database.close() }
         accessAtCommit.withLock { $0.removeAll() }
-        let capture = makeCapture(in: app.database)
 
-        // SQLite traces COMMIT before execution, while the app still holds the write lock.
-        try await app.settings.save(.defaults)
-        #expect(accessAtCommit.withLock { $0 } == [false])
-        await expectFailure(.accessOff) { try await tool.notes.record(capture) }
         var enabled = Settings.defaults
         enabled.commandLineAccess = true
-        try await app.settings.save(enabled)
-        #expect(accessAtCommit.withLock { $0 } == [false, false])
-        _ = try await tool.notes.record(capture)
+        let granted = enabled
+        let gate = Gate()
+        try await app.database.pool.writeWithoutTransaction { db in
+            db.afterNextTransaction { _ in gate.stop() }
+        }
+        // Pause the granting handle after SQLite unlocks, ahead of its settings callback.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await app.settings.save(granted) }
+            do {
+                defer { gate.release() }
+                try #require(await gate.untilReached())
+                #expect(accessAtCommit.withLock { $0 } == [true])
+                try await other.settings.save(.defaults)
+                #expect(!defaults.bool(forKey: key))
+            }
+            try await group.waitForAll()
+        }
+        // SQLite traces COMMIT before execution, while each writer still holds the lock.
+        #expect(accessAtCommit.withLock { $0 } == [true, false])
+        #expect(!defaults.bool(forKey: key))
+        await expectFailure(.accessOff) {
+            try OpenedStore.open(locations: app.database.locations, role: .tool, settingsSuite: suite)
+        }
     }
 
     @Test func appIgnoresToolAccessWithoutReadingTheSchemaVersion() async throws {

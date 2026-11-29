@@ -114,10 +114,24 @@ public final class StoreSettings: SettingsStore {
             continuation.finish()
             return stream
         }
-        continuation.onTermination = { [weak self] _ in
-            _ = self?.view.current.withLock { $0.watchers.removeValue(forKey: key) }
+        continuation.onTermination = { [weak view] _ in
+            _ = view?.current.withLock { $0.watchers.removeValue(forKey: key) }
         }
-        return stream
+        guard database.role == .tool else { return stream }
+        return AsyncStream(
+            unfolding: { [database] in
+                guard (try? await database.checkToolAccess()) != nil else {
+                    continuation.finish()
+                    return nil
+                }
+                var iterator = stream.makeAsyncIterator()
+                guard let value = await iterator.next(), (try? await database.checkToolAccess()) != nil else {
+                    continuation.finish()
+                    return nil
+                }
+                return value
+            },
+            onCancel: { continuation.finish() })
     }
 
     /// Writes the synced settings, and this device's when given, in one transaction, and
@@ -128,11 +142,11 @@ public final class StoreSettings: SettingsStore {
             try await database.pool.write { [self] db in
                 try database.checkToolTransaction(db)
                 try synced.write(in: db)
-                if let device, !device.commandLineAccess {
-                    // A waiting tool can acquire SQLite's writer lock as soon as we commit.
-                    // Publish revocation before that point, even if the commit later fails.
+                if let device {
+                    // Order consent writes across handles while SQLite still holds the writer
+                    // lock. Defaults are independent of a later SQLite commit failure.
                     guard let defaults = UserDefaults(suiteName: suiteName) else { throw KnotError.unexpected }
-                    defaults.set(false, forKey: SettingKey.commandLineAccess.rawValue)
+                    defaults.set(device.commandLineAccess, forKey: SettingKey.commandLineAccess.rawValue)
                 }
                 db.afterNextTransaction { _ in
                     if let device { Self.writeDevice(device, suiteName: suiteName) }
@@ -230,7 +244,6 @@ public final class StoreSettings: SettingsStore {
             defaults.removeObject(forKey: SettingKey.hotkey.rawValue)
         }
         defaults.set(settings.launchAtLogin, forKey: SettingKey.launchAtLogin.rawValue)
-        if settings.commandLineAccess { defaults.set(true, forKey: SettingKey.commandLineAccess.rawValue) }
     }
 
     private static func merge(_ synced: Synced, device: Settings) -> Settings {
