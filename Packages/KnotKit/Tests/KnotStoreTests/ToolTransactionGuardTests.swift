@@ -58,7 +58,8 @@ import Testing
         await expectFailure(.accessOff) { try await tool.settings.save(.defaults) }
         var refusedWatcher = tool.settings.changes().makeAsyncIterator()
         #expect(await refusedWatcher.next() == nil)
-        tool.database.syncSettings.publish(StoreSettings.Synced(.defaults))
+        let notifications = tool.database.syncSettings
+        notifications.publish(StoreSettings.Synced(.defaults), order: notifications.nextPublication())
         #expect(await existingWatcher.next() == nil)
         await expectFailure(.accessOff) { try await tool.assets.find(assetID, kind: .audio) }
         await expectFailure(.accessOff) { try await tool.assets.verify(assetID, kind: .audio, sha256: file.sha256) }
@@ -286,6 +287,56 @@ import Testing
             #expect(try await app.settings.load() == saved)
             #expect(await updates.next() == saved)
         }
+    }
+
+    @Test func failedSettingsSnapshotReportsErrorAndPublishesCommittedSettings() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let app = try openStore(in: folders.make())
+        defer { try? app.close() }
+        let suite = folders.settingsSuite()
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let access = Mutex(true)
+        let tool = try OpenedStore.open(
+            locations: app.locations, role: .tool, settingsSuite: suite,
+            toolAccessCheck: { access.withLock { $0 } })
+        defer { try? tool.database.close() }
+        let appSettings = try StoreSettings(database: app, suiteName: suite)
+        let initial = try await appSettings.load()
+        let changes = Mutex<[Bool]>([])
+        let observer = tool.database.syncSettings.observe { settings in
+            changes.withLock { $0.append(settings.cleanupEnabled) }
+        }
+        defer { tool.database.syncSettings.remove(observer) }
+        try await tool.database.pool.writeWithoutTransaction { db in
+            db.afterNextTransaction { _ in access.withLock { $0 = false } }
+        }
+        var enabled = initial
+        enabled.commandLineAccess = true
+        enabled.cleanupEnabled.toggle()
+
+        await expectFailure(.accessOff) { try await tool.settings.save(enabled) }
+        #expect(!defaults.bool(forKey: SettingKey.commandLineAccess.rawValue))
+        #expect(try await appSettings.load().cleanupEnabled == enabled.cleanupEnabled)
+        #expect(changes.withLock { $0 } == [enabled.cleanupEnabled])
+    }
+
+    @Test func settingsNotificationsKeepWriterOrder() {
+        let notifications = SyncedSettingsChanges()
+        let received = Mutex<[Bool]>([])
+        let observer = notifications.observe { settings in
+            received.withLock { $0.append(settings.cleanupEnabled) }
+        }
+        defer { notifications.remove(observer) }
+        let first = notifications.nextPublication()
+        let second = notifications.nextPublication()
+        var settings = Settings.defaults
+        settings.cleanupEnabled = true
+        notifications.publish(StoreSettings.Synced(settings), order: second)
+        #expect(received.withLock { $0.isEmpty })
+        settings.cleanupEnabled = false
+        notifications.publish(StoreSettings.Synced(settings), order: first)
+        #expect(received.withLock { $0 } == [false, true])
     }
 
     private final class RefuseCommit: TransactionObserver {

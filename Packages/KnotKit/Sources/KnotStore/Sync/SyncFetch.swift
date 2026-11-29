@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import KnotCore
+import Synchronization
 
 extension SyncRepository {
     /// Reuses durable staging after interruption. When the adapter starts a fresh full
@@ -33,7 +34,8 @@ extension SyncRepository {
         opaqueRecords: [SyncFetchedOpaqueRecord] = [], opaqueDeletions: [SyncOpaqueDeletion] = [], fetch: UUID,
         generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
-        try await write { tx, control in
+        let settingsPublication = Mutex<(settings: StoreSettings.Synced, order: Int)?>(nil)
+        let changed = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.fetchID == fetch.uuidString, control.question == nil,
                 let zone = try control.activeZone(), let partition = control.partition
@@ -61,11 +63,18 @@ extension SyncRepository {
                 if merge.settingsChanged {
                     let synced = try StoreSettings.synced(in: tx.db)
                     let updates = tx.store.syncSettings
-                    tx.db.afterNextTransaction { _ in updates.publish(synced) }
+                    tx.db.afterNextTransaction { _ in
+                        let order = updates.nextPublication()
+                        settingsPublication.withLock { $0 = (synced, order) }
+                    }
                 }
                 return try merge.finish()
             }
         }
+        if let publication = settingsPublication.withLock({ $0 }) {
+            notes.database.syncSettings.publish(publication.settings, order: publication.order)
+        }
+        return changed
     }
 
     /// A partial fetch cannot delete or orphan anything. The next successful fetch can
