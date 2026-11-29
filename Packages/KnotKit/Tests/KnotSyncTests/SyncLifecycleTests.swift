@@ -1,7 +1,9 @@
+import Dispatch
+import Foundation
 import KnotCore
-import KnotStore
 import Testing
 
+@testable import KnotStore
 @testable import KnotSync
 
 @Suite struct SyncLifecycleTests {
@@ -77,6 +79,87 @@ import Testing
         var status = engine.statusUpdates().makeAsyncIterator()
         #expect(await status.next() == .off)
         #expect(await engine.generation == nil)
+    }
+
+    @Test func accountEventDuringBlockedRebindStopsThePendingSend() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        _ = try await replica.capture("Pending while the account event arrives")
+        let generation = try await replica.fence()
+        let (writerEntered, continuation) = AsyncStream<Void>.makeStream()
+        let releaseWriter = DispatchSemaphore(value: 0)
+        let writer = Task {
+            try await replica.notes.write { _ in
+                continuation.yield()
+                _ = releaseWriter.wait(timeout: .now() + .seconds(10))
+                return .commit(())
+            }
+        }
+        var entered = writerEntered.makeAsyncIterator()
+        await entered.next()
+        let sync = Task { try await replica.core.syncNow() }
+        while await replica.core.fenceChange == nil { await Task.yield() }
+        let pause = Task { try await replica.core.pause(.accountChanged, generation: generation) }
+        while await replica.core.pauseWork == nil { await Task.yield() }
+        // The transport still reports the old account when the event arrives.
+        releaseWriter.signal()
+        try await writer.value
+        try await sync.value
+        try await pause.value
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(await replica.transport.operations() == [.fetch(inventory: true)])
+        #expect(try await replica.store.sync.diagnostics().pending == 2)
+    }
+
+    @Test func startupDefersAccountEventsAndIgnoresEarlyConsent() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        try await replica.store.sync.setQuestion(.restoredStore, generation: replica.fence())
+        await replica.core.stop()
+        let gate = LifecycleGate()
+        await replica.transport.onNextDestination { await gate.hold() }
+        let start = Task { await replica.core.start() }
+        await gate.reached()
+        let fence = try await replica.fence()
+        await replica.core.answer(.restoredStore, .upload)
+        #expect(try await replica.store.sync.question() == .restoredStore)
+        try await replica.core.pause(.accountChanged, generation: fence)
+        let next = SyncDestination(account: "synthetic-startup-account", environment: .development)
+        await replica.transport.changeDestination(next)
+        await gate.release()
+        await start.value
+        _ = await replica.core.pauseWork?.task.value
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(try await replica.fence() != fence)
+        await replica.core.stop()
+        #expect(await replica.status() == .off)
+    }
+
+    @Test func stopRetriesTransientFailureBeforeReturning() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let fault = StartupFault()
+        let engine = SyncCore(
+            repository: replica.store.sync, transport: replica.transport, clock: replica.clock,
+            endRun: { (generation) throws(KnotError) in
+                if await fault.take() { throw .syncTransient }
+                try await replica.store.sync.stop(generation)
+            })
+        await engine.start()
+        try await engine.syncNow()
+        let fence = try #require(await engine.generation)
+        await engine.stop()
+        do {
+            try await replica.store.sync.saveEngineState(Data([5]), generation: fence)
+            Issue.record("The stopped generation accepted a checkpoint.")
+        } catch {
+            #expect(error.code == KnotError.cancelled.code)
+        }
     }
 }
 

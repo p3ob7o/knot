@@ -253,6 +253,59 @@ import Testing
         #expect(try await b.notes.stream(after: nil, limit: 10).notes.count == 2)
     }
 
+    @Test func consentAfterLongAbsenceUploadsTheRetainedInventoryAcrossRestart() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let install = FakeInstallIdentity()
+        let replica = try sim.replica(0, install: install)
+        let destination = ReplicaSimulation.development
+        let first = try await replica.capture("First retained note")
+        let second = try await replica.capture("Second retained note")
+        let opaque = WireRecord(
+            address: WireAddress(zone: .stream, kind: "Future", name: "retained-record"),
+            fields: ["value": .data(Data([1, 2, 3]))])
+        await sim.cloud.insert(opaque, in: destination)
+        try await replica.sync()
+        let notes = [first, second].map { WireAddress(.note, $0.noteID.description) }
+        let segments = [first, second].flatMap { $0.segmentIDs.map { WireAddress(.segment, $0.description) } }
+        await sim.cloud.advance(days: 31)
+        replica.clock.advance(by: 31 * 86_400)
+        await sim.cloud.purge(notes + segments + [opaque.address], in: destination, keepHistory: false)
+        try await replica.sync()
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(await replica.status() == .paused(question))
+        await replica.core.answer(question, .upload)
+        await replica.core.stop()
+        try replica.store.database.close()
+
+        let reopened = try sim.replica(0, install: install)
+        reopened.clock.advance(by: 31 * 86_400)
+        try await reopened.sync()
+        #expect(await reopened.transport.operations() == [.fetch(inventory: false), .send(4), .send(1)])
+        let records = await sim.cloud.records(in: destination)
+        #expect((notes + segments).allSatisfy { records[$0] != nil })
+        #expect(records[opaque.address]?.record.fields == opaque.fields)
+        #expect(try await reopened.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func operationUnknownItemFetchesFullInventoryBeforeRetrying() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        let receipt = try await replica.capture("Queued before an operation-level rejection")
+        let before = await replica.transport.operations().count
+        await replica.transport.failNextSend(.syncUnknownItem)
+        try await replica.sync()
+        #expect(
+            Array(await replica.transport.operations().dropFirst(before)) == [
+                .fetch(inventory: false), .send(2), .fetch(inventory: true), .send(2),
+            ])
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
+        let records = await sim.cloud.records(in: ReplicaSimulation.development)
+        #expect(records[WireAddress(.note, receipt.noteID.description)] != nil)
+    }
+
     @Test func committedCancelledSendFetchesBeforeRetrying() async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
@@ -399,6 +452,77 @@ import Testing
         try await replica.sync()
         #expect(await replica.status() == .paused(.accountChanged))
         #expect(try await replica.store.sync.diagnostics().pending == 2)
+    }
+
+    @Test(arguments: [SyncQuestion.accountChanged, .environmentChanged])
+    func accountEventBindsBeforeFirstConsent(question: SyncQuestion) async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        let receipt = try await replica.capture("Pending before a destination change")
+        try await replica.store.sync.setQuestion(.largeDelete(notes: 2, ofTotal: 2), generation: replica.fence())
+        let next =
+            question == .environmentChanged
+            ? ReplicaSimulation.production : SyncDestination(account: "synthetic-new", environment: .development)
+        await replica.transport.changeDestination(next)
+        try await replica.core.pause(question, generation: replica.fence())
+        #expect(await replica.status() == .paused(question))
+        await replica.core.answer(question, .upload)
+        try await replica.sync()
+        let remote = await sim.cloud.records(in: next)
+        #expect(remote[WireAddress(.note, receipt.noteID.description)] != nil)
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func signingBackIntoTheSameAccountAcceptsFirstConsent() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        let receipt = try await replica.capture("Pending before sign-out")
+        await replica.transport.changeDestination(nil)
+        try await replica.core.pause(.signedOut, generation: replica.fence())
+        #expect(await replica.status() == .paused(.signedOut))
+        await replica.transport.changeDestination(ReplicaSimulation.development)
+        await replica.core.answer(.signedOut, .upload)
+        try await replica.sync()
+        let remote = await sim.cloud.records(in: ReplicaSimulation.development)
+        #expect(remote[WireAddress(.note, receipt.noteID.description)] != nil)
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func oversizedOpaqueRecordDoesNotBlockItsSibling() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let destination = ReplicaSimulation.development
+        let large = WireRecord(
+            address: WireAddress(zone: .stream, kind: "Future", name: "a"), fields: ["value": .data(Data([1]))])
+        let legal = WireRecord(
+            address: WireAddress(zone: .stream, kind: "Future", name: "b"), fields: ["value": .data(Data([2]))])
+        await sim.cloud.insert(large, in: destination)
+        await sim.cloud.insert(legal, in: destination)
+        try await replica.sync()
+        await sim.cloud.removeStream(destination, reason: .deleted)
+        _ = await sim.cloud.create(destination)
+        try await replica.sync()
+        await replica.core.answer(.zoneRemoved(.deleted), .upload)
+        await replica.transport.rejectOversized(large.address)
+        let before = await replica.transport.operations().count
+        try await replica.sync()
+        #expect(
+            Array(await replica.transport.operations().dropFirst(before)) == [
+                .fetch(inventory: true), .send(2), .send(1), .send(1),
+            ])
+        let records = await sim.cloud.records(in: destination)
+        #expect(records[large.address] == nil)
+        #expect(records[legal.address]?.record.fields == legal.fields)
+        #expect(await replica.status() == .paused(.recordTooLarge(count: 1)))
+        #expect(try await replica.store.sync.diagnostics().pending == 1)
+        let after = await replica.transport.operations().count
+        try await replica.sync()
+        #expect(Array(await replica.transport.operations().dropFirst(after)) == [.fetch(inventory: false)])
     }
 
     @Test func aPartialLimitRetriesTheRejectedRecordBeforeIsolation() async throws {

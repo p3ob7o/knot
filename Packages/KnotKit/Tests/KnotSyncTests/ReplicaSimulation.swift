@@ -176,6 +176,7 @@ struct ReplicaSimulation {
 
             let cursor = try await replica.notes.cursor()
             let prior = try await replica.store.sync.diagnostics()
+            #expect(prior.pending == 0)
             let delivered = await replica.transport.deletionsDelivered
             await replica.transport.replayNextFetch()
             try await replica.sync()

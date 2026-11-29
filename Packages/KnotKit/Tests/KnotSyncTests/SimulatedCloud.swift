@@ -204,6 +204,8 @@ actor SimulatedTransport: SyncTransport {
     private var sendHook: (@Sendable () async throws(KnotError) -> Void)?
     private var log: [Operation] = []
     private var maxBatch: Int?
+    private var oversized: Set<WireAddress> = []
+    private var destinationHook: (@Sendable () async -> Void)?
     private var replay = false
     private var replayed: [WireSave] = []
     private var ordered: [WireSave] = []
@@ -227,12 +229,21 @@ actor SimulatedTransport: SyncTransport {
     func afterNextFetchBatch(_ hook: @escaping @Sendable () async throws(KnotError) -> Void) { fetchHook = hook }
     func afterNextSend(_ hook: @escaping @Sendable () async throws(KnotError) -> Void) { sendHook = hook }
     func limitBatch(to max: Int?) { maxBatch = max }
+    func rejectOversized(_ address: WireAddress) { oversized.insert(address) }
+    func onNextDestination(_ hook: @escaping @Sendable () async -> Void) { destinationHook = hook }
     func replayNextFetch() { replay = true }
     func replay(_ record: WireSave) { replayed.append(record) }
     func deliverNextFetch(inOrder records: [WireSave]) { ordered = records }
     func operations() -> [Operation] { log }
 
-    func destination() -> SyncDestination? { current }
+    func destination() async -> SyncDestination? {
+        let snapshot = current
+        if let hook = destinationHook {
+            destinationHook = nil
+            await hook()
+        }
+        return snapshot
+    }
 
     func observeStream(in destination: SyncDestination) async throws(KnotError) -> StreamObservation {
         try check(destination)
@@ -286,6 +297,7 @@ actor SimulatedTransport: SyncTransport {
             throw sendFailure
         }
         if let maxBatch, changes.count > maxBatch { throw .syncLimitExceeded }
+        if changes.contains(where: { oversized.contains($0.address) }) { throw .syncLimitExceeded }
         if let lossOnSend {
             self.lossOnSend = nil
             await cloud.removeStream(scope.destination, reason: lossOnSend)

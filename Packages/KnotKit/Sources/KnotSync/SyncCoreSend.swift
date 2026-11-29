@@ -78,6 +78,8 @@ extension SyncCore {
         }
         do throws(KnotError) {
             try await sendOpaque(in: scope, send: send, generation: generation)
+        } catch  where error.code == KnotError.syncUnknownItem.code {
+            return .unknownItem
         } catch  where error.code == KnotError.syncServerRecordChanged.code {
             // A previously used account can already have this record even when
             // the retained local payload has no system fields for that account.
@@ -89,13 +91,23 @@ extension SyncCore {
     private func sendOpaque(in scope: StreamScope, send: UUID, generation: SyncGeneration) async throws(KnotError) {
         let byteBudget = 1_500_000
         var cursor: SyncOpaqueKey?
+        var missing = Set(oversizedOpaque.keys)
         while true {
             try checkFence(generation)
             let page = try await repository.pendingOpaqueRecords(send: send, generation: generation, after: cursor)
-            guard let last = page.last else { return }
+            try checkFence(generation)
+            guard let last = page.last else {
+                for key in missing { oversizedOpaque.removeValue(forKey: key) }
+                return
+            }
             var batch: [Outgoing] = []
             var bytes = 0
             for record in page where record.key.zoneName == WireZone.stream.rawValue {
+                missing.remove(record.key)
+                if let isolated = oversizedOpaque[record.key] {
+                    if isolated == record.pendingVersion { continue }
+                    oversizedOpaque.removeValue(forKey: record.key)
+                }
                 let outgoing = try Outgoing(record)
                 let size = outgoing.change.fieldBytes
                 if !batch.isEmpty && size > byteBudget - bytes {
@@ -164,8 +176,13 @@ extension SyncCore {
         _ batch: [Outgoing], in scope: StreamScope, send: UUID, generation: SyncGeneration
     ) async throws(KnotError) {
         if batch.count == 1 {
-            guard case .known(let record) = batch[0].source else { throw .syncLimitExceeded }
-            try await repository.isolateOversize(record, generation: generation)
+            try checkFence(generation)
+            switch batch[0].source {
+            case .known(let record):
+                try await repository.isolateOversize(record, generation: generation)
+            case .opaque(let record):
+                oversizedOpaque[record.key] = record.pendingVersion
+            }
             return
         }
         let middle = batch.count / 2

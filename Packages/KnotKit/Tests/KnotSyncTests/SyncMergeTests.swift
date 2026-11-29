@@ -200,6 +200,22 @@ import Testing
         #expect(remote[WireAddress(.note, target.description)] == nil)
         try await sim.converge([a, b])
         try await sim.checkInvariants([a, b], excludingPurged: purged, localOnlyEmptyNotes: [target])
+        let visibleOnA = try await a.notes.stream(after: nil, limit: 100).notes.map(\.note.id)
+        let visibleOnB = try await b.notes.stream(after: nil, limit: 100).notes.map(\.note.id)
+        #expect(visibleOnA == visibleOnB)
+
+        await sim.cloud.advance(days: 31)
+        for replica in [a, b] { replica.clock.advance(by: 31 * 86_400) }
+        // A fresh server modification advances both replicas' tombstone clock.
+        _ = try await a.capture("Keep this note after the final physical purge")
+        try await sim.converge([a, b])
+        for replica in [a, b] { _ = try await replica.notes.purge(before: replica.clock.now()) }
+        try await sim.converge([a, b])
+        #expect(try await b.notes.note(target) == nil)
+        #expect(try await b.notes.note(pair.note) == nil)
+        #expect(try await b.notes.segment(pair.segment) == nil)
+        #expect(try await a.snapshot() == b.snapshot())
+        try await sim.checkInvariants([a, b], excludingPurged: purged)
     }
 
     /// merge-result-must-be-uploaded

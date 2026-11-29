@@ -15,12 +15,15 @@ actor SyncCore: SyncEngine {
     private var ready = false
     private var questionRevision = 0
     private(set) var generation: SyncGeneration?
-    private var fenceChange: Task<SyncGeneration, any Error>?
+    private(set) var fenceChange: Task<SyncGeneration, any Error>?
+    private(set) var pauseWork: (id: UUID, task: Task<KnotError?, Never>)?
     private var startup: Task<Void, Never>?
     private var startupFailure: KnotError?
     var isStarting: Bool { startup != nil }
     private var stopping: (id: UUID, task: Task<Void, Never>)?
+    private var unendedGeneration: SyncGeneration?
     private var operation: Task<KnotError?, Never>?
+    var oversizedOpaque: [SyncOpaqueKey: Int64] = [:]
 
     init(
         repository: SyncRepository, transport: any SyncTransport, clock: any WallClock,
@@ -60,17 +63,18 @@ actor SyncCore: SyncEngine {
     }
 
     private func prepare(_ id: UUID) async {
-        do {
+        do throws(KnotError) {
+            if let previous = unendedGeneration, let failure = await invalidate(previous) { throw failure }
             let fence = try await advanceFence(for: id, change: beginRun)
             if try await repository.question() == .restoredStore, let destination = try await transport.destination() {
-                try check(id, fence)
+                try checkOwnership(id, fence)
                 _ = try await bindAccount(destination, for: id, generation: fence)
             }
             try await publishIdleOrPause(for: id)
             if run == id { ready = true }
         } catch {
             guard run == id else { return }
-            if let generation { try? await endRun(generation) }
+            if let generation { _ = await invalidate(generation) }
             guard run == id else { return }
             updates.publish(.failed(error.code))
             startupFailure = error
@@ -101,20 +105,45 @@ actor SyncCore: SyncEngine {
         operation = nil
         startup = nil
         fenceChange = nil
+        pauseWork = nil
         generation = nil
+        oversizedOpaque = [:]
         updates.publish(.off)
 
-        let task = Task { [endRun] in
+        let task = Task {
             // An account or zone transition may have advanced the store's fence while
             // stop was entering. Invalidate that fence before cancelling transport work.
             await predecessor?.value
             let latest = (try? await pendingFence?.value) ?? previous
-            if let latest { try? await endRun(latest) }
+            if let latest { _ = await self.invalidate(latest) }
             active?.cancel()
             if self.stopping?.id == id { self.stopping = nil }
         }
         stopping = (id, task)
         await task.value
+    }
+
+    private func invalidate(_ generation: SyncGeneration) async -> KnotError? {
+        var failure: KnotError?
+        for _ in 0..<2 {
+            do {
+                try await endRun(generation)
+                failure = nil
+                break
+            } catch {
+                // The repository rejects a generation it has already superseded.
+                if error.code == KnotError.cancelled.code {
+                    failure = nil
+                    break
+                }
+                failure = error
+                guard error.code == KnotError.syncTransient.code || error.code == KnotError.storeBusy.code else {
+                    break
+                }
+            }
+        }
+        unendedGeneration = failure == nil ? nil : generation
+        return failure
     }
 
     func syncNow() async throws(KnotError) {
@@ -126,7 +155,7 @@ actor SyncCore: SyncEngine {
             if let error = await operation.value { throw error }
             return
         }
-        guard let id = run, ready, generation != nil, fenceChange == nil else { return }
+        guard let id = run, ready, generation != nil, fenceChange == nil, pauseWork == nil else { return }
         let task = Task { await self.synchronize(id) }
         operation = task
         let result = await withTaskCancellationHandler {
@@ -139,7 +168,7 @@ actor SyncCore: SyncEngine {
     }
 
     func answer(_ question: SyncQuestion, _ answer: SyncAnswer) async {
-        guard let id = run, let generation, fenceChange == nil else { return }
+        guard let id = run, ready, let generation, fenceChange == nil, pauseWork == nil else { return }
         do {
             guard try await repository.question() == question, run == id, self.generation == generation else { return }
             guard answer == .upload else { return }
@@ -148,11 +177,13 @@ actor SyncCore: SyncEngine {
             var fence = try await bindAccount(destination, for: id, generation: generation)
             // The same question name can be raised again for a different account.
             // Refresh the prompt, but consume consent only against the original fence.
-            guard fence == generation else {
+            try check(id, fence)
+            let persisted = try await repository.question()
+            guard fence == generation || (question == .signedOut && persisted == .signedOut) else {
                 try await publishIdleOrPause(for: id, repeatQuestion: true)
                 return
             }
-            guard try await repository.question() == question else { return }
+            guard persisted == question else { return }
             if case .zoneRemoved = question {
                 let observation = try await transport.observeStream(in: destination)
                 try check(id, fence)
@@ -164,6 +195,11 @@ actor SyncCore: SyncEngine {
                 fence = try await observe(.present(identity), for: id, generation: fence)
             }
             try check(id, fence)
+            if case .largeDelete = question, let checkpoint = try await repository.engineState(generation: fence) {
+                try check(id, fence)
+                try await repository.saveEngineState(SyncCheckpoint.authorize(checkpoint), generation: fence)
+                try check(id, fence)
+            }
             try await repository.answer(question, answer, generation: fence)
             questionRevision += 1
             try await publishIdleOrPause(for: id)
@@ -175,19 +211,57 @@ actor SyncCore: SyncEngine {
 
     /// An event received outside a manual sync still carries the fence of its originating run.
     func pause(_ question: SyncQuestion, generation: SyncGeneration) async throws(KnotError) {
-        guard let id = run, self.generation == generation, fenceChange == nil else { return }
-        let fence: SyncGeneration
-        switch question {
-        case .accountChanged, .environmentChanged, .signedOut:
-            // Fence the old send as soon as the event arrives, even when the
-            // account event precedes the transport's authentication snapshot.
-            fence = try await advanceFence(for: id, change: beginRun)
-        default:
-            fence = generation
+        guard let id = run, self.generation == generation else { return }
+        let previousPause = pauseWork?.task
+        let previousFence = fenceChange
+        let preparing = startup
+        let pauseID = UUID()
+        // Block sends and consent before yielding to the current fence change.
+        let task = Task {
+            await preparing?.value
+            _ = await previousPause?.value
+            _ = await previousFence?.result
+            let result = await self.applyPause(question, for: id)
+            if self.pauseWork?.id == pauseID { self.pauseWork = nil }
+            return result
         }
-        try await repository.setQuestion(question, generation: fence)
-        questionRevision += 1
-        try await publishIdleOrPause(for: id)
+        pauseWork = (pauseID, task)
+        // A startup transport callback may itself be delivering the event.
+        if preparing == nil, let failure = await task.value { throw failure }
+    }
+
+    private func applyPause(_ question: SyncQuestion, for id: UUID) async -> KnotError? {
+        guard run == id, ready, var fence = generation else { return nil }
+        do {
+            switch question {
+            case .accountChanged, .environmentChanged, .signedOut:
+                // Invalidate the old send before reading the authentication snapshot.
+                fence = try await advanceFence(for: id, change: beginRun)
+                if question == .signedOut {
+                    fence = try await bindSignedOut(for: id, generation: fence)
+                } else if let destination = try await transport.destination() {
+                    try checkOwnership(id, fence)
+                    fence = try await bindAccount(destination, for: id, generation: fence)
+                }
+            default:
+                break
+            }
+            try checkOwnership(id, fence)
+            try await repository.setQuestion(question, generation: fence)
+            questionRevision += 1
+            try await publishIdleOrPause(for: id, repeatQuestion: true)
+            return nil
+        } catch {
+            _ = try? await publishIdleOrPause(for: id, failure: error)
+            return error
+        }
+    }
+
+    private func bindSignedOut(for id: UUID, generation: SyncGeneration) async throws(KnotError) -> SyncGeneration {
+        try await advanceFence(for: id) { [repository] () throws(KnotError) in
+            // The store retains the signed environment across sign-out.
+            try await repository.transitionAccount(nil, environment: .development, generation: generation)
+        }
     }
 
     private func synchronize(_ id: UUID) async -> KnotError? {
@@ -203,16 +277,14 @@ actor SyncCore: SyncEngine {
                 let account = try await bindAccount(destination, for: id, generation: initial)
                 try await sync(destination, for: id, generation: account)
             } else {
-                let signedOut = try await advanceFence(for: id) { [repository] () throws(KnotError) in
-                    // The store retains the signed environment across sign-out.
-                    try await repository.transitionAccount(nil, environment: .development, generation: initial)
-                }
+                let signedOut = try await bindSignedOut(for: id, generation: initial)
                 try await repository.setQuestion(.signedOut, generation: signedOut)
             }
             try await publishIdleOrPause(for: id)
             return nil
         } catch {
             guard run == id else { return nil }
+            if error.code == KnotError.cancelled.code, pauseWork != nil { return nil }
             let question = try? await publishIdleOrPause(for: id, failure: error)
             guard run == id else { return nil }
             return question != nil && error.code == KnotError.cancelled.code ? nil : error
@@ -238,12 +310,11 @@ actor SyncCore: SyncEngine {
         let scope = StreamScope(destination: destination, identity: identity)
 
         do throws(KnotError) {
-            if let recovery = try await fetchAndSend(scope, for: id, generation: fence) {
-                // The store requests inventory for an acknowledged record that
-                // disappeared. An opaque collision also needs fresh tokens to
-                // see a record that may predate the incremental checkpoint.
+            if try await fetchAndSend(scope, for: id, generation: fence) != nil {
+                // An operation-level rejection may have no per-record result
+                // to invalidate the checkpoint. Always verify the inventory.
                 if let repeated = try await fetchAndSend(
-                    scope, for: id, generation: fence, forceInventory: recovery == .opaqueConflict)
+                    scope, for: id, generation: fence, forceInventory: true)
                 {
                     throw repeated.error
                 }
@@ -275,15 +346,24 @@ actor SyncCore: SyncEngine {
     private func fetch(
         _ scope: StreamScope, for id: UUID, generation: SyncGeneration, forceInventory: Bool
     ) async throws(KnotError) {
-        let savedState = try await repository.engineState(generation: generation)
-        let stale = try await repository.needsInventory(at: clock.now(), generation: generation)
-        let inventory = forceInventory || savedState == nil || stale
+        let checkpoint = SyncCheckpoint(try await repository.engineState(generation: generation))
+        // Consent satisfies the age check. A store-requested inventory still takes precedence.
+        let ageReference = checkpoint.authorized ? try await repository.diagnostics().lastSyncAt : clock.now()
+        let stale =
+            if let ageReference {
+                try await repository.needsInventory(at: ageReference, generation: generation)
+            } else {
+                false
+            }
+        let inventory = forceInventory || checkpoint.token == nil || stale
         let fetch = try await repository.beginFetch(
             fullInventory: inventory, restartInventory: inventory, generation: generation)
         try check(id, generation)
-        try await transport.fetch(WireFetch(scope: scope, state: inventory ? nil : savedState)) {
+        try await transport.fetch(WireFetch(scope: scope, state: inventory ? nil : checkpoint.token)) {
             (event) throws(KnotError) in
-            try await self.receive(event, fetch: fetch, scope: scope, for: id, generation: generation)
+            try await self.receive(
+                event, fetch: fetch, scope: scope, for: id, generation: generation,
+                authorized: checkpoint.authorized && !inventory)
         }
 
         // Only a successfully completed fetch of this same zone may settle deletions.
@@ -293,10 +373,18 @@ actor SyncCore: SyncEngine {
         _ = try await repository.settleFetch(
             fetch, everyZoneSucceeded: true, opaqueInventoryZones: inventory ? [WireZone.stream.rawValue] : [],
             generation: generation)
+        if checkpoint.authorized, try await repository.question() == nil,
+            let marked = try await repository.engineState(generation: generation),
+            let token = SyncCheckpoint(marked).token
+        {
+            try check(id, generation)
+            try await repository.saveEngineState(token, generation: generation)
+        }
     }
 
     private func receive(
-        _ event: WireFetchEvent, fetch: UUID, scope: StreamScope, for id: UUID, generation: SyncGeneration
+        _ event: WireFetchEvent, fetch: UUID, scope: StreamScope, for id: UUID, generation: SyncGeneration,
+        authorized: Bool
     ) async throws(KnotError) {
         try check(id, generation)
         switch event {
@@ -326,7 +414,8 @@ actor SyncCore: SyncEngine {
                 mapped, deletions: removed, opaqueRecords: opaque, opaqueDeletions: removedOpaque, fetch: fetch,
                 generation: generation)
         case .state(let state):
-            try await repository.saveEngineState(state, generation: generation)
+            try await repository.saveEngineState(
+                authorized ? SyncCheckpoint.authorize(state) : state, generation: generation)
         }
     }
 
@@ -357,15 +446,25 @@ actor SyncCore: SyncEngine {
         for id: UUID, change: @escaping @Sendable () async throws(KnotError) -> SyncGeneration
     ) async throws(KnotError) -> SyncGeneration {
         guard run == id, fenceChange == nil else { throw .cancelled }
-        let task = Task { try await change() }
+        let task = Task {
+            do {
+                let next = try await change()
+                if self.run == id {
+                    if self.generation != next { self.oversizedOpaque = [:] }
+                    self.generation = next
+                    self.fenceChange = nil
+                }
+                return next
+            } catch {
+                if self.run == id { self.fenceChange = nil }
+                throw error
+            }
+        }
         fenceChange = task
         let result = await task.result
         guard run == id else { throw .cancelled }
-        fenceChange = nil
         switch result {
-        case .success(let next):
-            generation = next
-            return next
+        case .success(let next): return next
         case .failure(let error): throw error as? KnotError ?? .unexpected
         }
     }
@@ -386,6 +485,8 @@ actor SyncCore: SyncEngine {
                 updates.publish(.waiting(until: failure.context.retryAt))
             } else if let failure, failure.code != KnotError.cancelled.code {
                 updates.publish(.failed(failure.code))
+            } else if !oversizedOpaque.isEmpty {
+                updates.publish(.paused(.recordTooLarge(count: oversizedOpaque.count + diagnostics.recordTooLarge)))
             } else if diagnostics.recordTooLarge > 0 {
                 updates.publish(.failed(KnotError.syncLimitExceeded.code))
             } else {
@@ -397,11 +498,33 @@ actor SyncCore: SyncEngine {
     }
 
     private func check(_ id: UUID, _ expected: SyncGeneration) throws(KnotError) {
-        guard run == id else { throw .cancelled }
-        try checkFence(expected)
+        try checkOwnership(id, expected)
+        guard pauseWork == nil else { throw .cancelled }
+    }
+
+    private func checkOwnership(_ id: UUID, _ expected: SyncGeneration) throws(KnotError) {
+        guard run == id, !Task.isCancelled, fenceChange == nil, generation == expected else { throw .cancelled }
     }
 
     func checkFence(_ expected: SyncGeneration) throws(KnotError) {
-        guard !Task.isCancelled, fenceChange == nil, generation == expected else { throw .cancelled }
+        guard let run else { throw .cancelled }
+        try check(run, expected)
+    }
+}
+
+/// Store the one-time consent beside the opaque transport checkpoint so a relaunch
+/// can resume the authorized upload. The transport still receives its original bytes.
+private struct SyncCheckpoint {
+    private static let authorization = Data("Knot.Consent.679f20b4-1837-4a8e-9716-265aa2e5e784\u{0}".utf8)
+    let token: Data?
+    let authorized: Bool
+
+    init(_ state: Data?) {
+        authorized = state?.starts(with: Self.authorization) == true
+        token = authorized ? state.map { Data($0.dropFirst(Self.authorization.count)) } : state
+    }
+
+    static func authorize(_ state: Data) -> Data {
+        SyncCheckpoint(state).authorized ? state : authorization + state
     }
 }
