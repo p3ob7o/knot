@@ -85,18 +85,25 @@ extension SyncRepository {
             return try tx.store.syncTriggers.duringApply {
                 var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
                 let state = try control.state()
-                if control.inventory, let newest: Double = state?["newest_server_date"] {
-                    try merge.holdMissingInventory(at: Date(stored: newest))
+                if control.inventory {
+                    let newest: Double? = try (state?["newest_server_date"] as Double?) ?? merge.newestRecordDate()
+                    if let newest { try merge.holdMissingInventory(at: Date(stored: newest)) }
+                    try merge.holdMissingOpaqueRecords(in: opaqueInventoryZones, newest: newest)
                 }
-                try merge.applyHeldOpaqueDeletions()
-                if control.inventory { try merge.deleteMissingOpaqueRecords(in: opaqueInventoryZones) }
                 let counts = try merge.deletionCounts()
                 if counts.deleted > 1, Double(counts.deleted) > Double(counts.total) * largeDeleteShare {
+                    if control.inventory {
+                        try tx.db.execute(
+                            sql: """
+                                UPDATE sync_state SET requires_inventory = 0 WHERE account_digest = ? AND environment = ?
+                                """, arguments: partition)
+                    }
                     try control.setQuestion(.largeDelete(notes: counts.deleted, ofTotal: counts.total))
                     return []
                 }
 
                 try merge.applyHeldDeletions()
+                try merge.applyHeldOpaqueDeletions()
                 try merge.settleOrphans()
                 try control.clearFetch()
                 let requiresInventory = !control.inventory && (state?["requires_inventory"] as Bool?) == true
@@ -154,6 +161,15 @@ struct SyncMerge {
                     soft_record = CASE WHEN excluded.server_date >= server_date
                         THEN excluded.soft_record ELSE soft_record END
                 """, arguments: [fetchID, type, id, date.stored, serverDate.stored, hard, softRecord])
+    }
+
+    func newestRecordDate() throws -> Double? {
+        try Double.fetchOne(
+            db,
+            sql: """
+                SELECT MAX(server_modified_at) FROM sync_record
+                WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                """, arguments: zone)
     }
 
     func holdMissingInventory(at date: Date) throws {
@@ -239,6 +255,8 @@ struct SyncMerge {
             arguments: [fetchID, Self.opaqueDeletionKind])
         var relocate: [(NoteID, Date, Bool)] = []
         var purgedSegmentParents: Set<NoteID> = []
+        var purgedSegments: [SegmentID] = []
+        var purgedKeys: Set<SyncRecordKey> = []
         for row in rows {
             guard let kind = SyncRecordKind(rawValue: row["record_type"]) else { throw KnotError.storeDamaged }
             let key = SyncRecordKey(kind, row["record_id"])
@@ -273,7 +291,9 @@ struct SyncMerge {
                     relocate.append((note.id, note.deletedAt ?? date, hard))
                 }
             case .segment:
-                if var segment = try tx.segment(Stored.id(key.id)), !segment.state.isCapturing {
+                let id: SegmentID = try Stored.id(key.id)
+                if hard { purgedSegments.append(id) }
+                if var segment = try tx.segment(id), !segment.state.isCapturing {
                     if segment.deletedAt == nil || date < (segment.deletedAt ?? date) {
                         segment.deletedAt = date
                         try tx.put(segment)
@@ -293,7 +313,7 @@ struct SyncMerge {
                 try tx.storeEvidence(key, zone: zone, serverDate: serverDate)
                 if kind == .note || kind == .segment {
                     try tx.dequeue(key)
-                    queued.remove(key)
+                    purgedKeys.insert(key)
                 }
             } else if let softRecord {
                 try storeEvidence(softRecord, key: key, digest: softRecord.value.digest())
@@ -304,12 +324,29 @@ struct SyncMerge {
         }
         // Make every deletion visible to the resolver before following a successor chain.
         for (id, date, hard) in relocate {
-            for segment in try tx.segments(inNote: id) where segment.conflictOf == nil && segment.deletedAt == nil {
+            for segment in try tx.segments(inNote: id) where segment.deletedAt == nil {
                 let pending = hard ? try isUnsentCapture(SyncRecordKey(.segment, segment.id.description)) : false
+                if segment.conflictOf != nil {
+                    if pending, let copy = try tx.segment(segment.id), copy.noteID == id {
+                        try preservePurgedConflictCopy(copy, needsSuccessor: true)
+                    }
+                    continue
+                }
                 let preserve = segment.state.isCapturing || pending
                 guard preserve || (!hard && segment.startedAt > date) else { continue }
                 if let target = try destination(for: segment, settleMissing: true, forceSuccessor: preserve) {
                     try move(segment, to: target)
+                }
+            }
+        }
+        // A segment can be purged even when its parent is still live.
+        for id in purgedSegments {
+            for copyID in try conflictCopies(of: id) {
+                if let copy = try tx.segment(Stored.id(copyID)), copy.deletedAt == nil,
+                    try isUnsentCapture(SyncRecordKey(.segment, copyID))
+                {
+                    let parentDeleted = try tx.note(copy.noteID)?.deletedAt != nil
+                    try preservePurgedConflictCopy(copy, needsSuccessor: parentDeleted)
                 }
             }
         }
@@ -320,6 +357,19 @@ struct SyncMerge {
             guard try tx.evidence(key, zone: zone) == nil else { continue }
             try tx.dequeue(key)
             queued.remove(key)
+        }
+        queued.subtract(purgedKeys)
+    }
+
+    private mutating func preservePurgedConflictCopy(_ copy: Segment, needsSuccessor: Bool) throws {
+        var standalone = copy
+        standalone.conflictOf = nil
+        if needsSuccessor, let target = try destination(for: standalone, settleMissing: true, forceSuccessor: true) {
+            try move(standalone, to: target)
+        } else {
+            try tx.put(standalone)
+            touched.insert(standalone.noteID)
+            queued.insert(SyncRecordKey(.segment, standalone.id.description))
         }
     }
 

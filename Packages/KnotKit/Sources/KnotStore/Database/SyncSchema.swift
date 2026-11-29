@@ -45,6 +45,17 @@ extension StoreSchema {
                     PRIMARY KEY (account_digest, environment, zone_identity, zone_name, record_type, record_id),
                     FOREIGN KEY (account_digest, environment) REFERENCES sync_state (account_digest, environment)
                 ) WITHOUT ROWID;
+                CREATE TABLE sync_opaque_tombstone (
+                    account_digest TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    zone_identity TEXT NOT NULL,
+                    zone_name TEXT NOT NULL,
+                    record_type TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    deleted_at REAL NOT NULL,
+                    PRIMARY KEY (account_digest, environment, zone_identity, zone_name, record_type, record_id),
+                    FOREIGN KEY (account_digest, environment) REFERENCES sync_state (account_digest, environment)
+                ) WITHOUT ROWID;
                 CREATE TRIGGER sync_opaque_dequeue AFTER DELETE ON sync_opaque_record BEGIN
                     DELETE FROM change_log WHERE record_type = 'opaque' AND record_id = OLD.queue_id;
                 END;

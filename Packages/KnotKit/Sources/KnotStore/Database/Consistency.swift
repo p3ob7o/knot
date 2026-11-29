@@ -105,6 +105,15 @@ extension StoreDatabase {
                         FROM sync_opaque_record)
                 )
                 """)
+            try report(
+                "sync_opaque_acknowledged_tombstone",
+                """
+                SELECT 1 WHERE EXISTS (
+                    SELECT 1 FROM sync_opaque_record AS r JOIN sync_opaque_tombstone AS t
+                        USING (account_digest, environment, zone_identity, zone_name, record_type, record_id)
+                    WHERE r.server_date IS NOT NULL
+                )
+                """)
         }
         // Capture and segment rows agree.
         try report(

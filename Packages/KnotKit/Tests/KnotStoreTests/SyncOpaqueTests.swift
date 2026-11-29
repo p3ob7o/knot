@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import KnotCore
 import KnotTestSupport
+import Security
 import Testing
 
 @testable import KnotStore
@@ -138,6 +139,9 @@ extension SyncStoreTests {
             [], opaqueRecords: [gone, kept], fetch: fetch, generation: replica.generation)
 
         if inventory {
+            _ = try await replica.sync.applyFetchedBatch(
+                [], opaqueDeletions: [SyncOpaqueDeletion(key: gone.key, serverDate: replica.captures.at(-1))],
+                fetch: fetch, generation: replica.generation)
             // Restarting an inventory discards sightings from the interrupted pass.
             let restarted = try await replica.sync.beginFetch(
                 fullInventory: true, restartInventory: true, generation: replica.generation)
@@ -168,4 +172,147 @@ extension SyncStoreTests {
         #expect(pending.map(\.key) == [kept.key])
         expectConsistent(replica.db)
     }
+    @Test func largeDeleteConsentKeepsOpaquePayloadsAndDiscardsOnlyStaleSystemFields() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        _ = try await replica.record()
+        _ = try await replica.record(2)
+        try await replica.fetchReady()
+        let firstSend = try await replica.sync.beginSend(generation: replica.generation)
+        try await replica.acknowledge(replica.pending(firstSend), send: firstSend)
+
+        let missing = Self.opaque()
+        let reported = Self.opaque("ExplicitlyDeleted")
+        let outside = Self.opaque(zone: "NotEnumerated")
+        let initial = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueRecords: [missing, reported, outside], fetch: initial, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(initial, everyZoneSucceeded: true, generation: replica.generation)
+
+        let fetch = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueDeletions: [SyncOpaqueDeletion(key: reported.key, serverDate: replica.captures.at(1))],
+            fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(
+            fetch, everyZoneSucceeded: true, opaqueInventoryZones: ["Stream"], generation: replica.generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        #expect(try await replica.sync.diagnostics().synced == 7)
+
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        let pending = try await replica.sync.pendingOpaqueRecords(send: send, generation: replica.generation)
+        #expect(pending.count == 3)
+        for entry in [missing, reported, outside] {
+            let kept = try #require(pending.first { $0.key == entry.key })
+            #expect(kept.payload == entry.payload)
+            #expect(kept.systemFields == (entry.key == outside.key ? outside.systemFields : nil))
+        }
+        expectConsistent(replica.db)
+    }
+
+    @Test func opaqueTombstoneRejectsReplaysUntilAStrictlyNewerSave() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let initial = Self.opaque()
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueRecords: [initial], fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        let deletion = SyncOpaqueDeletion(key: initial.key, serverDate: replica.captures.at(1))
+        let removed = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueDeletions: [deletion], fetch: removed, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(removed, everyZoneSucceeded: true, generation: replica.generation)
+
+        let newerPayload = Data("A strictly newer synthetic opaque record".utf8)
+        for minute in [0.0, 1.0, 2.0] {
+            let replay = SyncFetchedOpaqueRecord(
+                key: initial.key, payload: newerPayload, systemFields: initial.systemFields,
+                serverDate: replica.captures.at(minute))
+            let later = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+            _ = try await replica.sync.applyFetchedBatch(
+                [], opaqueRecords: [replay], fetch: later, generation: replica.generation)
+            _ = try await replica.sync.settleFetch(later, everyZoneSucceeded: true, generation: replica.generation)
+            let loaded = try await replica.sync.opaqueRecord(initial.key, generation: replica.generation)
+            #expect(loaded?.payload == (minute > 1 ? newerPayload : nil))
+            #expect(try await replica.sync.diagnostics().pending == 0)
+        }
+        expectConsistent(replica.db)
+    }
+
+    @Test func pendingOpaquePayloadSurvivesAnInstallRotationAndRestoreConsent() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make(), installIdentity: StoreInstallIdentity(id: UUID()))
+        let record = Self.opaque()
+        try await fetchOpaque(record, replica: replica)
+        let replacement = UUID()
+        let generation = try await replica.sync.observeZone(replacement, generation: replica.generation)
+        try await replica.sync.answer(.zoneRemoved(.deleted), .upload, generation: generation)
+        #expect(try await replica.sync.diagnostics().pending == 1)
+        try replica.db.close()
+
+        let reopened = try StoreDatabase.open(
+            locations: replica.db.locations, role: .app, installIdentity: StoreInstallIdentity(id: UUID()))
+        defer { try? reopened.close() }
+        #expect(reopened.didRotateDeviceID)
+        try await expectReopenedOpaque(record, in: reopened, zone: replacement, question: .restoredStore)
+    }
+
+    #if os(macOS)
+        @Test func opaquePayloadSurvivesDifferentProcessKeysWhenLocalMacSigningHasNoKeychain() async throws {
+            let folders = TemporaryFolders()
+            defer { folders.removeAll() }
+            let unavailable = KeychainInstallIdentity(
+                read: { (errSecMissingEntitlement, nil) }, add: { _ in errSecSuccess })
+            var firstHooks = StoreHooks()
+            firstHooks.processSyncInstallID = UUID()
+            let replica = try await Replica(in: folders.make(), hooks: firstHooks, installIdentity: unavailable)
+            let record = Self.opaque()
+            try await fetchOpaque(record, replica: replica)
+            let originalScope = replica.db.syncPrivacy.partition("synthetic-first")
+            try replica.db.close()
+
+            var secondHooks = StoreHooks()
+            secondHooks.processSyncInstallID = UUID()
+            let reopened = try StoreDatabase.open(
+                locations: replica.db.locations, role: .app, hooks: secondHooks, installIdentity: unavailable)
+            defer { try? reopened.close() }
+            #expect(!reopened.didRotateDeviceID)
+            #expect(reopened.syncPrivacy.partition("synthetic-first") != originalScope)
+            try await expectReopenedOpaque(record, in: reopened, zone: replica.zone, question: .accountChanged)
+        }
+    #endif
+
+    private func fetchOpaque(_ record: SyncFetchedOpaqueRecord, replica: Replica) async throws {
+        let first = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueRecords: [record], fetch: first, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(first, everyZoneSucceeded: true, generation: replica.generation)
+    }
+
+    private func expectReopenedOpaque(
+        _ record: SyncFetchedOpaqueRecord, in db: StoreDatabase, zone: UUID, question: SyncQuestion
+    ) async throws {
+        let sync = SyncRepository(notes: NoteRepository(database: db))
+        let account = try await sync.transitionAccount(
+            "synthetic-first", environment: .development, generation: sync.beginRun())
+        let generation = try await sync.observeZone(zone, generation: account)
+        #expect(try await sync.question() == question)
+        try await sync.answer(question, .upload, generation: generation)
+        let fetch = try await sync.beginFetch(fullInventory: false, generation: generation)
+        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        let send = try await sync.beginSend(generation: generation)
+        let pending = try await sync.pendingOpaqueRecords(send: send, generation: generation)
+        let offered = try #require(pending.first)
+        #expect(pending.count == 1)
+        #expect(offered.key == record.key)
+        #expect(offered.payload == record.payload)
+        #expect(offered.systemFields == nil)
+        expectConsistent(db)
+    }
+
 }

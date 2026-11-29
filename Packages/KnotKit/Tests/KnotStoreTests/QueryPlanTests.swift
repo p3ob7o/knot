@@ -192,6 +192,11 @@ import Testing
         _ = try await replica.sync.pendingOpaqueRecords(
             send: opaqueSend, generation: replica.generation, after: opaque.key)
         _ = try await replica.sync.opaqueRecord(opaque.key, generation: replica.generation)
+        let opaqueRemoval = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueDeletions: [SyncOpaqueDeletion(key: opaque.key, serverDate: replica.captures.at(20))],
+            fetch: opaqueRemoval, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(opaqueRemoval, everyZoneSucceeded: true, generation: replica.generation)
         _ = try await replica.sync.diagnostics()
         let queries = Set(
             statements.all.filter {
@@ -215,6 +220,7 @@ import Testing
             ("FROM sync_orphan INDEXED BY", "sync_orphan_parent"),
             ("\nJOIN change_log AS c ON c.record_type = 'opaque'", "USING PRIMARY KEY"),
             ("LEFT JOIN change_log AS c ON c.record_type = 'opaque'", "USING PRIMARY KEY"),
+            ("SELECT deleted_at FROM sync_opaque_tombstone", "USING PRIMARY KEY"),
         ] {
             let plan = try #require(plans.first { $0.0.contains(fragment) }?.1)
             #expect(plan.contains { $0.contains(index) }, "Expected \(index) in \(plan)")

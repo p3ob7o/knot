@@ -162,9 +162,15 @@ extension StoreTransaction {
     func recoverUnknownItem(
         _ record: SyncPendingRecord, zone: StatementArguments, partition: StatementArguments
     ) throws {
-        guard let archive = record.systemFields else { return }
         let key = record.key
         let prior = try evidence(key, zone: zone)
+        if record.value == nil, record.systemFields == nil,
+            (prior?["remote_deleted"] as Bool?) == true, (prior?["system_fields"] as Data?) == nil
+        {
+            try acknowledge(record, remoteDeleted: true)
+            return
+        }
+        guard let archive = record.systemFields else { return }
         guard try store.syncPrivacy.open(prior?["system_fields"]) == archive else { return }
         if key.kind == .note || key.kind == .segment,
             (prior?["synced_digest"] as Data?) != nil || (prior?["held_live_digest"] as Data?) != nil

@@ -128,7 +128,7 @@ public struct SyncRepository: Sendable {
             try tx.db.execute(
                 sql: """
                     UPDATE sync_state SET zone_identity = ?, known_zone = MAX(known_zone, ?), state_serialization = NULL,
-                        last_sync_at = NULL, newest_server_date = NULL, requires_inventory = 0
+                        last_sync_at = NULL, newest_server_date = NULL
                     WHERE account_digest = ? AND environment = ?
                     """, arguments: [observed, observed != nil] + partition)
             // Consent can precede creation of the replacement zone.
@@ -188,9 +188,7 @@ public struct SyncRepository: Sendable {
             _ = try control.checked(generation)
             guard control.question == question, answer == .upload, control.signedIn else { return }
             var fetched = false
-            if case .largeDelete = question, let fetchID = control.fetchID, let zone = try control.activeZone(),
-                let partition = control.partition
-            {
+            if case .largeDelete = question, let fetchID = control.fetchID, let zone = try control.activeZone() {
                 try tx.db.execute(
                     sql: """
                         UPDATE sync_record SET system_fields = NULL
@@ -198,11 +196,9 @@ public struct SyncRepository: Sendable {
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
-                try tx.db.execute(
-                    sql: """
-                        UPDATE sync_state SET requires_inventory = 0 WHERE account_digest = ? AND environment = ?
-                        """, arguments: partition)
-                fetched = true
+                try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
+                let required: Bool? = try control.state()?["requires_inventory"]
+                fetched = required != true
             }
             try control.clearFetch()
             try control.setQuestion(nil)

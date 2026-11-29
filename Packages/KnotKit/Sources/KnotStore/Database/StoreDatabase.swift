@@ -54,6 +54,8 @@ public struct StoreHooks: Sendable {
     /// Called with a copy's file once it is written and before it is checked, for the test
     /// that spoils one to show that a copy that fails its check never counts.
     public var copyWritten: (@Sendable (URL) -> Void)?
+    /// Simulates a second process when the local Mac build has no Keychain key.
+    var processSyncInstallID: UUID?
 
     public init(
         reached: (@Sendable (StoreKillPoint) -> Void)? = nil, statements: (@Sendable (String) -> Void)? = nil,
@@ -122,7 +124,9 @@ public final class StoreDatabase: Sendable {
         self.didRotateDeviceID = didRotateDeviceID
         // A local-signing build has no durable Keychain secret. Its fallback must
         // never derive archive keys from the device ID that a backup exposes.
-        self.syncPrivacy = SyncPrivacy(installID: installID ?? SyncPrivacy.processInstallID)
+        self.syncPrivacy = SyncPrivacy(
+            installID: installID ?? hooks.processSyncInstallID ?? SyncPrivacy.processInstallID, storeSecret: meta.secret
+        )
         self.syncTriggers = syncTriggers
     }
 
@@ -232,7 +236,7 @@ public final class StoreDatabase: Sendable {
                         DELETE FROM sync_delete_clock;
                         """)
                 if try db.tableExists("sync_opaque_record") {
-                    try db.execute(sql: "DELETE FROM sync_opaque_record")
+                    try StoreTransaction.resetOpaqueArchives(in: db)
                 }
             }
             try db.execute(
