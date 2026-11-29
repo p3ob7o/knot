@@ -6,11 +6,15 @@ struct SyncPrivacy: Sendable {
     static let processInstallID = UUID()
     private let accountKey: SymmetricKey
     private let archiveKey: SymmetricKey
+    private let payloadKey: SymmetricKey
 
-    init(installID: UUID) {
+    init(installID: UUID, storeSecret: StoreSecret) {
         accountKey = SymmetricKey(data: Data(installID.uuidString.utf8))
         archiveKey = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: accountKey, info: Data("KnotStore sync archives".utf8), outputByteCount: 32)
+        payloadKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data(storeSecret.bytes)),
+            info: Data("KnotStore opaque payloads".utf8), outputByteCount: 32)
     }
 
     func partition(_ recordName: String) -> String {
@@ -21,14 +25,25 @@ struct SyncPrivacy: Sendable {
     // Engine state and CloudKit archives can themselves contain the user record name.
     func seal(_ data: Data?) throws -> Data? {
         guard let data else { return nil }
-        guard let bytes = try AES.GCM.seal(data, using: archiveKey).combined else {
-            throw KnotError.unexpected
-        }
-        return bytes
+        return try seal(data, using: archiveKey)
     }
 
     func open(_ data: Data?) throws -> Data? {
         guard let data else { return nil }
         return try AES.GCM.open(AES.GCM.SealedBox(combined: data), using: archiveKey)
+    }
+
+    // Like note text, retained payloads belong to the store and survive an install change.
+    func sealPayload(_ data: Data) throws -> Data {
+        try seal(data, using: payloadKey)
+    }
+
+    func openPayload(_ sealed: Data) throws -> Data {
+        try AES.GCM.open(AES.GCM.SealedBox(combined: sealed), using: payloadKey)
+    }
+
+    private func seal(_ data: Data, using key: SymmetricKey) throws -> Data {
+        guard let bytes = try AES.GCM.seal(data, using: key).combined else { throw KnotError.unexpected }
+        return bytes
     }
 }

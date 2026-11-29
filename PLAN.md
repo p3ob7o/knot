@@ -217,6 +217,8 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-10 | 10c | `NoteStore.recentlyDeleted()` in SQLite, listing soft-deleted notes and segments in deterministic order without advancing the cursor, backed by the existing deletion indexes | WP-10b; the contract pull request that adds `NoteStore.recentlyDeleted()` |
 | WP-10 | 2 | The second-process rules, the sync columns, the interface for sync and device identity | SP-3; SP-4; WP-02 PR 3 |
 | WP-10 | 10d | SQLite store metadata, indexed note and segment ID suffix lookup, and the read-only placement forecast | WP-10 PR 2; the contract pull request that adds CLI status and lookup |
+| WP-10 | 10e | Durable opaque sync records and reconciliation of verified server purges | WP-10 PR 2; WP-10d |
+| WP-10 | 10f | Check tool access and schema version inside each store transaction | WP-10e |
 | WP-11 | 1 | Typed and voice captures through the engine, and the engine's line discipline | WP-05 |
 | WP-11 | 11a | The engine's tests made steady: tests that failed now and then on loaded runs wait for what they read, and one outcome of the random interleavings is a stated limit | WP-11 PR 1 |
 | WP-11 | 11b | A recording whose file reached `Assets/` before its capture ended reaches the stream: one that recovery could never finish, found by the soak, cured | WP-11 PR 1 |
@@ -271,6 +273,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-22 | 22f | Raw store export in the composition: a checked WAL-free SQLite backup when open, or a verbatim copy of the store and journals when unopened, including a separate app-group `Inbox/` | WP-22e |
 | WP-22 | 22g | `GatedNoteStore.recentlyDeleted()` forwards recently deleted reads through the store gate to SQLite, waiting while `.opening` and propagating open failure or post-restore `.storeNotOpen` | WP-22f; WP-10c |
 | WP-22 | 22h | Forward the CLI store queries and process notifier through the store gate, and adopt the opened store's device ID in the composition and processing queue | WP-22g; WP-10 PR 2; the CLI store-query contract |
+| WP-22 | 22i | Share device settings with the CLI through the app-group defaults suite and keep per-store launch state in app-local suites | WP-22h |
 | WP-30 | 1 | A skeleton that does not depend on the design direction: a line typed on the iPhone or the iPad is found in the stream after relaunch | WP-21 PR 1 |
 | WP-30 | 30a | The iPhone's structure from the direction's sheet, and what of the second PR needs no other package: Notes as the root with the capture surface as a sheet over it, the system's search, the note with editing in place, delete and move with undo, share and export, Settings, the first-run rows, the shell's two ports, and About's diagnostics and restore | the design direction; WP-21 PR 2; WP-22 PR 1 |
 | WP-30 | 30b | The iOS UI tests launch the app with UIKit's view animations off, so that the test runner no longer waits a minute at every interaction of a launch in which a keyboard animation never reported its end | WP-30a |

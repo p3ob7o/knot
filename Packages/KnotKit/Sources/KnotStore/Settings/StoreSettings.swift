@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GRDB
 import KnotCore
@@ -16,6 +17,9 @@ import Synchronization
 public final class StoreSettings: SettingsStore {
     private let database: StoreDatabase
     private let suiteName: String
+    /// A local save ID per suite. The key keeps the suite name out of the database.
+    private let deviceSaveKey: String
+    private let devicePublication: DevicePublication
     private let view: View
     private let observer: UUID
 
@@ -24,19 +28,36 @@ public final class StoreSettings: SettingsStore {
         var watchers: [UUID: AsyncStream<Settings>.Continuation] = [:]
     }
 
+    private final class DevicePublication: Sendable {
+        let lock = Mutex(())
+    }
+
+    private static let devicePublications = Mutex<[String: DevicePublication]>([:])
+
     /// - Parameter suiteName: the named defaults suite of this device's settings, never the
     ///   standard domain.
     public init(database: StoreDatabase, suiteName: String) throws(KnotError) {
         self.database = database
         self.suiteName = suiteName
+        devicePublication = Self.devicePublications.withLock { publications in
+            if let existing = publications[suiteName] { return existing }
+            let publication = DevicePublication()
+            publications[suiteName] = publication
+            return publication
+        }
+        let suiteDigest = Data(SHA256.hash(data: Data(suiteName.utf8))).base64EncodedString()
+        deviceSaveKey = "local-device-settings-save-id/" + suiteDigest
         guard UserDefaults(suiteName: suiteName) != nil else { throw KnotError.unexpected }
         let synced: Synced
         do {
-            synced = try database.pool.read { db in try Self.synced(in: db) }
+            synced = try database.pool.read { db in
+                try database.checkToolTransaction(db)
+                return try Self.synced(in: db)
+            }
         } catch {
             throw StoreErrors.knotError(error)
         }
-        let view = View(synced: synced, suiteName: suiteName)
+        let view = View(synced: synced, suiteName: suiteName, database: database)
         self.view = view
         observer = database.syncSettings.observe { [weak view] value in view?.publish(value) }
     }
@@ -48,25 +69,37 @@ public final class StoreSettings: SettingsStore {
     private final class View: Sendable {
         let current: Mutex<Watched>
         let suiteName: String
+        let database: StoreDatabase
 
-        init(synced: Synced, suiteName: String) {
+        init(synced: Synced, suiteName: String, database: StoreDatabase) {
             self.suiteName = suiteName
+            self.database = database
             current = Mutex(Watched(value: StoreSettings.merge(synced, device: StoreSettings.device(suiteName))))
         }
 
         func publish(_ synced: Synced) {
             let value = StoreSettings.merge(synced, device: StoreSettings.device(suiteName))
-            current.withLock { watched in
+            let closed = current.withLock { watched -> [AsyncStream<Settings>.Continuation] in
                 watched.value = value
+                if !watched.watchers.isEmpty, (try? database.checkToolAccess()) == nil {
+                    let closed = Array(watched.watchers.values)
+                    watched.watchers.removeAll()
+                    return closed
+                }
                 for watcher in watched.watchers.values { watcher.yield(value) }
+                return []
             }
+            for watcher in closed { watcher.finish() }
         }
     }
 
     public func load() async throws(KnotError) -> Settings {
         let synced: Synced
         do {
-            synced = try await database.pool.read { db in try Self.synced(in: db) }
+            synced = try await database.pool.read { [database] db in
+                try database.checkToolTransaction(db)
+                return try Self.synced(in: db)
+            }
         } catch {
             throw StoreErrors.knotError(error)
         }
@@ -89,31 +122,95 @@ public final class StoreSettings: SettingsStore {
         let key = UUID()
         // The current value is given under the lock that records the subscriber, so no change
         // reaches it first.
-        view.current.withLock { watched in
+        let subscribed = view.current.withLock { watched in
+            guard (try? database.checkToolAccess()) != nil else { return false }
             continuation.yield(watched.value)
             watched.watchers[key] = continuation
+            return true
         }
-        continuation.onTermination = { [weak self] _ in
-            _ = self?.view.current.withLock { $0.watchers.removeValue(forKey: key) }
+        guard subscribed else {
+            continuation.finish()
+            return stream
         }
-        return stream
+        continuation.onTermination = { [weak view] _ in
+            _ = view?.current.withLock { $0.watchers.removeValue(forKey: key) }
+        }
+        guard database.role == .tool else { return stream }
+        return AsyncStream(
+            unfolding: { [database] in
+                guard (try? await database.checkToolAccess()) != nil else {
+                    continuation.finish()
+                    return nil
+                }
+                var iterator = stream.makeAsyncIterator()
+                guard let value = await iterator.next(), (try? await database.checkToolAccess()) != nil else {
+                    continuation.finish()
+                    return nil
+                }
+                return value
+            },
+            onCancel: { continuation.finish() })
     }
 
-    /// Writes the synced settings, and this device's when given, in one transaction, and
-    /// publishes the result when it commits, on the writer's queue, so saves publish in order.
+    /// Commits the synced settings before publishing any device settings. Both phases run on
+    /// the writer's queue. The second phase checks whether another handle committed a newer save.
     private func write(synced: Synced, device: Settings?) async throws(KnotError) {
-        let suiteName = suiteName
+        let saveID = device.map { _ in UUID().uuidString }
         do {
-            try await database.pool.write { [self] db in
-                try synced.write(in: db)
-                db.afterNextTransaction { _ in
-                    if let device { Self.writeDevice(device, suiteName: suiteName) }
-                    self.database.syncSettings.publish(synced)
+            let (order, publication) = try await database.pool.writeWithoutTransaction {
+                [self] db
+                    -> (Int, Result<Synced, KnotError>) in
+                try db.inTransaction(.immediate) {
+                    try database.checkToolTransaction(db)
+                    try synced.write(in: db)
+                    if let saveID { try recordDeviceSave(saveID, in: db) }
+                    return .commit
                 }
+                let order = database.syncSettings.nextPublication()
+                guard let device, let saveID else { return (order, .success(synced)) }
+                let publication = devicePublication.lock.withLock { _ in
+                    Result {
+                        var latest: String?
+                        var current = synced
+                        // Use this connection's WAL snapshot without taking SQLite's write lock
+                        // or requesting a pooled reader from the writer queue.
+                        try db.inTransaction(.deferred) {
+                            try database.checkToolTransaction(db)
+                            latest = try String.fetchOne(
+                                db, sql: "SELECT value FROM setting WHERE key = ?", arguments: [deviceSaveKey])
+                            current = try Self.synced(in: db)
+                            return .commit
+                        }
+                        if latest == saveID { Self.writeDevice(device, suiteName: suiteName) }
+                        return current
+                    }.mapError(StoreErrors.knotError)
+                }
+                return (order, publication)
+            }
+            switch publication {
+            case .success(let current):
+                database.syncSettings.publish(current, order: order)
+            case .failure(let error):
+                database.syncSettings.publish(synced, order: order)
+                throw error
             }
         } catch {
             throw StoreErrors.knotError(error)
         }
+    }
+
+    private func recordDeviceSave(_ id: String, in db: Database) throws {
+        try database.syncTriggers.duringApply {
+            try db.execute(
+                sql: """
+                    INSERT INTO setting (key, value) VALUES (?, ?)
+                    ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                    """, arguments: [deviceSaveKey, id])
+        }
+        // Versions before the sync trigger gate can still be opened by fixtures.
+        try db.execute(
+            sql: "DELETE FROM change_log WHERE record_type = 'setting' AND record_id = ?",
+            arguments: [deviceSaveKey])
     }
 
     // MARK: The synced settings
@@ -219,9 +316,20 @@ final class SyncedSettingsChanges: Sendable {
     private struct State {
         var latest: StoreSettings.Synced?
         var observers: [UUID: @Sendable (StoreSettings.Synced) -> Void] = [:]
+        var next = 0
+        var pending: [Int: StoreSettings.Synced] = [:]
     }
 
     private let state = Mutex(State())
+    // Reserve on the writer queue without acquiring the mutex that runs observers.
+    private let publicationOrder = Mutex(0)
+
+    func nextPublication() -> Int {
+        publicationOrder.withLock { order in
+            defer { order += 1 }
+            return order
+        }
+    }
 
     func observe(_ observer: @escaping @Sendable (StoreSettings.Synced) -> Void) -> UUID {
         let id = UUID()
@@ -236,10 +344,14 @@ final class SyncedSettingsChanges: Sendable {
         _ = state.withLock { $0.observers.removeValue(forKey: id) }
     }
 
-    func publish(_ synced: StoreSettings.Synced) {
+    func publish(_ synced: StoreSettings.Synced, order: Int) {
         state.withLock {
-            $0.latest = synced
-            for observer in $0.observers.values { observer(synced) }
+            $0.pending[order] = synced
+            while let current = $0.pending.removeValue(forKey: $0.next) {
+                $0.next += 1
+                $0.latest = current
+                for observer in $0.observers.values { observer(current) }
+            }
         }
     }
 }
