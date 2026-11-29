@@ -209,10 +209,8 @@ struct AttachmentUploader: Sendable {
 
     func send(generation: SyncGeneration) async throws(KnotError) {
         while true {
-            let removals = try await store.pendingAttachmentRemovals(generation: generation)
-            for id in removals { try await remove(id, generation: generation) }
             let pending = try await store.pendingAttachments(generation: generation)
-            if pending.isEmpty && removals.isEmpty { return }
+            if pending.isEmpty { break }
             for asset in pending {
                 guard let file = try await files.find(asset.id, kind: asset.kind) else {
                     throw .syncUnknownItem.with(.init(assetID: asset.id))
@@ -227,6 +225,14 @@ struct AttachmentUploader: Sendable {
                     asset, systemFields: fields, serverDate: result.serverDate, generation: generation)
             }
         }
+
+        var cursor: AssetID?
+        while true {
+            let removals = try await store.pendingAttachmentRemovals(generation: generation, after: cursor)
+            guard let last = removals.last else { return }
+            for id in removals { try await remove(id, generation: generation) }
+            cursor = last
+        }
     }
 
     private func remove(_ id: AssetID, generation: SyncGeneration) async throws(KnotError) {
@@ -236,7 +242,10 @@ struct AttachmentUploader: Sendable {
                 try await source.remove(id)
             }
         } catch  where error.code == KnotError.syncUnknownItem.code {
-            // An absent record completes the removal.
+            // A cancelled upload may commit after this read. Keep an unacknowledged
+            // intent so a later pass still knows which cloud record it may remove.
+            try await store.finishAttachmentRemoval(id, cloudRecordMissing: true, generation: generation)
+            return
         }
         try await store.finishAttachmentRemoval(id, generation: generation)
     }

@@ -83,7 +83,9 @@ extension SyncRepository {
         }
     }
 
-    public func pendingAttachmentRemovals(generation: SyncGeneration) async throws(KnotError) -> [AssetID] {
+    public func pendingAttachmentRemovals(
+        generation: SyncGeneration, after: AssetID? = nil
+    ) async throws(KnotError) -> [AssetID] {
         try await read { control in
             let zone = try control.attachmentZone(generation)
             return try String.fetchAll(
@@ -91,10 +93,10 @@ extension SyncRepository {
                 sql: """
                     SELECT r.record_id FROM sync_record AS r LEFT JOIN asset AS a ON r.record_id = a.id
                     WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
-                        AND r.record_type = 'asset' AND a.id IS NULL
+                        AND r.record_type = 'asset' AND a.id IS NULL AND r.record_id > ?
                         AND (r.remote_deleted = 0 OR r.opaque_fields IS NOT NULL)
                     ORDER BY r.record_id LIMIT 250
-                    """, arguments: zone
+                    """, arguments: zone + [after?.description ?? ""]
             ).map { try Stored.id($0) }
         }
     }
@@ -125,14 +127,17 @@ extension SyncRepository {
         }
     }
 
-    public func finishAttachmentRemoval(_ id: AssetID, generation: SyncGeneration) async throws(KnotError) {
+    public func finishAttachmentRemoval(
+        _ id: AssetID, cloudRecordMissing: Bool = false, generation: SyncGeneration
+    ) async throws(KnotError) {
         try await write { tx, control in
             let zone = try control.attachmentZone(generation)
             try tx.db.execute(
                 sql: """
                     DELETE FROM sync_record WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                         AND record_type = 'asset' AND record_id = ?
-                    """, arguments: zone + [id.description])
+                        AND (? = 0 OR opaque_fields IS NULL)
+                    """, arguments: zone + [id.description, cloudRecordMissing])
         }
     }
 }

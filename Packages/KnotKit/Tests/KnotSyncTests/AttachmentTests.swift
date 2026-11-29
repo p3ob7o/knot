@@ -149,6 +149,9 @@ struct AttachmentTests {
         try await replica.edit(asset.segmentID, "Retain the synthetic transcript")
         _ = try await replica.notes.removeRecording(of: asset.segmentID)
         #expect(try await repository.pendingAttachmentRemovals(generation: generation) == [assetID])
+        try await repository.finishAttachmentRemoval(assetID, cloudRecordMissing: true, generation: generation)
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation) == [assetID])
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation, after: assetID).isEmpty)
         #expect(try await repository.isCurrentAttachment(assetID, generation: generation) == false)
         #expect(try await repository.ownsAttachment(asset, generation: generation))
         var unrelated = asset
