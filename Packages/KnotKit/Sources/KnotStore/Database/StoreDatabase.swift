@@ -231,6 +231,9 @@ public final class StoreDatabase: Sendable {
                         UPDATE sync_record SET system_fields = NULL, opaque_fields = NULL;
                         DELETE FROM sync_delete_clock;
                         """)
+                if try db.tableExists("sync_opaque_record") {
+                    try db.execute(sql: "DELETE FROM sync_opaque_record")
+                }
             }
             try db.execute(
                 sql: "UPDATE store_meta SET install_fingerprint = ?, device_id = ? WHERE singleton = 1",

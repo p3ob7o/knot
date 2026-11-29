@@ -116,6 +116,8 @@ extension SyncRepository {
                 guard found else { continue }
                 switch entry.outcome {
                 case .retry: break
+                case .unknownItem:
+                    try tx.recoverUnknownItem(record, zone: zone, partition: partition)
                 case .recordTooLarge: try tx.isolate(key, version: record.version, zone: zone)
                 case .saved(let fields, let date):
                     guard let value = record.value else { throw KnotError.unexpected }
@@ -157,6 +159,34 @@ extension SyncRepository {
 }
 
 extension StoreTransaction {
+    func recoverUnknownItem(
+        _ record: SyncPendingRecord, zone: StatementArguments, partition: StatementArguments
+    ) throws {
+        guard let archive = record.systemFields else { return }
+        let key = record.key
+        let prior = try evidence(key, zone: zone)
+        guard try store.syncPrivacy.open(prior?["system_fields"]) == archive else { return }
+        if key.kind == .note || key.kind == .segment,
+            (prior?["synced_digest"] as Data?) != nil || (prior?["held_live_digest"] as Data?) != nil
+        {
+            // A failed save alone cannot distinguish a purge from zone loss. Fetch
+            // an inventory bound to the same sentinel before retrying this record.
+            try db.execute(
+                sql: """
+                    UPDATE sync_state SET requires_inventory = 1, state_serialization = NULL
+                    WHERE account_digest = ? AND environment = ?;
+                    UPDATE sync_control SET fetch_ready = 0 WHERE singleton = 1;
+                    """, arguments: partition)
+        } else {
+            try db.execute(
+                sql: """
+                    UPDATE sync_record SET system_fields = NULL
+                    WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                        AND record_type = ? AND record_id = ?
+                    """, arguments: zone + [key.kind.rawValue, key.id])
+        }
+    }
+
     func syncValue(_ key: SyncRecordKey) throws -> SyncValue? {
         switch key.kind {
         case .note:
@@ -185,6 +215,12 @@ extension StoreTransaction {
     func queuedVersion(_ key: SyncRecordKey) throws -> Int64? {
         try Int64.fetchOne(
             db, sql: "SELECT version FROM change_log WHERE record_type = ? AND record_id = ?",
+            arguments: [key.kind.rawValue, key.id])
+    }
+
+    func dequeue(_ key: SyncRecordKey) throws {
+        try db.execute(
+            sql: "DELETE FROM change_log WHERE record_type = ? AND record_id = ?",
             arguments: [key.kind.rawValue, key.id])
     }
 

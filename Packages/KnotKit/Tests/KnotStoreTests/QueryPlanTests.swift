@@ -182,6 +182,16 @@ import Testing
         _ = try await replica.sync.settleFetch(
             fetch, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
         #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
+        let opaque = SyncStoreTests.opaque()
+        let opaqueFetch = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], opaqueRecords: [opaque], fetch: opaqueFetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(
+            opaqueFetch, everyZoneSucceeded: true, opaqueInventoryZones: ["Stream"], generation: replica.generation)
+        let opaqueSend = try await replica.sync.beginSend(generation: replica.generation)
+        _ = try await replica.sync.pendingOpaqueRecords(
+            send: opaqueSend, generation: replica.generation, after: opaque.key)
+        _ = try await replica.sync.opaqueRecord(opaque.key, generation: replica.generation)
         _ = try await replica.sync.diagnostics()
         let queries = Set(
             statements.all.filter {
@@ -203,6 +213,8 @@ import Testing
         for (fragment, index) in [
             ("FROM change_log AS c INDEXED BY", "change_log_send_order"),
             ("FROM sync_orphan INDEXED BY", "sync_orphan_parent"),
+            ("\nJOIN change_log AS c ON c.record_type = 'opaque'", "USING PRIMARY KEY"),
+            ("LEFT JOIN change_log AS c ON c.record_type = 'opaque'", "USING PRIMARY KEY"),
         ] {
             let plan = try #require(plans.first { $0.0.contains(fragment) }?.1)
             #expect(plan.contains { $0.contains(index) }, "Expected \(index) in \(plan)")

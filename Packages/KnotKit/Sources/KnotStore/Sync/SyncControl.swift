@@ -82,12 +82,23 @@ struct SyncControl {
         return partition + [zone]
     }
 
-    func clearFetch() throws {
+    func clearFetch(includesOpaque: Bool = true) throws {
         if let fetchID {
-            try db.execute(sql: "DELETE FROM sync_seen WHERE fetch_id = ?", arguments: [fetchID])
+            try clearSeen(fetchID, includesOpaque: includesOpaque)
             try db.execute(sql: "DELETE FROM sync_held WHERE fetch_id = ?", arguments: [fetchID])
         }
         try db.execute(sql: "UPDATE sync_control SET fetch_id = NULL, inventory = 0 WHERE singleton = 1")
+    }
+
+    func clearSeen(_ fetchID: String, includesOpaque: Bool = true) throws {
+        try db.execute(sql: "DELETE FROM sync_seen WHERE fetch_id = ?", arguments: [fetchID])
+        if includesOpaque, let zone = try activeZone() {
+            try db.execute(
+                sql: """
+                    UPDATE sync_opaque_record SET seen_fetch = NULL
+                    WHERE \(StoreTransaction.opaqueZonePredicate) AND seen_fetch = ?
+                    """, arguments: zone + [fetchID])
+        }
     }
 
     func clearSend() throws {
@@ -105,7 +116,7 @@ struct SyncControl {
     static func resetForRestore(in db: Database) throws {
         let control = try Self(db)
         try control.clearSend()
-        try control.clearFetch()
+        try control.clearFetch(includesOpaque: db.tableExists("sync_opaque_record"))
         try db.execute(sql: "DELETE FROM sync_orphan WHERE account_digest IS NOT NULL")
         try db.execute(sql: "UPDATE sync_state SET state_serialization = NULL, last_sync_at = NULL")
         try db.execute(

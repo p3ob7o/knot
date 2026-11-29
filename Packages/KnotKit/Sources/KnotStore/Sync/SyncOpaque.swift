@@ -1,0 +1,221 @@
+import Foundation
+import GRDB
+import KnotCore
+
+/// The adapter supplies the wire identity and archives. The store never decodes the payload.
+public struct SyncOpaqueKey: Codable, Hashable, Sendable {
+    public let zoneName: String
+    public let recordType: String
+    public let recordID: String
+
+    public init(zoneName: String, recordType: String, recordID: String) {
+        self.zoneName = zoneName
+        self.recordType = recordType
+        self.recordID = recordID
+    }
+
+    fileprivate var arguments: StatementArguments { [zoneName, recordType, recordID] }
+
+    fileprivate func encodedID() throws -> String { try SyncCoding.encode(self).base64EncodedString() }
+}
+
+public struct SyncFetchedOpaqueRecord: Sendable {
+    public let key: SyncOpaqueKey
+    public let payload: Data
+    public let systemFields: Data
+    public let serverDate: Date
+
+    public init(key: SyncOpaqueKey, payload: Data, systemFields: Data, serverDate: Date) {
+        self.key = key
+        self.payload = payload
+        self.systemFields = systemFields
+        self.serverDate = serverDate
+    }
+}
+
+public struct SyncOpaqueDeletion: Sendable {
+    public let key: SyncOpaqueKey
+    public let serverDate: Date
+
+    public init(key: SyncOpaqueKey, serverDate: Date) {
+        self.key = key
+        self.serverDate = serverDate
+    }
+}
+
+public struct SyncOpaqueRecord: Sendable {
+    public let key: SyncOpaqueKey
+    public let payload: Data
+    public let systemFields: Data?
+    public let pendingVersion: Int64?
+    fileprivate let queueID: String
+
+    fileprivate init(_ row: Row, privacy: SyncPrivacy) throws {
+        key = SyncOpaqueKey(zoneName: row["zone_name"], recordType: row["record_type"], recordID: row["record_id"])
+        guard let payload = try privacy.open(row["payload"]) else { throw KnotError.storeDamaged }
+        self.payload = payload
+        systemFields = try privacy.open(row["system_fields"])
+        pendingVersion = row["pending_version"]
+        queueID = row["queue_id"]
+    }
+}
+
+extension SyncRepository {
+    public func opaqueRecord(
+        _ key: SyncOpaqueKey, generation: SyncGeneration
+    ) async throws(KnotError) -> SyncOpaqueRecord? {
+        try await read { control in
+            _ = try control.checked(generation)
+            guard control.question == nil, let zone = try control.activeZone() else { throw KnotError.cancelled }
+            let row = try Row.fetchOne(
+                control.db,
+                sql: """
+                    SELECT r.*, c.version AS pending_version FROM sync_opaque_record AS r
+                    LEFT JOIN change_log AS c ON c.record_type = 'opaque' AND c.record_id = r.queue_id
+                    WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
+                        AND r.zone_name = ? AND r.record_type = ? AND r.record_id = ?
+                    """, arguments: zone + key.arguments)
+            return try row.map { try SyncOpaqueRecord($0, privacy: notes.database.syncPrivacy) }
+        }
+    }
+
+    /// Page by the last key returned within a send. Pages contain only unacknowledged uploads.
+    public func pendingOpaqueRecords(
+        send: UUID, generation: SyncGeneration, after: SyncOpaqueKey? = nil, limit: Int = 250
+    ) async throws(KnotError) -> [SyncOpaqueRecord] {
+        try await read { control in
+            _ = try control.checked(generation)
+            guard control.sendID == send.uuidString else { throw KnotError.cancelled }
+            guard control.question == nil, control.fetchReady, let zone = try control.activeZone(), limit > 0 else {
+                return []
+            }
+            let cursor = after == nil ? "" : "AND (r.zone_name, r.record_type, r.record_id) > (?, ?, ?)"
+            let rows = try Row.fetchAll(
+                control.db,
+                sql: """
+                    SELECT r.*, c.version AS pending_version FROM sync_opaque_record AS r
+                    JOIN change_log AS c ON c.record_type = 'opaque' AND c.record_id = r.queue_id
+                    WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ? \(cursor)
+                    ORDER BY r.zone_name, r.record_type, r.record_id LIMIT ?
+                    """, arguments: zone + (after?.arguments ?? []) + [min(limit, 250)])
+            return try rows.map { try SyncOpaqueRecord($0, privacy: notes.database.syncPrivacy) }
+        }
+    }
+
+    public func acknowledgeOpaqueSave(
+        _ record: SyncOpaqueRecord, systemFields: Data, serverDate: Date, send: UUID, generation: SyncGeneration
+    ) async throws(KnotError) {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard control.sendID == send.uuidString, control.question == nil,
+                let zone = try control.activeZone(), let partition = control.partition
+            else { throw KnotError.cancelled }
+            guard let version = record.pendingVersion else { return }
+            try tx.db.execute(
+                sql: """
+                    UPDATE sync_opaque_record SET system_fields = ?, server_date = ?
+                    WHERE \(StoreTransaction.opaqueKeyPredicate) AND EXISTS (
+                        SELECT 1 FROM change_log AS c WHERE c.record_type = 'opaque'
+                            AND c.record_id = sync_opaque_record.queue_id AND c.version = ?)
+                    """,
+                arguments: [try tx.store.syncPrivacy.seal(systemFields), serverDate.stored]
+                    + zone + record.key.arguments + [version])
+            guard tx.db.changesCount != 0 else { return }
+            try tx.dequeueOpaque(record.queueID)
+            try tx.observeServerDate(serverDate, partition: partition)
+        }
+    }
+}
+
+extension StoreTransaction {
+    static let opaqueZonePredicate = "account_digest = ? AND environment = ? AND zone_identity = ?"
+    static let opaqueKeyPredicate = opaqueZonePredicate + " AND zone_name = ? AND record_type = ? AND record_id = ?"
+
+    func storeOpaque(_ record: SyncFetchedOpaqueRecord, zone: StatementArguments, seen: String?) throws {
+        let key = zone + record.key.arguments
+        let queueID = try record.key.encodedID()
+        try db.execute(
+            sql: """
+                INSERT INTO sync_opaque_record (account_digest, environment, zone_identity, zone_name, record_type,
+                    record_id, payload, system_fields, server_date, queue_id, seen_fetch)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (account_digest, environment, zone_identity, zone_name, record_type, record_id)
+                DO UPDATE SET payload = excluded.payload, system_fields = excluded.system_fields,
+                    server_date = excluded.server_date, seen_fetch = excluded.seen_fetch
+                WHERE sync_opaque_record.server_date IS NULL OR sync_opaque_record.server_date <= excluded.server_date
+                """,
+            arguments: key + [
+                try store.syncPrivacy.seal(record.payload), try store.syncPrivacy.seal(record.systemFields),
+                record.serverDate.stored, queueID, seen,
+            ])
+        // An older replay still proves the record exists in this inventory.
+        if db.changesCount != 0 {
+            try dequeueOpaque(queueID)
+        } else if let seen {
+            try db.execute(
+                sql: "UPDATE sync_opaque_record SET seen_fetch = ? WHERE \(Self.opaqueKeyPredicate)",
+                arguments: [seen] + key)
+        }
+    }
+
+    func dequeueOpaque(_ queueID: String) throws {
+        try db.execute(
+            sql: "DELETE FROM change_log WHERE record_type = 'opaque' AND record_id = ?", arguments: [queueID])
+    }
+
+    /// A single authorized destination owns the retained records. Moving the rows avoids
+    /// resurrecting a deleted record if the device later returns to an earlier destination.
+    func requeueOpaqueRecords(in zone: StatementArguments, includeCurrent: Bool) throws {
+        let filter =
+            includeCurrent ? "" : "AND NOT (r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?)"
+        let arguments: StatementArguments = includeCurrent ? [] : zone
+        try db.execute(sql: "UPDATE sync_control SET next_version = next_version + 1 WHERE singleton = 1")
+        try db.execute(
+            sql: """
+                INSERT INTO change_log (record_type, record_id, version)
+                SELECT 'opaque', queue_id, next_version FROM sync_opaque_record AS r CROSS JOIN sync_control
+                WHERE singleton = 1 \(filter)
+                ON CONFLICT (record_type, record_id) DO UPDATE SET version = excluded.version
+                """, arguments: arguments)
+        try db.execute(
+            sql: """
+                UPDATE sync_opaque_record SET account_digest = ?, environment = ?, zone_identity = ?,
+                    system_fields = NULL, server_date = NULL, seen_fetch = NULL
+                WHERE NOT (\(Self.opaqueZonePredicate))
+                """, arguments: zone + zone)
+    }
+}
+
+extension SyncMerge {
+    static let opaqueDeletionKind = "opaque"
+
+    func holdOpaqueDeletion(_ deletion: SyncOpaqueDeletion) throws {
+        let id = try deletion.key.encodedID()
+        try hold(
+            type: Self.opaqueDeletionKind, id: id, at: deletion.serverDate, serverDate: deletion.serverDate, hard: true)
+    }
+
+    func applyHeldOpaqueDeletions() throws {
+        let held = try Row.fetchAll(
+            db,
+            sql: "SELECT record_id, server_date FROM sync_held WHERE fetch_id = ? AND record_type = ?",
+            arguments: [fetchID, Self.opaqueDeletionKind])
+        for row in held {
+            guard let key = Data(base64Encoded: row["record_id"] as String) else { throw KnotError.storeDamaged }
+            let decoded = try JSONDecoder().decode(SyncOpaqueKey.self, from: key)
+            try db.execute(
+                sql: "DELETE FROM sync_opaque_record WHERE \(StoreTransaction.opaqueKeyPredicate) AND server_date <= ?",
+                arguments: zone + decoded.arguments + [row["server_date"] as Double])
+        }
+    }
+
+    func deleteMissingOpaqueRecords(in names: Set<String>) throws {
+        for name in names.sorted() {
+            try db.execute(
+                sql: """
+                    DELETE FROM sync_opaque_record WHERE \(StoreTransaction.opaqueZonePredicate)
+                        AND zone_name = ? AND server_date IS NOT NULL AND seen_fetch IS NOT ?
+                    """, arguments: zone + [name, fetchID])
+        }
+    }
+}
