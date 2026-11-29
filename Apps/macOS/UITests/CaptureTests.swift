@@ -5,6 +5,22 @@ final class MacCaptureTests: XCTestCase {
         continueAfterFailure = false
     }
 
+    @MainActor
+    func testRecentlyDeletedShowsARecoverableNote() throws {
+        let app = KnotLauncher.application(.preview)
+        app.launchArguments.append("recently-deleted")
+        app.launch()
+        defer { app.terminate() }
+
+        let container = app.descendants(matching: .any).matching(identifier: "shell.recently-deleted").firstMatch
+        XCTAssertTrue(container.waitForExistence(timeout: 30))
+        XCTAssertEqual(container.label, "Recently deleted")
+        XCTAssertTrue(app.staticTexts["Recently deleted"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["Restore A synthetic deleted note"].waitForExistence(timeout: 30))
+        XCTAssertTrue(app.buttons["Close"].exists)
+        try app.auditAccessibility()
+    }
+
     // ui-late-capture-through-preview-mac
     @MainActor
     func testLateCaptureAppearsWithArrivalNotice() throws {
