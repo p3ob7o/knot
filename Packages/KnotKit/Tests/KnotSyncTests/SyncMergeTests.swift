@@ -151,7 +151,10 @@ import Testing
         let b = try sim.replica(1)
         let pair = try await sim.capturePair(a)
         try await sim.converge([a, b])
-        let target = try await moved(b, pair.segment, from: pair.note)
+        let original = try #require(try await a.notes.note(pair.note))
+        let purged = Set(
+            [WireAddress(.note, pair.note.description)]
+                + original.segments.map { WireAddress(.segment, $0.id.description) })
         _ = try await a.notes.delete(.note(pair.note))
         try await a.sync()
         await sim.cloud.advance(days: 31)
@@ -168,6 +171,8 @@ import Testing
         try await a.sync()
         #expect(await sim.cloud.records(in: ReplicaSimulation.development)[oldAddress] == nil)
 
+        b.clock.advance(by: 31 * 86_400)
+        let target = try await moved(b, pair.segment, from: pair.note)
         let delayed = try #require(try await b.notes.segment(pair.segment)?.segment)
         #expect(delayed.noteID == target)
         let scope = StreamScope(
@@ -184,6 +189,17 @@ import Testing
         try await a.sync()
         #expect(try await a.notes.segment(pair.segment) == nil)
         #expect(await sim.cloud.records(in: ReplicaSimulation.development)[oldAddress] == nil)
+        let before = await b.transport.operations().count
+        try await b.sync()
+        #expect(await b.transport.operations().dropFirst(before).first == .fetch(inventory: true))
+        #expect(try await b.notes.segment(pair.segment)?.deletedAt != nil)
+        #expect(try await b.notes.note(target)?.isShown == false)
+        #expect(try await b.store.sync.diagnostics().pending == 0)
+        let remote = await sim.cloud.records(in: ReplicaSimulation.development)
+        #expect(purged.allSatisfy { remote[$0] == nil })
+        #expect(remote[WireAddress(.note, target.description)] == nil)
+        try await sim.converge([a, b])
+        try await sim.checkInvariants([a, b], excludingPurged: purged, localOnlyEmptyNotes: [target])
     }
 
     /// merge-result-must-be-uploaded

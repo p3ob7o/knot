@@ -41,7 +41,7 @@ struct Replica: Sendable {
 
     var notes: NoteRepository { store.notes }
 
-    func capture(_ text: String, placement: CapturePlacement = .newNote) async throws -> CaptureReceipt {
+    func capture(_ text: String, placement: CapturePlacement = .newNote) async throws(KnotError) -> CaptureReceipt {
         let now = clock.now()
         let receipt = try await notes.record(
             NewCapture(
@@ -121,17 +121,31 @@ struct ReplicaSimulation {
 
     func checkInvariants(
         _ replicas: [Replica], destination: SyncDestination = development,
-        concurrentEdits: [SegmentID: Set<String>] = [:], excludingPurged: Set<WireAddress> = []
+        concurrentEdits: [SegmentID: Set<String>] = [:], excludingPurged: Set<WireAddress> = [],
+        localOnlyEmptyNotes: Set<NoteID> = []
     ) async throws {
         let remote = await cloud.records(in: destination)
-        let baseline = try await replicas.first?.snapshot()
+        // Replicas can physically collect a server purge at different times.
+        let tombstones = excludingPurged.subtracting(remote.keys)
+        let localOnly = tombstones.union(localOnlyEmptyNotes.map { WireAddress(.note, $0.description) })
+        let baseline = try await replicas.first?.snapshot().filter { !localOnly.contains($0.key) }
         let replayedDeletions = await cloud.hardDeletionCount(in: destination)
         let acknowledged = await acknowledgements.keys.subtracting(excludingPurged)
         #expect(acknowledged.isSubset(of: Set(remote.keys)))
 
         for replica in replicas {
             let snapshot = try await replica.snapshot()
-            #expect(snapshot == baseline)
+            #expect(snapshot.filter { !localOnly.contains($0.key) } == baseline)
+            for address in tombstones where snapshot[address] != nil {
+                #expect(snapshot[address]?["deletedAt"] != nil)
+            }
+            for id in localOnlyEmptyNotes {
+                #expect(remote[WireAddress(.note, id.description)] == nil)
+                if let row = try await replica.notes.note(id) {
+                    #expect(row.liveSegments.isEmpty)
+                    #expect(!row.isShown)
+                }
+            }
             #expect(acknowledged.isSubset(of: Set(snapshot.keys)))
             var expectedVisible: Set<NoteID> = []
             var placed: Set<SegmentID> = []

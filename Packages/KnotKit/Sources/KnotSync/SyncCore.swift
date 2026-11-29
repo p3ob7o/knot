@@ -238,12 +238,13 @@ actor SyncCore: SyncEngine {
         let scope = StreamScope(destination: destination, identity: identity)
 
         do {
-            try await fetch(scope, for: id, generation: fence)
-            guard try await repository.question() == nil else { return }
-            let pending = try await repository.diagnostics().pending
-            try check(id, fence)
-            updates.publish(.sending(remaining: pending))
-            try await send(scope, generation: fence)
+            do {
+                try await fetchAndSend(scope, for: id, generation: fence)
+            } catch  where error.code == KnotError.syncUnknownItem.code {
+                // The store invalidates the token when an acknowledged note or
+                // segment disappears. Reconcile once before retrying the queue.
+                try await fetchAndSend(scope, for: id, generation: fence)
+            }
         } catch {
             if error.code == KnotError.syncZoneMissing.code {
                 let latest = try await transport.observeStream(in: destination)
@@ -253,6 +254,17 @@ actor SyncCore: SyncEngine {
             // have committed remotely even though it produced no acknowledgement.
             throw error
         }
+    }
+
+    private func fetchAndSend(_ scope: StreamScope, for id: UUID, generation: SyncGeneration) async throws(KnotError) {
+        try check(id, generation)
+        updates.publish(.fetching)
+        try await fetch(scope, for: id, generation: generation)
+        guard try await repository.question() == nil else { return }
+        let pending = try await repository.diagnostics().pending
+        try check(id, generation)
+        updates.publish(.sending(remaining: pending))
+        try await send(scope, generation: generation)
     }
 
     private func fetch(_ scope: StreamScope, for id: UUID, generation: SyncGeneration) async throws(KnotError) {
@@ -271,7 +283,9 @@ actor SyncCore: SyncEngine {
         let observed = try await transport.observeStream(in: scope.destination)
         guard observed == .present(scope.identity) else { throw .syncZoneMissing }
         try check(id, generation)
-        _ = try await repository.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        _ = try await repository.settleFetch(
+            fetch, everyZoneSucceeded: true, opaqueInventoryZones: inventory ? [WireZone.stream.rawValue] : [],
+            generation: generation)
     }
 
     private func receive(
@@ -281,19 +295,29 @@ actor SyncCore: SyncEngine {
         switch event {
         case .batch(let records, let deletions):
             var mapped: [SyncFetchedRecord] = []
+            var opaque: [SyncFetchedOpaqueRecord] = []
             for entry in records where entry.record.address.zone == .stream {
                 switch try entry.record.decode(serverDate: entry.serverDate) {
                 case .value(let record): mapped.append(record)
                 case .identity(let identity, _):
                     guard identity == scope.identity else { throw .syncZoneMissing }
-                case .opaque: break
+                case .opaque(let record):
+                    opaque.append(try record.fetchedOpaqueRecord(serverDate: entry.serverDate))
                 }
             }
-            let removed = deletions.compactMap { deletion -> SyncRemoteDeletion? in
-                guard deletion.address.zone == .stream, let key = deletion.address.storeKey else { return nil }
-                return SyncRemoteDeletion(key: key, serverDate: deletion.serverDate)
+            var removed: [SyncRemoteDeletion] = []
+            var removedOpaque: [SyncOpaqueDeletion] = []
+            for deletion in deletions where deletion.address.zone == .stream {
+                if let key = deletion.address.storeKey {
+                    removed.append(SyncRemoteDeletion(key: key, serverDate: deletion.serverDate))
+                } else if deletion.address.kind != WireKind.zoneIdentity.rawValue {
+                    removedOpaque.append(
+                        SyncOpaqueDeletion(key: deletion.address.opaqueKey, serverDate: deletion.serverDate))
+                }
             }
-            _ = try await repository.applyFetchedBatch(mapped, deletions: removed, fetch: fetch, generation: generation)
+            _ = try await repository.applyFetchedBatch(
+                mapped, deletions: removed, opaqueRecords: opaque, opaqueDeletions: removedOpaque, fetch: fetch,
+                generation: generation)
         case .state(let state):
             try await repository.saveEngineState(state, generation: generation)
         }

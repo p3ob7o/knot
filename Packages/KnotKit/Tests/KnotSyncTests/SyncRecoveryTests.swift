@@ -164,27 +164,69 @@ import Testing
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let a = try sim.replica(0)
+        let b = try sim.replica(1)
         let old = try await a.capture("The server later purged this")
-        try await a.sync()
+        try await sim.converge([a, b])
         let oldSegment = try #require(old.segmentIDs.first)
-        // The next capture closes the last open note. Keep that unrelated local edit
-        // on a live note rather than on the record whose absence we are reconciling.
-        a.clock.advance(by: 1)
-        _ = try await a.capture("This acknowledged note remains on the server")
-        try await a.sync()
+        let purged = [WireAddress(.note, old.noteID.description), WireAddress(.segment, oldSegment.description)]
+        let destination = ReplicaSimulation.development
         await sim.cloud.advance(days: 31)
         a.clock.advance(by: 31 * 86_400)
-        await sim.cloud.purge(
-            [WireAddress(.note, old.noteID.description), WireAddress(.segment, oldSegment.description)],
-            in: ReplicaSimulation.development, keepHistory: false)
-        let new = try await a.capture("A new note made while offline")
+        b.clock.advance(by: 31 * 86_400)
+        await sim.cloud.purge(purged, in: destination, keepHistory: false)
         try await a.sync()
-        #expect(await a.transport.operations().filter { $0 == .fetch(inventory: true) }.count == 2)
-        #expect(try await a.notes.note(old.noteID)?.note.deletedAt != nil)
-        #expect(try await a.notes.note(new.noteID)?.isShown == true)
+        #expect(try await b.notes.note(old.noteID)?.note.closedAt == nil)
+        let new = try await b.capture("A new note made while offline")
+        #expect(try await b.notes.note(old.noteID)?.note.closedAt != nil)
+        #expect(try await b.store.sync.diagnostics().pending == 3)
+        let before = await b.transport.operations().count
+        try await b.sync()
+        #expect(Array(await b.transport.operations().dropFirst(before)) == [.fetch(inventory: true), .send(2)])
+        #expect(try await b.notes.note(old.noteID)?.note.deletedAt != nil)
+        #expect(try await b.notes.note(new.noteID)?.isShown == true)
+        let remote = await sim.cloud.records(in: destination)
+        #expect(purged.allSatisfy { remote[$0] == nil })
+        #expect(remote[WireAddress(.note, new.noteID.description)] != nil)
+        try await sim.converge([a, b])
+        try await sim.checkInvariants([a, b], excludingPurged: Set(purged))
+    }
+
+    @Test func unknownItemRecoversOnSameStreamBeforeSendingUnsentCapture() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let b = try sim.replica(1)
+        let destination = ReplicaSimulation.development
+        let old = try await a.capture("Acknowledged before the server purge")
+        let segment = try #require(old.segmentIDs.first)
+        try await sim.converge([a, b])
+        let identity = await sim.cloud.observe(destination)
+        let purged = [WireAddress(.note, old.noteID.description), WireAddress(.segment, segment.description)]
+        await sim.cloud.purge(purged, in: destination, keepHistory: false)
+        try await b.edit(segment, "Offline edit to the acknowledged segment")
+        await b.transport.afterNextSend { () throws(KnotError) in
+            b.clock.advance(by: 1)
+            _ = try await b.capture("Capture committed before recovery inventory")
+        }
+        let before = await b.transport.operations().count
+        try await b.sync()
         #expect(
-            await sim.cloud.records(in: ReplicaSimulation.development)[WireAddress(.note, new.noteID.description)]
-                != nil)
+            Array(await b.transport.operations().dropFirst(before)) == [
+                .fetch(inventory: false), .send(1), .fetch(inventory: true), .send(2),
+            ])
+        #expect(await sim.cloud.observe(destination) == identity)
+        #expect(try await b.store.sync.diagnostics().pending == 0)
+        #expect(try await b.notes.segment(segment)?.deletedAt != nil)
+        let remote = await sim.cloud.records(in: destination)
+        #expect(purged.allSatisfy { remote[$0] == nil })
+        #expect(
+            remote.values.contains {
+                $0.record.fields["text"] == .encryptedString("Capture committed before recovery inventory")
+            })
+        // The other replica was also offline across the purge's missing history.
+        a.clock.advance(by: 31 * 86_400)
+        try await sim.converge([a, b])
+        try await sim.checkInvariants([a, b], excludingPurged: Set(purged))
     }
 
     @Test func wholeFetchHoldsDeletionsUntilUserAnswers() async throws {

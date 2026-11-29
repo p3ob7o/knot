@@ -4,17 +4,27 @@ import KnotStore
 
 extension SyncCore {
     private struct Outgoing: Sendable {
-        let pending: SyncPendingRecord
+        enum Source: Sendable {
+            case known(SyncPendingRecord)
+            case opaque(SyncOpaqueRecord)
+        }
+
+        let source: Source
         let change: WireChange
 
         init(_ pending: SyncPendingRecord) throws(KnotError) {
-            self.pending = pending
+            source = .known(pending)
             if let value = pending.value {
                 change = .save(
                     try WireRecord(value, systemFields: pending.systemFields, opaqueFields: pending.opaqueFields))
             } else {
                 change = .delete(WireAddress(pending.key), systemFields: pending.systemFields)
             }
+        }
+
+        init(_ pending: SyncOpaqueRecord) throws(KnotError) {
+            source = .opaque(pending)
+            change = .save(try WireRecord(opaque: pending))
         }
     }
 
@@ -37,11 +47,39 @@ extension SyncCore {
                 for entry in pending { batch.append(try Outgoing(entry)) }
                 try await sendBatch(batch, in: scope, send: send, generation: generation)
             }
+            try await sendOpaque(in: scope, send: send, generation: generation)
         } catch {
             try? await repository.endSend(send, generation: generation)
             throw error
         }
         try await repository.endSend(send, generation: generation)
+    }
+
+    private func sendOpaque(in scope: StreamScope, send: UUID, generation: SyncGeneration) async throws(KnotError) {
+        let byteBudget = 1_500_000
+        var cursor: SyncOpaqueKey?
+        while true {
+            try checkFence(generation)
+            let page = try await repository.pendingOpaqueRecords(send: send, generation: generation, after: cursor)
+            guard let last = page.last else { return }
+            var batch: [Outgoing] = []
+            var bytes = 0
+            for record in page where record.key.zoneName == WireZone.stream.rawValue {
+                let outgoing = try Outgoing(record)
+                let size = outgoing.change.fieldBytes
+                if !batch.isEmpty && size > byteBudget - bytes {
+                    try await sendBatch(batch, in: scope, send: send, generation: generation)
+                    batch.removeAll(keepingCapacity: true)
+                    bytes = 0
+                }
+                batch.append(outgoing)
+                bytes += min(size, byteBudget - bytes)
+            }
+            if !batch.isEmpty {
+                try await sendBatch(batch, in: scope, send: send, generation: generation)
+            }
+            cursor = last.key
+        }
     }
 
     private func sendBatch(
@@ -64,14 +102,21 @@ extension SyncCore {
         var limited: [Outgoing] = []
         var failure: KnotError?
         for outgoing in batch {
-            switch response[outgoing.change.address] {
-            case .saved(let fields, let date) where outgoing.pending.value != nil:
-                sent.append(SyncSentRecord(outgoing.pending, outcome: .saved(systemFields: fields, serverDate: date)))
-            case .deleted(let date) where outgoing.pending.value == nil:
-                sent.append(SyncSentRecord(outgoing.pending, outcome: .deleted(serverDate: date)))
-            case .rejected(let error) where error.code == KnotError.syncLimitExceeded.code:
+            switch (outgoing.source, response[outgoing.change.address]) {
+            case (.known(let record), .saved(let fields, let date)) where record.value != nil:
+                sent.append(SyncSentRecord(record, outcome: .saved(systemFields: fields, serverDate: date)))
+            case (.known(let record), .deleted(let date)) where record.value == nil:
+                sent.append(SyncSentRecord(record, outcome: .deleted(serverDate: date)))
+            case (.known(let record), .rejected(let error)) where error.code == KnotError.syncUnknownItem.code:
+                sent.append(SyncSentRecord(record, outcome: .unknownItem))
+                failure = failure ?? error
+            case (.opaque(let record), .saved(let fields, let date)):
+                try checkFence(generation)
+                try await repository.acknowledgeOpaqueSave(
+                    record, systemFields: fields, serverDate: date, send: send, generation: generation)
+            case (_, .rejected(let error)) where error.code == KnotError.syncLimitExceeded.code:
                 limited.append(outgoing)
-            case .rejected(let error): failure = failure ?? error
+            case (_, .rejected(let error)): failure = failure ?? error
             default: failure = failure ?? .syncFinal
             }
         }
@@ -88,11 +133,21 @@ extension SyncCore {
         _ batch: [Outgoing], in scope: StreamScope, send: UUID, generation: SyncGeneration
     ) async throws(KnotError) {
         if batch.count == 1 {
-            try await repository.isolateOversize(batch[0].pending, generation: generation)
+            guard case .known(let record) = batch[0].source else { throw .syncLimitExceeded }
+            try await repository.isolateOversize(record, generation: generation)
             return
         }
         let middle = batch.count / 2
         try await sendBatch(Array(batch[..<middle]), in: scope, send: send, generation: generation)
         try await sendBatch(Array(batch[middle...]), in: scope, send: send, generation: generation)
+    }
+}
+
+extension WireChange {
+    fileprivate var fieldBytes: Int {
+        switch self {
+        case .save(let record): record.fieldBytes
+        case .delete: 0
+        }
     }
 }

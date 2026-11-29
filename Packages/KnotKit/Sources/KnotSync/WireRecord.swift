@@ -88,6 +88,10 @@ struct WireAddress: Hashable, Codable, Sendable {
         default: nil
         }
     }
+
+    var opaqueKey: SyncOpaqueKey {
+        SyncOpaqueKey(zoneName: zone.rawValue, recordType: kind, recordID: name)
+    }
 }
 
 struct WireRecord: Hashable, Sendable {
@@ -172,8 +176,23 @@ struct WireRecord: Hashable, Sendable {
         }
         return .value(
             SyncFetchedRecord(
-                value: value, systemFields: systemFields, opaqueFields: try Self.archive(reader.fields),
+                value: value, systemFields: systemFields,
+                opaqueFields: reader.fields.isEmpty ? nil : try Self.archive(reader.fields),
                 serverDate: serverDate))
+    }
+
+    func fetchedOpaqueRecord(serverDate: Date) throws(KnotError) -> SyncFetchedOpaqueRecord {
+        guard let systemFields else { throw .syncFinal }
+        return SyncFetchedOpaqueRecord(
+            key: address.opaqueKey, payload: try Self.archive(fields), systemFields: systemFields,
+            serverDate: serverDate)
+    }
+
+    init(opaque record: SyncOpaqueRecord) throws(KnotError) {
+        guard let zone = WireZone(rawValue: record.key.zoneName) else { throw .syncFinal }
+        self.init(
+            address: WireAddress(zone: zone, kind: record.key.recordType, name: record.key.recordID),
+            fields: try Self.unarchive(record.payload), systemFields: record.systemFields)
     }
 
     init(address: WireAddress, fields: [String: WireField], systemFields: Data? = nil) {
@@ -183,14 +202,7 @@ struct WireRecord: Hashable, Sendable {
     }
 
     init(_ value: SyncValue, systemFields: Data? = nil, opaqueFields: Data? = nil) throws(KnotError) {
-        var fields: [String: WireField] = [:]
-        if let opaqueFields {
-            do {
-                fields = try JSONDecoder().decode([String: WireField].self, from: opaqueFields)
-            } catch {
-                throw .syncFinal
-            }
-        }
+        var fields: [String: WireField] = if let opaqueFields { try Self.unarchive(opaqueFields) } else { [:] }
         switch value {
         case .note(let note):
             fields["title"] = note.title.map(WireField.encryptedString)
@@ -213,12 +225,19 @@ struct WireRecord: Hashable, Sendable {
         self.init(address: WireAddress(value.key), fields: fields, systemFields: systemFields)
     }
 
-    private static func archive(_ fields: [String: WireField]) throws(KnotError) -> Data? {
-        guard !fields.isEmpty else { return nil }
+    private static func archive(_ fields: [String: WireField]) throws(KnotError) -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         do {
             return try encoder.encode(fields)
+        } catch {
+            throw .syncFinal
+        }
+    }
+
+    private static func unarchive(_ payload: Data) throws(KnotError) -> [String: WireField] {
+        do {
+            return try JSONDecoder().decode([String: WireField].self, from: payload)
         } catch {
             throw .syncFinal
         }

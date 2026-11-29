@@ -1,5 +1,6 @@
 import Foundation
 import KnotCore
+import KnotFakes
 import KnotStore
 import KnotTestSupport
 import Testing
@@ -9,28 +10,110 @@ import Testing
 @Suite struct WireRecordTests {
     /// record-with-an-unknown-kind
     @Test("record-with-an-unknown-kind", .tags(.named))
-    func unknownRecordsAndFieldsRoundTrip() async throws {
+    func unknownRecordSurvivesRestartAndZoneReplacement() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let install = FakeInstallIdentity()
+        let original = try sim.replica(0, install: install)
+        let destination = ReplicaSimulation.development
+        let unknown = WireRecord(
+            address: WireAddress(zone: .stream, kind: "Future", name: "future-record"),
+            fields: [
+                "future": .list([.encryptedString("synthetic"), .int(2), .data(Data([7]))]),
+                "link": .reference(WireReference(name: "target", zone: "Stream", action: 1)),
+            ])
+        await sim.cloud.insert(unknown, in: destination)
+        let firstSave = try #require(await sim.cloud.records(in: destination)[unknown.address])
+        try await original.sync()
+        let key = unknown.address.opaqueKey
+        let cached = try #require(try await original.store.sync.opaqueRecord(key, generation: original.fence()))
+        #expect(try WireRecord(opaque: cached) == firstSave.record)
+        #expect(try JSONDecoder().decode([String: WireField].self, from: cached.payload) == unknown.fields)
+        #expect(try await original.store.sync.diagnostics().pending == 0)
+
+        await original.core.stop()
+        try original.store.database.close()
+        let replica = try sim.replica(0, install: install)
+        try await replica.sync()
+        #expect(await replica.transport.operations() == [.fetch(inventory: false)])
+        let reopened = try #require(try await replica.store.sync.opaqueRecord(key, generation: replica.fence()))
+        #expect(reopened.payload == cached.payload)
+        #expect(reopened.systemFields == cached.systemFields)
+
+        let identity = await sim.cloud.observe(destination)
+        await sim.cloud.removeStream(destination, reason: .deleted)
+        _ = await sim.cloud.create(destination)
+        #expect(await sim.cloud.observe(destination) != identity)
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.zoneRemoved(.deleted)))
+        #expect(await sim.cloud.records(in: destination)[unknown.address] == nil)
+        await replica.core.answer(.zoneRemoved(.deleted), .upload)
+        let pending = try #require(try await replica.store.sync.opaqueRecord(key, generation: replica.fence()))
+        #expect(pending.payload == cached.payload)
+        #expect(pending.systemFields == nil && pending.pendingVersion != nil)
+        try await replica.sync()
+        let uploaded = try #require(await sim.cloud.records(in: destination)[unknown.address])
+        #expect(uploaded.record.fields == unknown.fields)
+        #expect(uploaded.record.systemFields != firstSave.record.systemFields)
+        let acknowledged = try #require(try await replica.store.sync.opaqueRecord(key, generation: replica.fence()))
+        #expect(try WireRecord(opaque: acknowledged) == uploaded.record)
+        #expect(acknowledged.pendingVersion == nil)
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func unknownRecordMovesOnlyAfterAccountConsent() async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let replica = try sim.replica(0)
-        let date = replica.clock.now()
-        let unknown = WireRecord(
-            address: WireAddress(zone: .stream, kind: "Future", name: "future-record"),
-            fields: ["future": .list([.encryptedString("synthetic"), .int(2)])], systemFields: Data([7]))
-        guard case .opaque(let preserved) = try unknown.decode(serverDate: date) else {
-            Issue.record("Unknown kind was projected into a known record.")
-            return
-        }
-        #expect(preserved == unknown)
-        await sim.cloud.insert(unknown, in: ReplicaSimulation.development)
+        let source = ReplicaSimulation.development
+        let target = SyncDestination(account: "synthetic-other-account", environment: .development)
+        let unknown = WireRecord(address: WireAddress(zone: .stream, kind: "Future", name: "empty-record"), fields: [:])
+        await sim.cloud.insert(unknown, in: source)
         try await replica.sync()
-        #expect(
-            await sim.cloud.records(in: ReplicaSimulation.development)[unknown.address]?.record.fields == unknown.fields
-        )
+        let old = try #require(await sim.cloud.records(in: source)[unknown.address])
+        await replica.transport.changeDestination(target)
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(await sim.cloud.records(in: target).isEmpty)
+        await replica.core.answer(.accountChanged, .upload)
+        try await replica.sync()
+        let new = try #require(await sim.cloud.records(in: target)[unknown.address])
+        #expect(new.record.fields == unknown.fields)
+        #expect(new.record.systemFields != old.record.systemFields)
+        #expect(await sim.cloud.records(in: source)[unknown.address] == old)
         #expect(try await replica.store.sync.diagnostics().pending == 0)
+    }
 
+    @Test(arguments: [false, true])
+    func unknownRecordDeletionSettlesAndCannotBeReplayed(inventory: Bool) async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let destination = ReplicaSimulation.development
+        let record = WireRecord(
+            address: WireAddress(zone: .stream, kind: "Future", name: "deleted-record"),
+            fields: ["value": .data(Data([1, 2, 3]))])
+        await sim.cloud.insert(record, in: destination)
+        try await replica.sync()
+        let saved = try #require(await sim.cloud.records(in: destination)[record.address])
+        await sim.cloud.advance(days: 31)
+        await sim.cloud.purge([record.address], in: destination, keepHistory: !inventory)
+        if inventory { replica.clock.advance(by: 31 * 86_400) }
+        try await replica.sync()
+        #expect(await replica.transport.operations().last == .fetch(inventory: inventory))
+        #expect(try await replica.store.sync.opaqueRecord(record.address.opaqueKey, generation: replica.fence()) == nil)
+        await replica.transport.replay(saved)
+        try await replica.sync()
+        #expect(try await replica.store.sync.opaqueRecord(record.address.opaqueKey, generation: replica.fence()) == nil)
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func unknownFieldsOnKnownRecordsRoundTrip() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
         let note: NoteID = replica.ids.make()
-        var known = try WireRecord(.note(Note(id: note, createdAt: date)))
+        var known = try WireRecord(.note(Note(id: note, createdAt: replica.clock.now())))
         known.fields["future"] = .opaque(Data([1, 2, 3, 4]))
         await sim.cloud.insert(known, in: ReplicaSimulation.development)
         try await replica.sync()
