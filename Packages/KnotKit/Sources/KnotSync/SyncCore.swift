@@ -1,0 +1,309 @@
+import Foundation
+import KnotCore
+import KnotStore
+
+actor SyncCore: SyncEngine {
+    let repository: SyncRepository
+    let transport: any SyncTransport
+    private let clock: any WallClock
+    private let updates = SyncStatusUpdates()
+
+    private var run: UUID?
+    private var ready = false
+    private var questionRevision = 0
+    private(set) var generation: SyncGeneration?
+    private var fenceChange: Task<SyncGeneration, any Error>?
+    private var stopping: Task<Void, Never>?
+    private var operation: Task<KnotError?, Never>?
+
+    init(repository: SyncRepository, transport: any SyncTransport, clock: any WallClock) {
+        self.repository = repository
+        self.transport = transport
+        self.clock = clock
+    }
+
+    nonisolated func statusUpdates() -> AsyncStream<SyncStatus> { updates.subscribe() }
+
+    func start() async {
+        if let stopping { await stopping.value }
+        guard run == nil else { return }
+        let id = UUID()
+        run = id
+        // A start may come from the callback of a send that stop just cancelled.
+        // The new run must initialize independently of that caller's cancellation.
+        let startup = Task { await self.prepare(id) }
+        await startup.value
+    }
+
+    private func prepare(_ id: UUID) async {
+        do {
+            _ = try await advanceFence(for: id) { [repository] () throws(KnotError) in try await repository.beginRun() }
+            try await publishIdleOrPause(for: id)
+            if run == id { ready = true }
+        } catch {
+            if run == id { updates.publish(.failed(error.code)) }
+        }
+    }
+
+    func stop() async {
+        if let stopping {
+            await stopping.value
+            return
+        }
+        guard run != nil else { return }
+        run = nil
+        ready = false
+        let previous = generation
+        let pendingFence = fenceChange
+        let active = operation
+        operation = nil
+        fenceChange = nil
+        generation = nil
+        updates.publish(.off)
+
+        let task = Task { [repository] in
+            // An account or zone transition may have advanced the store's fence while
+            // stop was entering. Invalidate that fence before cancelling transport work.
+            let latest = (try? await pendingFence?.value) ?? previous
+            if let latest { try? await repository.stop(latest) }
+            active?.cancel()
+        }
+        stopping = task
+        await task.value
+        stopping = nil
+    }
+
+    func syncNow() async throws(KnotError) {
+        if let operation {
+            if let error = await operation.value { throw error }
+            return
+        }
+        guard let id = run, ready, generation != nil, fenceChange == nil else { return }
+        let task = Task { await self.synchronize(id) }
+        operation = task
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if run == id { operation = nil }
+        if let result { throw result }
+    }
+
+    func answer(_ question: SyncQuestion, _ answer: SyncAnswer) async {
+        guard let id = run, let generation, fenceChange == nil else { return }
+        do {
+            guard try await repository.question() == question, run == id, self.generation == generation else { return }
+            guard answer == .upload else { return }
+            guard let destination = try await transport.destination() else { return }
+            try check(id, generation)
+            var fence = try await bindAccount(destination, for: id, generation: generation)
+            guard try await repository.question() == question else {
+                try await publishIdleOrPause(for: id)
+                return
+            }
+            if case .zoneRemoved = question {
+                let observation = try await transport.observeStream(in: destination)
+                try check(id, fence)
+                let identity: UUID
+                switch observation {
+                case .present(let current): identity = current
+                case .missing: identity = try await transport.createStream(in: destination)
+                }
+                fence = try await observe(.present(identity), for: id, generation: fence)
+            }
+            try check(id, fence)
+            try await repository.answer(question, answer, generation: fence)
+            questionRevision += 1
+            try await publishIdleOrPause(for: id)
+        } catch {
+            // A failed consent attempt leaves the persisted question in force.
+            _ = try? await publishIdleOrPause(for: id, failure: error)
+        }
+    }
+
+    /// An event received outside a manual sync still carries the fence of its originating run.
+    func pause(_ question: SyncQuestion, generation: SyncGeneration) async throws(KnotError) {
+        guard let id = run, self.generation == generation, fenceChange == nil else { return }
+        try await repository.setQuestion(question, generation: generation)
+        questionRevision += 1
+        try await publishIdleOrPause(for: id)
+    }
+
+    private func synchronize(_ id: UUID) async -> KnotError? {
+        do {
+            guard let initial = generation else { return nil }
+            let question = try await repository.question()
+            // Sign-in can return while its persisted question is on screen.
+            guard question == nil || question == .signedOut else { return nil }
+            try check(id, initial)
+            let destination = try await transport.destination()
+            try check(id, initial)
+            if let destination {
+                let account = try await bindAccount(destination, for: id, generation: initial)
+                try await sync(destination, for: id, generation: account)
+            } else {
+                let signedOut = try await advanceFence(for: id) { [repository] () throws(KnotError) in
+                    // The store retains the signed environment across sign-out.
+                    try await repository.transitionAccount(nil, environment: .development, generation: initial)
+                }
+                try await repository.setQuestion(.signedOut, generation: signedOut)
+            }
+            try await publishIdleOrPause(for: id)
+            return nil
+        } catch {
+            guard run == id else { return nil }
+            let question = try? await publishIdleOrPause(for: id, failure: error)
+            guard run == id else { return nil }
+            return question != nil && error.code == KnotError.cancelled.code ? nil : error
+        }
+    }
+
+    private func sync(_ destination: SyncDestination, for id: UUID, generation: SyncGeneration) async throws(KnotError)
+    {
+        guard try await repository.question() == nil else { return }
+        try check(id, generation)
+        updates.publish(.fetching)
+        let observed = try await transport.observeStream(in: destination)
+        var fence = try await observe(observed, for: id, generation: generation)
+        guard try await repository.question() == nil else { return }
+        try check(id, fence)
+        let identity: UUID
+        switch observed {
+        case .present(let known): identity = known
+        case .missing:
+            identity = try await transport.createStream(in: destination)
+            fence = try await observe(.present(identity), for: id, generation: fence)
+        }
+        let scope = StreamScope(destination: destination, identity: identity)
+
+        do {
+            try await fetch(scope, for: id, generation: fence)
+            guard try await repository.question() == nil else { return }
+            let pending = try await repository.diagnostics().pending
+            try check(id, fence)
+            updates.publish(.sending(remaining: pending))
+            try await send(scope, generation: fence)
+        } catch {
+            if error.code == KnotError.syncZoneMissing.code {
+                let latest = try await transport.observeStream(in: destination)
+                _ = try await observe(latest, for: id, generation: fence)
+            }
+            // Every subsequent attempt starts with a fetch. A cancelled send may
+            // have committed remotely even though it produced no acknowledgement.
+            throw error
+        }
+    }
+
+    private func fetch(_ scope: StreamScope, for id: UUID, generation: SyncGeneration) async throws(KnotError) {
+        let savedState = try await repository.engineState(generation: generation)
+        let stale = try await repository.needsInventory(at: clock.now(), generation: generation)
+        let inventory = savedState == nil || stale
+        let fetch = try await repository.beginFetch(
+            fullInventory: inventory, restartInventory: inventory, generation: generation)
+        try check(id, generation)
+        try await transport.fetch(WireFetch(scope: scope, state: inventory ? nil : savedState)) {
+            (event) throws(KnotError) in
+            try await self.receive(event, fetch: fetch, scope: scope, for: id, generation: generation)
+        }
+
+        // Only a successfully completed fetch of this same zone may settle deletions.
+        let observed = try await transport.observeStream(in: scope.destination)
+        guard observed == .present(scope.identity) else { throw .syncZoneMissing }
+        try check(id, generation)
+        _ = try await repository.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+    }
+
+    private func receive(
+        _ event: WireFetchEvent, fetch: UUID, scope: StreamScope, for id: UUID, generation: SyncGeneration
+    ) async throws(KnotError) {
+        try check(id, generation)
+        switch event {
+        case .batch(let records, let deletions):
+            var mapped: [SyncFetchedRecord] = []
+            for entry in records where entry.record.address.zone == .stream {
+                switch try entry.record.decode(serverDate: entry.serverDate) {
+                case .value(let record): mapped.append(record)
+                case .identity(let identity, _):
+                    guard identity == scope.identity else { throw .syncZoneMissing }
+                case .opaque: break
+                }
+            }
+            let removed = deletions.compactMap { deletion -> SyncRemoteDeletion? in
+                guard deletion.address.zone == .stream, let key = deletion.address.storeKey else { return nil }
+                return SyncRemoteDeletion(key: key, serverDate: deletion.serverDate)
+            }
+            _ = try await repository.applyFetchedBatch(mapped, deletions: removed, fetch: fetch, generation: generation)
+        case .state(let state):
+            try await repository.saveEngineState(state, generation: generation)
+        }
+    }
+
+    private func bindAccount(
+        _ destination: SyncDestination, for id: UUID, generation: SyncGeneration
+    ) async throws(KnotError) -> SyncGeneration {
+        try await advanceFence(for: id) { [repository] () throws(KnotError) in
+            try await repository.transitionAccount(
+                destination.account, environment: destination.environment, generation: generation)
+        }
+    }
+
+    private func observe(
+        _ observation: StreamObservation, for id: UUID, generation: SyncGeneration
+    ) async throws(KnotError) -> SyncGeneration {
+        try check(id, generation)
+        return try await advanceFence(for: id) { [repository] () throws(KnotError) in
+            switch observation {
+            case .present(let identity):
+                try await repository.observeZone(identity, generation: generation)
+            case .missing(let loss):
+                try await repository.observeZone(nil, loss: loss, generation: generation)
+            }
+        }
+    }
+
+    private func advanceFence(
+        for id: UUID, change: @escaping @Sendable () async throws(KnotError) -> SyncGeneration
+    ) async throws(KnotError) -> SyncGeneration {
+        guard run == id, fenceChange == nil else { throw .cancelled }
+        let task = Task { try await change() }
+        fenceChange = task
+        let result = await task.result
+        guard run == id else { throw .cancelled }
+        fenceChange = nil
+        switch result {
+        case .success(let next):
+            generation = next
+            return next
+        case .failure(let error): throw error as? KnotError ?? .unexpected
+        }
+    }
+
+    @discardableResult
+    private func publishIdleOrPause(for id: UUID, failure: KnotError? = nil) async throws(KnotError) -> SyncQuestion? {
+        while run == id {
+            let revision = questionRevision
+            let diagnostics = try await repository.diagnostics()
+            let question = try await repository.question()
+            guard run == id else { return nil }
+            guard revision == questionRevision else { continue }
+            if let question {
+                updates.publish(.paused(question))
+            } else if let failure, failure.code == KnotError.syncTransient.code {
+                updates.publish(.waiting(until: failure.context.retryAt))
+            } else if let failure, failure.code != KnotError.cancelled.code {
+                updates.publish(.failed(failure.code))
+            } else if diagnostics.recordTooLarge > 0 {
+                updates.publish(.failed(KnotError.syncLimitExceeded.code))
+            } else {
+                updates.publish(.idle(lastSuccess: diagnostics.lastSyncAt))
+            }
+            return question
+        }
+        return nil
+    }
+
+    private func check(_ id: UUID, _ expected: SyncGeneration) throws(KnotError) {
+        guard !Task.isCancelled, run == id, generation == expected else { throw .cancelled }
+    }
+}

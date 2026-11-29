@@ -1,0 +1,311 @@
+import Foundation
+import KnotCore
+import KnotFakes
+import KnotStore
+import KnotTestSupport
+import Testing
+
+@testable import KnotSync
+
+@Suite struct SyncRecoveryTests {
+    /// zone-removed-from-icloud
+    @Test("zone-removed-from-icloud", .tags(.named))
+    func removedZone() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let receipt = try await a.capture("Saved before removal")
+        try await a.sync()
+        await sim.cloud.removeStream(ReplicaSimulation.development, reason: .purged)
+
+        try await a.sync()
+        #expect(await a.status() == .paused(.zoneRemoved(.purged)))
+        #expect(try await a.notes.note(receipt.noteID)?.isShown == true)
+        await a.core.answer(.zoneRemoved(.purged), .keepPaused)
+        await a.core.stop()
+        await a.core.start()
+        #expect(await a.status() == .paused(.zoneRemoved(.purged)))
+        #expect(await sim.cloud.records(in: ReplicaSimulation.development).isEmpty)
+    }
+
+    /// fetched-change-leaves-nothing-pending
+    @Test("fetched-change-leaves-nothing-pending", .tags(.named))
+    func remoteChangesDoNotEcho() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let b = try sim.replica(1)
+        let receipt = try await a.capture("Synthetic remote note")
+        try await a.sync()
+        try await b.sync()
+        #expect(try await b.notes.note(receipt.noteID)?.isShown == true)
+        #expect(await b.transport.operations() == [.fetch(inventory: true)])
+        #expect(try await b.store.sync.diagnostics().pending == 0)
+    }
+
+    /// segment-record-arrives-before-its-note
+    @Test("segment-record-arrives-before-its-note", .tags(.named))
+    func keepsWaitingAcrossAZoneFailure() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let b = try sim.replica(1)
+        let receipt = try await a.capture("Segment arrives first")
+        let segment = try #require(receipt.segmentIDs.first)
+        try await a.sync()
+        await b.transport.afterNextFetchBatch { () throws(KnotError) in
+            #expect(try await b.notes.segment(segment) == nil)
+            throw .syncTransient
+        }
+        try await fails(.syncTransient) { try await b.sync() }
+        #expect(try await b.notes.note(NoteID.successor(ofDeleted: receipt.noteID)) == nil)
+        try await b.sync()
+        #expect(try await b.notes.segment(segment)?.noteID == receipt.noteID)
+    }
+
+    /// kill-between-batch-and-engine-state
+    @Test("kill-between-batch-and-engine-state", .tags(.named))
+    func restartsAfterBatchBeforeState() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let b = try sim.replica(1)
+        try await a.sync()
+        try await b.sync()
+        let receipt = try await a.capture("Committed before the token")
+        try await a.sync()
+        let prior = try await b.store.sync.engineState(generation: b.fence())
+        await b.transport.afterNextFetchBatch { () throws(KnotError) in
+            // The segment arrives first. Interrupt after retaining the next record, its parent.
+            await b.transport.afterNextFetchBatch { () throws(KnotError) in throw .syncTransient }
+        }
+        try await fails(.syncTransient) { try await b.sync() }
+        #expect(try await b.store.sync.engineState(generation: b.fence()) == prior)
+        #expect(try await b.notes.note(receipt.noteID)?.isShown == true)
+        let cursor = try await b.notes.cursor()
+        // Drop the first engine without stopping it and reopen its durable state.
+        try b.store.database.close()
+        let restarted = try sim.replica(1)
+        try await restarted.sync()
+        #expect(try await restarted.notes.cursor() == cursor)
+        #expect(try await restarted.store.sync.diagnostics().pending == 0)
+    }
+
+    /// store-restored-from-older-copy
+    @Test("store-restored-from-older-copy", .tags(.named))
+    func olderCopyRequiresConsentAndFreshFetch() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let install = FakeInstallIdentity()
+        let old = try sim.replica(0, install: install)
+        let other = try sim.replica(1)
+        let receipt = try await old.capture("Text in the backup")
+        let segment = try #require(receipt.segmentIDs.first)
+        try await sim.converge([old, other])
+        let device = old.store.database.deviceID
+        let cursor = try await old.notes.cursor()
+        let backup = sim.root.appending(path: "backup.sqlite")
+        try old.store.database.writeCopy(to: backup)
+        try await other.edit(segment, "An edit made after the backup")
+        try await other.sync()
+        try old.store.database.close()
+
+        let locations = old.store.database.locations
+        let report = try StoreCopies.restore(backup, at: locations, clock: old.clock, ids: old.ids)
+        install.moveToAnotherDevice()
+        let restored = try sim.replica(2, install: install, in: sim.root.appending(path: "replica-0"))
+        #expect(restored.store.database.deviceID != device)
+        #expect(restored.store.database.storeID == report.storeID)
+        #expect(restored.store.database.generation == report.generation)
+        try await fails(.cursorForeign) { _ = try await restored.notes.changes(after: cursor, limit: 10) }
+        await restored.core.start()
+        #expect(await restored.status() == .paused(.restoredStore))
+        try await restored.core.syncNow()
+        #expect(await restored.transport.operations().isEmpty)
+        #expect(try await restored.store.sync.engineState(generation: restored.fence()) == nil)
+        await restored.core.answer(.restoredStore, .upload)
+        try await restored.sync()
+        #expect(try await restored.notes.segment(segment)?.text == "An edit made after the backup")
+        #expect(await restored.transport.operations().first == .fetch(inventory: true))
+    }
+
+    /// change-of-account-with-uploads-pending
+    @Test("change-of-account-with-uploads-pending", .tags(.named))
+    func accountSwitchKeepsQueueAndRejectsOldFence() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        try await a.sync()
+        let previous = try await a.fence()
+        let receipt = try await a.capture("Only upload after permission")
+        let next = SyncDestination(account: "synthetic-other", environment: .development)
+        await a.transport.changeDestination(next)
+        try await a.sync()
+        #expect(await a.status() == .paused(.accountChanged))
+        #expect(try await a.store.sync.diagnostics().pending == 2)
+        try await fails(.cancelled) {
+            try await a.store.sync.saveEngineState(Data([5]), generation: previous)
+        }
+        await a.core.stop()
+        await a.core.start()
+        #expect(await a.status() == .paused(.accountChanged))
+        #expect(await sim.cloud.records(in: next).isEmpty)
+        await a.core.answer(.accountChanged, .upload)
+        try await a.sync()
+        #expect(await sim.cloud.records(in: next)[WireAddress(.note, receipt.noteID.description)] != nil)
+    }
+
+    /// replica-stays-away-thirty-one-days
+    @Test("replica-stays-away-thirty-one-days", .tags(.named))
+    func freshInventoryDistinguishesAcknowledgedAndUnsent() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let old = try await a.capture("The server later purged this")
+        try await a.sync()
+        let oldSegment = try #require(old.segmentIDs.first)
+        // The next capture closes the last open note. Keep that unrelated local edit
+        // on a live note rather than on the record whose absence we are reconciling.
+        a.clock.advance(by: 1)
+        _ = try await a.capture("This acknowledged note remains on the server")
+        try await a.sync()
+        await sim.cloud.advance(days: 31)
+        a.clock.advance(by: 31 * 86_400)
+        await sim.cloud.purge(
+            [WireAddress(.note, old.noteID.description), WireAddress(.segment, oldSegment.description)],
+            in: ReplicaSimulation.development, keepHistory: false)
+        let new = try await a.capture("A new note made while offline")
+        try await a.sync()
+        #expect(await a.transport.operations().filter { $0 == .fetch(inventory: true) }.count == 2)
+        #expect(try await a.notes.note(old.noteID)?.note.deletedAt != nil)
+        #expect(try await a.notes.note(new.noteID)?.isShown == true)
+        #expect(
+            await sim.cloud.records(in: ReplicaSimulation.development)[WireAddress(.note, new.noteID.description)]
+                != nil)
+    }
+
+    @Test func wholeFetchHoldsDeletionsUntilUserAnswers() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let b = try sim.replica(1)
+        let note1 = try await a.capture("First")
+        let note2 = try await a.capture("Second")
+        try await sim.converge([a, b])
+        _ = try await a.notes.delete(.note(note1.noteID))
+        _ = try await a.notes.delete(.note(note2.noteID))
+        try await a.sync()
+
+        try await b.sync()
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(await b.status() == .paused(question))
+        #expect(try await b.notes.stream(after: nil, limit: 10).notes.count == 2)
+        await b.core.stop()
+        await b.core.start()
+        #expect(await b.status() == .paused(question))
+        await b.core.answer(question, .upload)
+        try await b.sync()
+        #expect(try await b.notes.stream(after: nil, limit: 10).notes.count == 2)
+    }
+
+    @Test func committedCancelledSendFetchesBeforeRetrying() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let receipt = try await a.capture("Committed despite cancellation")
+        await a.transport.afterNextSend { () throws(KnotError) in throw .cancelled }
+        try await fails(.cancelled) { try await a.sync() }
+        #expect(
+            await sim.cloud.records(in: ReplicaSimulation.development)[WireAddress(.note, receipt.noteID.description)]
+                != nil)
+        #expect(try await a.store.sync.diagnostics().pending == 2)
+        try await a.sync()
+        #expect(
+            await a.transport.operations() == [.fetch(inventory: true), .send(2), .fetch(inventory: false), .send(2)])
+        #expect(try await a.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func onlyLimitsSplitABatch() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        _ = try await a.capture("One note and one segment")
+        await a.transport.limitBatch(to: 1)
+        try await a.sync()
+        #expect(await a.transport.operations() == [.fetch(inventory: true), .send(2), .send(1), .send(1)])
+        _ = try await a.capture("Too large even alone")
+        let pending = try await a.store.sync.diagnostics().pending
+        #expect(pending >= 2)
+        await a.transport.limitBatch(to: 0)
+        try await a.sync()
+        #expect(try await a.store.sync.diagnostics().recordTooLarge == pending)
+        #expect(await a.status() == .failed(KnotError.syncLimitExceeded.code))
+    }
+
+    @Test func stoppedRunDropsAnAcknowledgementEvenAfterRestart() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        _ = try await a.capture("Pending across off and on")
+        await a.transport.afterNextSend { () throws(KnotError) in
+            await a.core.stop()
+            await a.core.start()
+        }
+        try await a.sync()
+        #expect(try await a.store.sync.diagnostics().pending == 2)
+        try await a.sync()
+        #expect(try await a.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func aSendAcknowledgesOnlyTheVersionItCarried() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        let receipt = try await a.capture("Initial synthetic version")
+        let segment = try #require(receipt.segmentIDs.first)
+        await a.transport.afterNextSend { () throws(KnotError) in
+            _ = try await a.notes.replaceText(
+                TextReplacement(segment: segment, text: "Edited in flight", origin: .edited, writer: .app))
+        }
+        try await a.sync()
+        #expect(try await a.store.sync.diagnostics().pending == 1)
+        try await a.sync()
+        let server = await sim.cloud.records(in: ReplicaSimulation.development)
+        #expect(
+            server[WireAddress(.segment, segment.description)]?.record.fields["text"]
+                == .encryptedString("Edited in flight"))
+        #expect(try await a.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func batchesRespectTheRecordCapAndFieldBudget() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let a = try sim.replica(0)
+        for index in 0..<130 {
+            _ = try await a.capture("Synthetic capture \(index)")
+        }
+        try await a.sync()
+        #expect(await a.transport.operations() == [.fetch(inventory: true), .send(250), .send(10)])
+
+        let b = try sim.replica(1)
+        let text = String(repeating: "x", count: Limits.segmentTextBytes)
+        for _ in 0..<6 { _ = try await b.capture(text) }
+        try await b.sync()
+        // Six text fields exceed 1.5 MB, even though each record is legal alone.
+        let batches = await b.transport.operations().filter {
+            if case .send = $0 { return true }
+            return false
+        }
+        #expect(batches.count == 2)
+        #expect(try await b.store.sync.diagnostics().pending == 0)
+    }
+
+    private func fails(_ expected: KnotError, _ action: () async throws -> Void) async throws {
+        do {
+            try await action()
+            Issue.record("Expected \(expected.code)")
+        } catch let error as KnotError {
+            #expect(error.code == expected.code)
+        }
+    }
+}
