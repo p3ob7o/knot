@@ -1,5 +1,6 @@
 import Foundation
 import KnotCore
+import KnotFakes
 import KnotStore
 import KnotTestSupport
 import Testing
@@ -26,32 +27,60 @@ import Testing
         let b = try sim.replica(1)
         let receipt = try await a.capture("A note with a voice segment")
         let segment: SegmentID = a.ids.make()
-        let owners = [a.store.database.deviceID, b.store.database.deviceID].sorted()
-        let lower = try #require(owners.first)
-        let higher = try #require(owners.last)
-        let positive = "The winning device cleaned this."
         let date = a.clock.now()
-        let winning = try Segment(
-            id: segment, noteID: receipt.noteID, kind: .voice, origin: .device(a.store.database.deviceID),
-            startedAt: date, endedAt: date, text: positive, textOrigin: .cleaned, rawTranscript: "Synthetic raw",
-            processingOwner: equalGenerations ? higher : lower, ownerGeneration: 2, state: .voice(.ready))
-        let losing = try Segment(
-            id: segment, noteID: receipt.noteID, kind: .voice, origin: .device(a.store.database.deviceID),
-            startedAt: date, endedAt: date, text: "The other device cleaned this differently.", textOrigin: .cleaned,
-            rawTranscript: "Synthetic raw", processingOwner: equalGenerations ? lower : higher,
-            ownerGeneration: equalGenerations ? 2 : 1, state: .voice(.ready))
-        try await a.sync()
-        await sim.cloud.insert(try WireRecord(.segment(winning, assetUpload: nil)), in: ReplicaSimulation.development)
-        try await a.sync()
-        await sim.cloud.insert(try WireRecord(.segment(losing, assetUpload: nil)), in: ReplicaSimulation.development)
-        try await b.sync()
         try await sim.converge([a, b])
 
-        #expect(try await b.notes.segment(segment)?.text == positive)
-        #expect(try await b.notes.segment(segment)?.processingOwner == winning.processingOwner)
-        #expect(try await b.notes.segment(segment)?.ownerGeneration == 2)
-        #expect(try await b.notes.segment(segment)?.rawTranscript == "Synthetic raw")
+        let initial = try Segment(
+            id: segment, noteID: receipt.noteID, kind: .voice, origin: .device(a.store.database.deviceID),
+            startedAt: date, endedAt: date, text: "Synthetic raw", textOrigin: .rawTranscript,
+            rawTranscript: "Synthetic raw", processingOwner: a.store.database.deviceID, state: .voice(.cleaning),
+            assetID: a.ids.make())
+        await sim.cloud.insert(
+            try WireRecord(.segment(initial, assetUpload: .published)), in: ReplicaSimulation.development)
+        try await sim.converge([a, b])
+
+        let owners = [a, b].sorted { $0.store.database.deviceID < $1.store.database.deviceID }
+        let winner = equalGenerations ? owners[1] : owners[0]
+        let loser = equalGenerations ? owners[0] : owners[1]
+        let winningJob = try await takeOver(winner, segment: segment, generation: 2)
+        let losingJob = try await takeOver(loser, segment: segment, generation: equalGenerations ? 2 : 1)
+        let winningText = "The winning device cleaned this."
+        let winningResult = cleanup(winningText)
+        let losingResult = cleanup("The other device cleaned this differently.")
+        #expect(try await winner.notes.applyCleanup(winningResult, to: segment, execution: winningJob).textReplaced)
+        #expect(try await loser.notes.applyCleanup(losingResult, to: segment, execution: losingJob).textReplaced)
+        try await sim.converge([loser, winner])
+        do {
+            _ = try await loser.notes.applyCleanup(losingResult, to: segment, execution: losingJob)
+            Issue.record("The superseded worker published a second result.")
+        } catch {
+            #expect(error.code == KnotError.revisionStale.code)
+        }
+        #expect(try await loser.notes.segment(segment)?.text == winningText)
+        #expect(try await loser.notes.segment(segment)?.processingOwner == winner.store.database.deviceID)
+        #expect(try await loser.notes.segment(segment)?.ownerGeneration == 2)
+        #expect(try await loser.notes.segment(segment)?.rawTranscript == "Synthetic raw")
         try await sim.checkInvariants([a, b])
+    }
+
+    private func takeOver(_ replica: Replica, segment: SegmentID, generation: Int) async throws -> Job {
+        let read = try #require(try await replica.notes.segment(segment))
+        var note = try #require(try await replica.notes.note(read.noteID))
+        let index = try #require(note.segments.firstIndex { $0.id == segment })
+        // Use the store's fixture entry point for the local ownership change. Completion
+        // and stale execution rejection both go through the production job APIs.
+        note.segments[index].processingOwner = replica.store.database.deviceID
+        note.segments[index].ownerGeneration = generation
+        try await replica.notes.seed([note])
+        var job = try await replica.notes.saveJob(Job(id: .clean(of: segment), segmentID: segment, kind: .clean))
+        job.state = .running
+        return try await replica.notes.saveJob(job)
+    }
+
+    private func cleanup(_ text: String) -> CleanupResult {
+        CleanupResult(
+            outcome: .cleaned(body: text), title: nil,
+            provenance: CleanupProvenance(osBuild: "synthetic"), modelName: "synthetic")
     }
 
     /// segment-moved-on-two-devices-before-sync
@@ -150,7 +179,7 @@ import Testing
             Issue.record("A stale move recreated a purged record.")
             return
         }
-        #expect(error.code == KnotError.syncServerRecordChanged.code)
+        #expect(error.code == KnotError.syncUnknownItem.code)
         await a.transport.replay(replayed)
         try await a.sync()
         #expect(try await a.notes.segment(pair.segment) == nil)
@@ -185,34 +214,93 @@ import Testing
     func seededInterleavingsCheckAllInvariants(_ count: Int) async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
-        let replicas = try (0..<count).map { try sim.replica($0) }
+        let installs = (0..<count).map { _ in FakeInstallIdentity() }
+        var replicas = try installs.indices.map { try sim.replica($0, install: installs[$0]) }
         var random = SimulationRandom(state: UInt64(count))
-        let first = replicas[0]
+        let disturbances = Disturbance.allCases.shuffled(using: &random)
         var edits: [SegmentID: Set<String>] = [:]
-        for round in 0..<6 {
+        var purged: Set<WireAddress> = []
+        for (round, disturbance) in disturbances.enumerated() {
             let now = SimulatedCloud.epoch.addingTimeInterval(Double(180 * (round + 1)))
-            for replica in replicas { replica.clock.set(now) }
-            let pair = try await sim.capturePair(first)
-            try await sim.converge(replicas)
+            for (index, replica) in replicas.enumerated() {
+                replica.clock.set(now)
+                _ = try await replica.capture("Independent capture \(round)-\(index)")
+            }
+            let settingsReplica = replicas.randomElement(using: &random) ?? replicas[0]
+            var settings = try await settingsReplica.store.settings.load()
+            settings.cleanupEnabled.toggle()
+            try await settingsReplica.store.settings.applySynced(settings)
+            try await sim.converge(replicas.shuffled(using: &random))
             let shuffled = replicas.shuffled(using: &random)
             let r0 = shuffled[0]
             let r1 = shuffled[1]
+            r0.clock.advance(by: 2)
+            let pair = try await sim.capturePair(r0)
+            try await sim.converge(replicas.shuffled(using: &random))
             let new = try await moved(r0, pair.segment, from: pair.note)
+            _ = try await moved(r1, pair.segment, from: pair.note)
+            if round == 0 || Bool.random(using: &random) { try await r0.sync() }
             _ = try await r0.notes.returnToFormerNote(pair.segment, from: new)
+            try await sim.converge(replicas.shuffled(using: &random))
+
             let left = "Synthetic left edit \(round)"
             let right = "Synthetic right edit \(round)"
             try await r0.edit(pair.segment, left)
             try await r1.edit(pair.segment, right)
             edits[pair.segment] = [left, right]
-            _ = try await r0.capture("Synthetic append \(round)", placement: .window)
-            r1.clock.advance(by: 20)
+            r1.clock.set(now.addingTimeInterval(20))
             _ = try await r1.notes.delete(.note(pair.note))
+            r0.clock.set(now.addingTimeInterval(25))
+            let late = try await r0.capture("Synthetic late append \(round)", placement: .window)
+            #expect(late.noteID == pair.note)
             try await sim.converge(replicas.shuffled(using: &random))
-            let lead = try #require(try await first.notes.segment(pair.segment))
-            let conflicts = try await first.notes.note(lead.noteID)?.segments.filter { $0.conflictOf == pair.segment }
+            let lead = try #require(try await r0.notes.segment(pair.segment))
+            let conflicts = try await r0.notes.note(lead.noteID)?.segments.filter { $0.conflictOf == pair.segment }
             #expect(conflicts?.count == 1)
-            try await sim.checkInvariants(replicas, concurrentEdits: edits)
+
+            let index = Int.random(in: replicas.indices, using: &random)
+            let destination = ReplicaSimulation.development
+            switch disturbance {
+            case .restart:
+                let device = replicas[index].store.database.deviceID
+                await replicas[index].core.stop()
+                try replicas[index].store.database.close()
+                replicas[index] = try sim.replica(index, install: installs[index])
+                replicas[index].clock.set(now.addingTimeInterval(25))
+                try await replicas[index].sync()
+                #expect(replicas[index].store.database.deviceID == device)
+                #expect(await replicas[index].transport.operations().first == .fetch(inventory: false))
+            case .zoneReplacement:
+                await sim.cloud.removeStream(destination, reason: .deleted)
+                _ = await sim.cloud.create(destination)
+                for replica in replicas.shuffled(using: &random) {
+                    try await replica.sync()
+                    #expect(await replica.status() == .paused(.zoneRemoved(.deleted)))
+                    await replica.core.answer(.zoneRemoved(.deleted), .upload)
+                }
+            case .clockSkew:
+                replicas[index].clock.advance(by: 40 * 86_400)
+                try await replicas[index].sync()
+                replicas[index].clock.set(now.addingTimeInterval(25))
+            case .purge:
+                let disposable = try await r0.capture("Acknowledged before its server purge")
+                let keys =
+                    [WireAddress(.note, disposable.noteID.description)]
+                    + disposable.segmentIDs.map { WireAddress(.segment, $0.description) }
+                try await sim.converge(replicas)
+                _ = try await r0.notes.delete(.note(disposable.noteID))
+                try await sim.converge(replicas)
+                await sim.cloud.advance(days: 31)
+                await sim.cloud.purge(keys, in: destination, keepHistory: true)
+                purged.formUnion(keys)
+            }
+            try await sim.converge(replicas.shuffled(using: &random))
+            try await sim.checkInvariants(replicas, concurrentEdits: edits, excludingPurged: purged)
         }
+    }
+
+    private enum Disturbance: CaseIterable {
+        case restart, zoneReplacement, clockSkew, purge
     }
 
     /// simulation-every-order-move-undo-delete-three-replicas

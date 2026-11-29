@@ -69,12 +69,13 @@ import Testing
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let a = try sim.replica(0)
-        let b = try sim.replica(1)
+        let install = FakeInstallIdentity()
+        let b = try sim.replica(1, install: install)
         try await a.sync()
         try await b.sync()
         let receipt = try await a.capture("Committed before the token")
         try await a.sync()
-        let prior = try await b.store.sync.engineState(generation: b.fence())
+        let prior = try #require(try await b.store.sync.engineState(generation: b.fence()))
         await b.transport.afterNextFetchBatch { () throws(KnotError) in
             // The segment arrives first. Interrupt after retaining the next record, its parent.
             await b.transport.afterNextFetchBatch { () throws(KnotError) in throw .syncTransient }
@@ -85,8 +86,10 @@ import Testing
         let cursor = try await b.notes.cursor()
         // Drop the first engine without stopping it and reopen its durable state.
         try b.store.database.close()
-        let restarted = try sim.replica(1)
+        let restarted = try sim.replica(1, install: install)
         try await restarted.sync()
+        #expect(await restarted.transport.fetchTokens() == [prior])
+        #expect(try await restarted.store.sync.engineState(generation: restarted.fence()) != prior)
         #expect(try await restarted.notes.cursor() == cursor)
         #expect(try await restarted.store.sync.diagnostics().pending == 0)
     }
@@ -230,9 +233,21 @@ import Testing
         defer { sim.close() }
         let a = try sim.replica(0)
         _ = try await a.capture("One note and one segment")
+        for failure in [KnotError.syncTransient, .syncQuotaExceeded] {
+            let before = await a.transport.operations().count
+            await a.transport.failNextSend(failure)
+            try await fails(failure) { try await a.sync() }
+            #expect(Array(await a.transport.operations().dropFirst(before)).last == .send(2))
+            #expect(await a.transport.operations().count == before + 2)
+            #expect(try await a.store.sync.diagnostics().pending == 2)
+        }
+        let before = await a.transport.operations().count
         await a.transport.limitBatch(to: 1)
         try await a.sync()
-        #expect(await a.transport.operations() == [.fetch(inventory: true), .send(2), .send(1), .send(1)])
+        #expect(
+            Array(await a.transport.operations().dropFirst(before)) == [
+                .fetch(inventory: false), .send(2), .send(1), .send(1),
+            ])
         _ = try await a.capture("Too large even alone")
         let pending = try await a.store.sync.diagnostics().pending
         #expect(pending >= 2)
@@ -298,6 +313,62 @@ import Testing
         }
         #expect(batches.count == 2)
         #expect(try await b.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func consentForAnEarlierSwitchCannotAuthorizeTheNextAccount() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        _ = try await replica.capture("Keep this local until the new prompt is answered")
+        let second = SyncDestination(account: "synthetic-B", environment: .development)
+        let third = SyncDestination(account: "synthetic-C", environment: .development)
+        await replica.transport.changeDestination(second)
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.accountChanged))
+        let secondFence = try await replica.fence()
+        var prompts = replica.core.statusUpdates().makeAsyncIterator()
+        #expect(await prompts.next() == .paused(.accountChanged))
+        await replica.transport.changeDestination(third)
+        await replica.core.answer(.accountChanged, .upload)
+        #expect(try await replica.fence() != secondFence)
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(await sim.cloud.records(in: third).isEmpty)
+        #expect(try await replica.store.sync.diagnostics().pending == 2)
+        await replica.core.answer(.accountChanged, .upload)
+        try await replica.sync()
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
+        #expect(await prompts.next() == .paused(.accountChanged))
+    }
+
+    @Test func accountEventFencesTheAcknowledgementOfAnActiveSend() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        _ = try await replica.capture("Queued on the earlier account")
+        await replica.transport.afterNextSend { () throws(KnotError) in
+            guard let before = await replica.core.generation else { throw .unexpected }
+            await replica.transport.changeDestination(
+                SyncDestination(account: "synthetic-new", environment: .development))
+            try await replica.core.pause(.accountChanged, generation: before)
+            #expect(await replica.core.generation != before)
+        }
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(try await replica.store.sync.diagnostics().pending == 2)
+    }
+
+    @Test func aPartialLimitRetriesTheRejectedRecordBeforeIsolation() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        _ = try await replica.capture("Two legal records")
+        await replica.transport.partiallyLimitNextBatch()
+        try await replica.sync()
+        #expect(await replica.transport.operations() == [.fetch(inventory: true), .send(2), .send(1)])
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
+        #expect(try await replica.store.sync.diagnostics().recordTooLarge == 0)
     }
 
     private func fails(_ expected: KnotError, _ action: () async throws -> Void) async throws {

@@ -7,73 +7,121 @@ actor SyncCore: SyncEngine {
     let transport: any SyncTransport
     private let clock: any WallClock
     private let updates = SyncStatusUpdates()
+    private let beginRun: @Sendable () async throws(KnotError) -> SyncGeneration
+    private let endRun: @Sendable (SyncGeneration) async throws(KnotError) -> Void
+    private let joiningStartup: (@Sendable () async -> Void)?
 
     private var run: UUID?
     private var ready = false
     private var questionRevision = 0
     private(set) var generation: SyncGeneration?
     private var fenceChange: Task<SyncGeneration, any Error>?
-    private var stopping: Task<Void, Never>?
+    private var startup: Task<Void, Never>?
+    private var startupFailure: KnotError?
+    var isStarting: Bool { startup != nil }
+    private var stopping: (id: UUID, task: Task<Void, Never>)?
     private var operation: Task<KnotError?, Never>?
 
-    init(repository: SyncRepository, transport: any SyncTransport, clock: any WallClock) {
+    init(
+        repository: SyncRepository, transport: any SyncTransport, clock: any WallClock,
+        beginRun: (@Sendable () async throws(KnotError) -> SyncGeneration)? = nil,
+        endRun: (@Sendable (SyncGeneration) async throws(KnotError) -> Void)? = nil,
+        joiningStartup: (@Sendable () async -> Void)? = nil
+    ) {
         self.repository = repository
         self.transport = transport
         self.clock = clock
+        self.beginRun = beginRun ?? { () throws(KnotError) in try await repository.beginRun() }
+        self.endRun = endRun ?? { (generation) throws(KnotError) in try await repository.stop(generation) }
+        self.joiningStartup = joiningStartup
     }
 
     nonisolated func statusUpdates() -> AsyncStream<SyncStatus> { updates.subscribe() }
 
     func start() async {
-        if let stopping { await stopping.value }
+        if let startup {
+            await joiningStartup?()
+            await startup.value
+            return
+        }
         guard run == nil else { return }
         let id = UUID()
         run = id
+        startupFailure = nil
         // A start may come from the callback of a send that stop just cancelled.
         // The new run must initialize independently of that caller's cancellation.
-        let startup = Task { await self.prepare(id) }
-        await startup.value
+        let predecessor = stopping?.task
+        let task = Task {
+            await predecessor?.value
+            await self.prepare(id)
+        }
+        startup = task
+        await task.value
     }
 
     private func prepare(_ id: UUID) async {
         do {
-            _ = try await advanceFence(for: id) { [repository] () throws(KnotError) in try await repository.beginRun() }
+            let fence = try await advanceFence(for: id, change: beginRun)
+            if try await repository.question() == .restoredStore, let destination = try await transport.destination() {
+                try check(id, fence)
+                _ = try await bindAccount(destination, for: id, generation: fence)
+            }
             try await publishIdleOrPause(for: id)
             if run == id { ready = true }
         } catch {
-            if run == id { updates.publish(.failed(error.code)) }
+            guard run == id else { return }
+            if let generation { try? await endRun(generation) }
+            guard run == id else { return }
+            updates.publish(.failed(error.code))
+            startupFailure = error
+            generation = nil
+            run = nil
+            startup = nil
+            return
         }
+        if run == id { startup = nil }
     }
 
     func stop() async {
-        if let stopping {
-            await stopping.value
+        let predecessor = stopping?.task
+        if startupFailure != nil {
+            startupFailure = nil
+            updates.publish(.off)
+        }
+        guard run != nil else {
+            await predecessor?.value
             return
         }
-        guard run != nil else { return }
+        let id = UUID()
         run = nil
         ready = false
         let previous = generation
         let pendingFence = fenceChange
         let active = operation
         operation = nil
+        startup = nil
         fenceChange = nil
         generation = nil
         updates.publish(.off)
 
-        let task = Task { [repository] in
+        let task = Task { [endRun] in
             // An account or zone transition may have advanced the store's fence while
             // stop was entering. Invalidate that fence before cancelling transport work.
+            await predecessor?.value
             let latest = (try? await pendingFence?.value) ?? previous
-            if let latest { try? await repository.stop(latest) }
+            if let latest { try? await endRun(latest) }
             active?.cancel()
+            if self.stopping?.id == id { self.stopping = nil }
         }
-        stopping = task
+        stopping = (id, task)
         await task.value
-        stopping = nil
     }
 
     func syncNow() async throws(KnotError) {
+        if startupFailure != nil {
+            await start()
+            if let startupFailure { throw startupFailure }
+        }
         if let operation {
             if let error = await operation.value { throw error }
             return
@@ -98,10 +146,13 @@ actor SyncCore: SyncEngine {
             guard let destination = try await transport.destination() else { return }
             try check(id, generation)
             var fence = try await bindAccount(destination, for: id, generation: generation)
-            guard try await repository.question() == question else {
-                try await publishIdleOrPause(for: id)
+            // The same question name can be raised again for a different account.
+            // Refresh the prompt, but consume consent only against the original fence.
+            guard fence == generation else {
+                try await publishIdleOrPause(for: id, repeatQuestion: true)
                 return
             }
+            guard try await repository.question() == question else { return }
             if case .zoneRemoved = question {
                 let observation = try await transport.observeStream(in: destination)
                 try check(id, fence)
@@ -125,7 +176,16 @@ actor SyncCore: SyncEngine {
     /// An event received outside a manual sync still carries the fence of its originating run.
     func pause(_ question: SyncQuestion, generation: SyncGeneration) async throws(KnotError) {
         guard let id = run, self.generation == generation, fenceChange == nil else { return }
-        try await repository.setQuestion(question, generation: generation)
+        let fence: SyncGeneration
+        switch question {
+        case .accountChanged, .environmentChanged, .signedOut:
+            // Fence the old send as soon as the event arrives, even when the
+            // account event precedes the transport's authentication snapshot.
+            fence = try await advanceFence(for: id, change: beginRun)
+        default:
+            fence = generation
+        }
+        try await repository.setQuestion(question, generation: fence)
         questionRevision += 1
         try await publishIdleOrPause(for: id)
     }
@@ -280,7 +340,9 @@ actor SyncCore: SyncEngine {
     }
 
     @discardableResult
-    private func publishIdleOrPause(for id: UUID, failure: KnotError? = nil) async throws(KnotError) -> SyncQuestion? {
+    private func publishIdleOrPause(
+        for id: UUID, failure: KnotError? = nil, repeatQuestion: Bool = false
+    ) async throws(KnotError) -> SyncQuestion? {
         while run == id {
             let revision = questionRevision
             let diagnostics = try await repository.diagnostics()
@@ -288,7 +350,7 @@ actor SyncCore: SyncEngine {
             guard run == id else { return nil }
             guard revision == questionRevision else { continue }
             if let question {
-                updates.publish(.paused(question))
+                updates.publish(.paused(question), repeatCurrent: repeatQuestion)
             } else if let failure, failure.code == KnotError.syncTransient.code {
                 updates.publish(.waiting(until: failure.context.retryAt))
             } else if let failure, failure.code != KnotError.cancelled.code {
@@ -304,6 +366,11 @@ actor SyncCore: SyncEngine {
     }
 
     private func check(_ id: UUID, _ expected: SyncGeneration) throws(KnotError) {
-        guard !Task.isCancelled, run == id, generation == expected else { throw .cancelled }
+        guard run == id else { throw .cancelled }
+        try checkFence(expected)
+    }
+
+    func checkFence(_ expected: SyncGeneration) throws(KnotError) {
+        guard !Task.isCancelled, fenceChange == nil, generation == expected else { throw .cancelled }
     }
 }

@@ -1,10 +1,20 @@
 import Foundation
+import GRDB
 import KnotCore
 import KnotFakes
-import KnotStore
 import Testing
 
+@testable import KnotStore
 @testable import KnotSync
+
+actor CaptureAcknowledgements {
+    private(set) var keys: Set<WireAddress> = []
+
+    func record(_ receipt: CaptureReceipt) {
+        keys.insert(WireAddress(.note, receipt.noteID.description))
+        keys.formUnion(receipt.segmentIDs.map { WireAddress(.segment, $0.description) })
+    }
+}
 
 struct Replica: Sendable {
     let store: OpenedStore
@@ -12,10 +22,14 @@ struct Replica: Sendable {
     let ids: SeededIDGenerator
     let transport: SimulatedTransport
     let core: SyncCore
+    let acknowledgements: CaptureAcknowledgements
 
-    init(root: URL, seed: UInt64, transport: SimulatedTransport, install: FakeInstallIdentity, clock: FakeClock) throws
-    {
+    init(
+        root: URL, seed: UInt64, transport: SimulatedTransport, install: FakeInstallIdentity,
+        clock: FakeClock, acknowledgements: CaptureAcknowledgements
+    ) throws {
         self.clock = clock
+        self.acknowledgements = acknowledgements
         ids = SeededIDGenerator(seed: seed, clock: clock)
         self.transport = transport
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -29,12 +43,14 @@ struct Replica: Sendable {
 
     func capture(_ text: String, placement: CapturePlacement = .newNote) async throws -> CaptureReceipt {
         let now = clock.now()
-        return try await notes.record(
+        let receipt = try await notes.record(
             NewCapture(
                 id: ids.make(), kind: .typed,
                 origin: CaptureOrigin(source: .device(store.database.deviceID), surface: .app),
                 launchID: ids.make(), placement: placement, startedAt: now, endedAt: now, body: .text(text), revision: 1
             ))
+        await acknowledgements.record(receipt)
+        return receipt
     }
 
     func edit(_ segment: SegmentID, _ text: String) async throws {
@@ -58,6 +74,7 @@ struct ReplicaSimulation {
     static let development = SyncDestination(account: "synthetic-account", environment: .development)
     static let production = SyncDestination(account: "synthetic-account", environment: .production)
     let cloud = SimulatedCloud()
+    let acknowledgements = CaptureAcknowledgements()
     let root: URL
 
     init() throws {
@@ -73,7 +90,7 @@ struct ReplicaSimulation {
         try Replica(
             root: location ?? root.appending(path: "replica-\(number)"), seed: UInt64(100 + number),
             transport: SimulatedTransport(cloud, destination: Self.development),
-            install: install, clock: FakeClock(SimulatedCloud.epoch))
+            install: install, clock: FakeClock(SimulatedCloud.epoch), acknowledgements: acknowledgements)
     }
 
     func capturePair(_ replica: Replica) async throws -> (note: NoteID, segment: SegmentID) {
@@ -107,18 +124,21 @@ struct ReplicaSimulation {
         concurrentEdits: [SegmentID: Set<String>] = [:], excludingPurged: Set<WireAddress> = []
     ) async throws {
         let remote = await cloud.records(in: destination)
-        let known = remote.keys.filter { $0.kind == "Note" || $0.kind == "Segment" }
-        let acknowledged = await cloud.acknowledged().filter { $0.kind == "Segment" || $0.kind == "Note" }
-        #expect(acknowledged.subtracting(excludingPurged).isSubset(of: Set(known)))
+        let baseline = try await replicas.first?.snapshot()
+        let replayedDeletions = await cloud.hardDeletionCount(in: destination)
+        let acknowledged = await acknowledgements.keys.subtracting(excludingPurged)
+        #expect(acknowledged.isSubset(of: Set(remote.keys)))
 
         for replica in replicas {
+            let snapshot = try await replica.snapshot()
+            #expect(snapshot == baseline)
+            #expect(acknowledged.isSubset(of: Set(snapshot.keys)))
             var expectedVisible: Set<NoteID> = []
             var placed: Set<SegmentID> = []
-            for key in known where key.kind == "Note" {
-                let id = try #require(NoteID(key.name))
+            for (address, fields) in snapshot where address.kind == "Note" {
+                let id = try #require(NoteID(address.name))
                 let row = try #require(try await replica.notes.note(id))
-                let encoded = try WireRecord(.note(row.note))
-                #expect(encoded.fields == remote[key]?.record.fields)
+                if let record = remote[address] { #expect(fields == record.record.fields) }
                 if row.note.deletedAt == nil && !row.liveSegments.isEmpty { expectedVisible.insert(id) }
                 for segment in row.segments {
                     #expect(segment.noteID == id)
@@ -127,34 +147,50 @@ struct ReplicaSimulation {
                         #expect(segment.startedAt <= deleted)
                     }
                     if let source = segment.conflictOf {
-                        #expect(concurrentEdits[source]?.contains(segment.text) == true)
+                        let authors = concurrentEdits[source] ?? []
+                        #expect(authors.count >= 2 && authors.contains(segment.text))
                     }
                 }
             }
-            for key in known where key.kind == "Segment" {
-                let id = try #require(SegmentID(key.name))
-                let row = try #require(try await replica.notes.segment(id))
-                let remoteRecord = try #require(remote[key]?.record)
-                let upload: AssetUpload?
-                if case .string(let raw) = remoteRecord.fields["assetUpload"] {
-                    upload = AssetUpload(rawValue: raw)
-                } else {
-                    upload = nil
-                }
-                let encoded = try WireRecord(.segment(row.segment, assetUpload: upload))
-                #expect(encoded.fields == remoteRecord.fields)
+            for (address, save) in remote where address.storeKey != nil {
+                #expect(snapshot[address] == save.record.fields)
             }
-            #expect(placed == Set(known.filter { $0.kind == "Segment" }.compactMap { SegmentID($0.name) }))
+            #expect(placed == Set(snapshot.keys.filter { $0.kind == "Segment" }.compactMap { SegmentID($0.name) }))
             let visible = try await replica.notes.stream(after: nil, limit: 100).notes
             #expect(Set(visible.map(\.note.id)) == expectedVisible)
             #expect(visible.allSatisfy { !$0.liveSegments.isEmpty })
 
             let cursor = try await replica.notes.cursor()
             let prior = try await replica.store.sync.diagnostics()
+            let delivered = await replica.transport.deletionsDelivered
             await replica.transport.replayNextFetch()
             try await replica.sync()
+            #expect(await replica.transport.deletionsDelivered - delivered == replayedDeletions)
+            #expect(try await replica.snapshot() == snapshot)
             #expect(try await replica.notes.cursor() == cursor)
             #expect(try await replica.store.sync.diagnostics().pending == prior.pending)
+        }
+    }
+}
+
+extension Replica {
+    /// Enumerate the local projection independently of the server, including empty and deleted notes.
+    func snapshot() async throws -> [WireAddress: [String: WireField]] {
+        try await notes.read { tx in
+            let noteIDs = try String.fetchAll(tx.db, sql: "SELECT id FROM note")
+            let segmentIDs = try String.fetchAll(tx.db, sql: "SELECT id FROM segment")
+            let keys =
+                noteIDs.map { SyncRecordKey(.note, $0) }
+                + segmentIDs.map { SyncRecordKey(.segment, $0) }
+                + SettingKey.allCases.filter { $0.scope == .synced }.map { SyncRecordKey(.setting, $0.rawValue) }
+            var result: [WireAddress: [String: WireField]] = [:]
+            for key in keys {
+                if let value = try tx.syncValue(key) {
+                    let record = try WireRecord(value)
+                    result[record.address] = record.fields
+                }
+            }
+            return result
         }
     }
 }

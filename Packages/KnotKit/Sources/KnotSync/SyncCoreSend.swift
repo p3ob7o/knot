@@ -22,7 +22,7 @@ extension SyncCore {
         let send = try await repository.beginSend(generation: generation)
         do throws(KnotError) {
             while true {
-                guard !Task.isCancelled, self.generation == generation else { throw KnotError.cancelled }
+                try checkFence(generation)
                 let pending = try await repository.nextPendingRecords(send: send, generation: generation) { candidate in
                     guard let outgoing = try? Outgoing(candidate) else { return .skip }
                     switch outgoing.change {
@@ -47,18 +47,19 @@ extension SyncCore {
     private func sendBatch(
         _ batch: [Outgoing], in scope: StreamScope, send: UUID, generation: SyncGeneration
     ) async throws(KnotError) {
-        guard !Task.isCancelled, self.generation == generation else { throw KnotError.cancelled }
+        try checkFence(generation)
         guard try await repository.question() == nil else { throw KnotError.cancelled }
-        guard !Task.isCancelled, self.generation == generation else { throw KnotError.cancelled }
+        try checkFence(generation)
         let response: [WireAddress: WireSendResult]
         do throws(KnotError) {
             response = try await transport.send(batch.map(\.change), in: scope)
         } catch {
             guard error.code == KnotError.syncLimitExceeded.code else { throw error }
+            try checkFence(generation)
             try await split(batch, in: scope, send: send, generation: generation)
             return
         }
-        guard !Task.isCancelled, self.generation == generation else { throw KnotError.cancelled }
+        try checkFence(generation)
         var sent: [SyncSentRecord] = []
         var limited: [Outgoing] = []
         var failure: KnotError?
@@ -76,7 +77,11 @@ extension SyncCore {
         }
         try await repository.recordSentBatch(sent, send: send, generation: generation)
         if let failure { throw failure }
-        if !limited.isEmpty { try await split(limited, in: scope, send: send, generation: generation) }
+        if limited.count == batch.count {
+            try await split(batch, in: scope, send: send, generation: generation)
+        } else if !limited.isEmpty {
+            try await sendBatch(limited, in: scope, send: send, generation: generation)
+        }
     }
 
     private func split(

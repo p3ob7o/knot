@@ -24,9 +24,9 @@ final class SyncStatusUpdates: Sendable {
         return stream
     }
 
-    func publish(_ status: SyncStatus) {
+    func publish(_ status: SyncStatus, repeatCurrent: Bool = false) {
         state.withLock {
-            guard $0.status != status else { return }
+            guard repeatCurrent || $0.status != status else { return }
             $0.status = status
             for listener in $0.listeners.values { listener.yield(status) }
         }

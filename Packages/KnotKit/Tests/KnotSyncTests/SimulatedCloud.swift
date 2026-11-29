@@ -57,6 +57,13 @@ actor SimulatedCloud {
 
     func acknowledged() -> Set<WireAddress> { seenSaves }
 
+    func hardDeletionCount(in destination: SyncDestination) -> Int {
+        streams[destination]?.latest.values.count {
+            if case .delete = $0 { return true }
+            return false
+        } ?? 0
+    }
+
     func records(in destination: SyncDestination) -> [WireAddress: WireSave] {
         streams[destination]?.current ?? [:]
     }
@@ -104,6 +111,11 @@ actor SimulatedCloud {
             }
         } else {
             records = Array(zone.current.values)
+            if replayInventory {
+                for change in zone.latest.values {
+                    if case .delete(let deletion, _) = change { deletions.append(deletion) }
+                }
+            }
         }
         // Segment-first delivery exercises orphan staging both within and across batches.
         return (
@@ -125,6 +137,10 @@ actor SimulatedCloud {
             let current = streams[scope.destination]?.current[address]
             switch change {
             case .save(let record):
+                if current == nil, record.systemFields != nil {
+                    result[address] = .rejected(.syncUnknownItem)
+                    continue
+                }
                 guard record.systemFields == current?.record.systemFields else {
                     result[address] = .rejected(.syncServerRecordChanged)
                     continue
@@ -179,6 +195,10 @@ actor SimulatedTransport: SyncTransport {
     private let cloud: SimulatedCloud
     private var current: SyncDestination?
     private var failure: KnotError?
+    private var sendFailure: KnotError?
+    private var partialLimit = false
+    private var tokens: [Data?] = []
+    private(set) var deletionsDelivered = 0
     private var lossOnSend: ZoneLoss?
     private var fetchHook: (@Sendable () async throws(KnotError) -> Void)?
     private var sendHook: (@Sendable () async throws(KnotError) -> Void)?
@@ -199,6 +219,9 @@ actor SimulatedTransport: SyncTransport {
     }
 
     func changeDestination(_ destination: SyncDestination?) { current = destination }
+    func failNextSend(_ error: KnotError) { sendFailure = error }
+    func partiallyLimitNextBatch() { partialLimit = true }
+    func fetchTokens() -> [Data?] { tokens }
     func failNextFetch(_ error: KnotError) { failure = error }
     func loseOnNextSend(_ loss: ZoneLoss) { lossOnSend = loss }
     func afterNextFetchBatch(_ hook: @escaping @Sendable () async throws(KnotError) -> Void) { fetchHook = hook }
@@ -226,6 +249,7 @@ actor SimulatedTransport: SyncTransport {
     ) async throws(KnotError) {
         try check(request.scope.destination)
         log.append(.fetch(inventory: request.state == nil))
+        tokens.append(request.state)
         if let failure {
             self.failure = nil
             throw failure
@@ -246,6 +270,7 @@ actor SimulatedTransport: SyncTransport {
         }
         for deletion in delivery.deletions {
             try await receive(.batch(records: [], deletions: [deletion]))
+            deletionsDelivered += 1
         }
         try check(request.scope.destination)
         try await receive(.state(delivery.state))
@@ -256,13 +281,24 @@ actor SimulatedTransport: SyncTransport {
     {
         try check(scope.destination)
         log.append(.send(changes.count))
+        if let sendFailure {
+            self.sendFailure = nil
+            throw sendFailure
+        }
         if let maxBatch, changes.count > maxBatch { throw .syncLimitExceeded }
         if let lossOnSend {
             self.lossOnSend = nil
             await cloud.removeStream(scope.destination, reason: lossOnSend)
             throw .syncZoneMissing
         }
-        let response = try await cloud.send(changes, in: scope)
+        var response: [WireAddress: WireSendResult]
+        if partialLimit, changes.count > 1, let last = changes.last {
+            partialLimit = false
+            response = try await cloud.send(Array(changes.dropLast()), in: scope)
+            response[last.address] = .rejected(.syncLimitExceeded)
+        } else {
+            response = try await cloud.send(changes, in: scope)
+        }
         if let hook = sendHook {
             sendHook = nil
             try await hook()
