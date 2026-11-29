@@ -192,36 +192,34 @@ public struct SyncRepository: Sendable {
             var fetched = false
             if case .largeDelete = question, let fetchID = control.fetchID, let zone = try control.activeZone() {
                 fetched = !SyncControl.requiresInventory(try control.state())
-                // A save can start afresh once sends are allowed. An outstanding
-                // unknownItem recovery still needs the old evidence for its required inventory.
-                let resetEvidence =
-                    fetched
-                    ? """
-                    , synced_digest = NULL, synced_text_digest = NULL, synced_deleted_at = NULL,
-                    synced_version = NULL, held_live_digest = NULL, server_modified_at = NULL,
-                    server_deleted_at = NULL,
-                    opaque_fields_floor = COALESCE(opaque_fields_floor,
-                        CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
-                    """
-                    : ""
+                // An outstanding unknownItem recovery still needs the old evidence
+                // for its required inventory.
+                if fetched {
+                    try tx.db.execute(
+                        sql: """
+                            UPDATE sync_record SET system_fields = NULL, synced_digest = NULL, synced_text_digest = NULL,
+                                synced_deleted_at = NULL, synced_version = NULL, held_live_digest = NULL,
+                                server_modified_at = NULL, server_deleted_at = NULL,
+                                opaque_fields_floor = COALESCE(opaque_fields_floor,
+                                    CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
+                            WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                                AND remote_deleted = 0
+                                AND (record_type, record_id) IN (
+                                    SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
+                            """, arguments: zone + [fetchID])
+                }
                 try tx.db.execute(
                     sql: """
-                        UPDATE sync_record SET system_fields = NULL\(resetEvidence)
-                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
-                            AND remote_deleted = 0
-                            AND (record_type, record_id) IN (
-                                SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
-                        """, arguments: zone + [fetchID])
-                try tx.db.execute(
-                    sql: """
-                        UPDATE sync_record SET keep_local = 1, declined_delete_at = (
-                            SELECT server_date FROM sync_held AS h WHERE h.fetch_id = ?
-                                AND h.record_type = sync_record.record_type AND h.record_id = sync_record.record_id)
-                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
-                            AND (remote_deleted = 0 OR held_live_digest IS NOT NULL)
-                            AND (record_type, record_id) IN (
-                                SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND (? OR hard = 0))
-                        """, arguments: [fetchID] + zone + [fetchID, fetched])
+                        INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
+                            keep_local, declined_delete_at)
+                        SELECT ?, ?, ?, record_type, record_id, (? OR hard = 0), server_date
+                        FROM sync_held WHERE fetch_id = ? AND record_type != ?
+                        ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
+                        DO UPDATE SET keep_local = MAX(sync_record.keep_local, excluded.keep_local),
+                            declined_delete_at = MAX(COALESCE(sync_record.declined_delete_at, excluded.declined_delete_at),
+                                excluded.declined_delete_at)
+                        WHERE sync_record.remote_deleted = 0 OR sync_record.held_live_digest IS NOT NULL
+                        """, arguments: zone + [fetched, fetchID, SyncMerge.opaqueDeletionKind])
                 try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
             }
             try control.clearFetch()

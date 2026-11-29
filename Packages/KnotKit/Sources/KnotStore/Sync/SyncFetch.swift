@@ -228,7 +228,10 @@ struct SyncMerge {
     func supersedesDeletion(_ key: SyncRecordKey, at date: Date) throws -> Bool {
         let evidence = try tx.evidence(key, zone: zone)
         if let declined: Double = evidence?["declined_delete_at"], declined >= date.stored { return true }
-        let known: Double? = evidence?["server_modified_at"]
+        return try hasNewerSave(key, than: date, known: evidence?["server_modified_at"])
+    }
+
+    private func hasNewerSave(_ key: SyncRecordKey, than date: Date, known: Double?) throws -> Bool {
         if let known, known > date.stored { return true }
         guard key.kind == .segment else { return false }
         return try Bool.fetchOne(
@@ -281,9 +284,12 @@ struct SyncMerge {
             let date = Date(stored: row["deleted_at"])
             let serverDate = Date(stored: row["server_date"])
             let hard: Bool = row["hard"]
-            guard try !supersedesDeletion(key, at: serverDate) else { continue }
+            let evidence = try tx.evidence(key, zone: zone)
+            // Explicit replays were filtered on arrival. An inventory can independently
+            // establish absence even when its newest observed date equals a declined event.
+            guard try !hasNewerSave(key, than: serverDate, known: evidence?["server_modified_at"]) else { continue }
             if hard, kind == .segment, try isUnsentCapture(key),
-                (try tx.evidence(key, zone: zone)?["declined_delete_at"] as Double?) == nil
+                (evidence?["declined_delete_at"] as Double?) == nil
             {
                 continue
             }
