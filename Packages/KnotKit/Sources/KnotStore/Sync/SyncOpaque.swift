@@ -214,14 +214,15 @@ extension StoreTransaction {
                 """)
     }
 
-    /// Keep the last accepted save date as the replay floor until the retained payload uploads.
+    /// Keep the held deletion date as the replay floor until the retained payload uploads.
     func clearHeldOpaqueArchives(in zone: StatementArguments, fetchID: String) throws {
         try db.execute(
             sql: """
-                UPDATE sync_opaque_record SET system_fields = NULL
-                WHERE \(Self.opaqueZonePredicate) AND EXISTS (
-                    SELECT 1 FROM sync_held AS h WHERE h.fetch_id = ? AND h.record_type = 'opaque'
-                        AND h.record_id = sync_opaque_record.queue_id AND h.server_date >= sync_opaque_record.server_date)
+                UPDATE sync_opaque_record AS r
+                SET system_fields = NULL, server_date = MAX(r.server_date, h.server_date)
+                FROM sync_held AS h
+                WHERE \(Self.opaqueZonePredicate) AND h.fetch_id = ? AND h.record_type = 'opaque'
+                    AND h.record_id = r.queue_id AND h.server_date >= r.server_date
                 """, arguments: zone + [fetchID])
     }
 }

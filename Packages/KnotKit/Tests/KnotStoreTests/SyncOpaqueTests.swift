@@ -205,7 +205,7 @@ extension SyncStoreTests {
         #expect(try await replica.sync.diagnostics().synced == 7)
 
         try await replica.sync.answer(question, .upload, generation: replica.generation)
-        for minute in [0.0, 1.0] {
+        for minute in [0.0, 1.0, 1.5, 2.0] {
             let replay = SyncFetchedOpaqueRecord(
                 key: reported.key, payload: Data("Stale synthetic payload".utf8), systemFields: Data([0]),
                 serverDate: replica.captures.at(minute))
@@ -231,6 +231,14 @@ extension SyncStoreTests {
             #expect(kept.payload == entry.payload)
             #expect(kept.systemFields == (entry.key == outside.key ? outside.systemFields : nil))
         }
+        let newer = SyncFetchedOpaqueRecord(
+            key: reported.key, payload: Data("Newer synthetic payload".utf8), systemFields: Data([3]),
+            serverDate: replica.captures.at(3))
+        try await fetchOpaque(newer, replica: replica)
+        let updated = try #require(await replica.sync.opaqueRecord(reported.key, generation: replica.generation))
+        #expect(updated.payload == newer.payload)
+        #expect(updated.systemFields == newer.systemFields)
+        #expect(updated.pendingVersion == nil)
         expectConsistent(replica.db)
     }
 
