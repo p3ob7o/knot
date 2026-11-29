@@ -79,6 +79,7 @@ targets:
     platform: macOS
     sources:
       - UnitTests
+      - Sources/GateWindowAccessibility.swift
       - Sources/CarbonHotkeys.swift
       - Sources/HotkeyGesture.swift
       - Sources/MacCaptureCoordinator.swift

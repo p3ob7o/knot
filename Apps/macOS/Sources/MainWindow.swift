@@ -24,6 +24,9 @@ struct MainWindow: View {
                 stream: shell.stream, search: shell.search, showsInlineSearch: false,
                 isRestoring: syncStatus == .fetching && !restoredStream, open: shell.open
             )
+            #if DEBUG
+                .gateStreamAccessibility(enabled: TwoProcessGate.isEnabled)
+            #endif
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
             .background(theme.colors[.background])

@@ -259,7 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
             if TwoProcessGate.isEnabled {
                 // The scene's .presented launch behavior opens the window without a menu action.
-                gateTermination = TwoProcessGate.listenForTermination()
+                gateTermination = TwoProcessGate.listenForTermination(shell: shell)
                 shell.start()
                 return
             }
@@ -401,8 +401,5 @@ final class QuitReply {
         guard !sent else { return }
         sent = true
         application.reply(toApplicationShouldTerminate: true)
-        #if DEBUG
-            if TwoProcessGate.isEnabled { TwoProcessGate.wakeApplication(application) }
-        #endif
     }
 }

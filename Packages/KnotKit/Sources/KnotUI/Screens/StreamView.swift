@@ -1,6 +1,37 @@
 #if !os(watchOS)
     import KnotCore
     import SwiftUI
+    #if DEBUG && os(macOS)
+        import AppKit
+
+        extension EnvironmentValues {
+            @Entry fileprivate var gateStreamAccessibilityEnabled = false
+        }
+
+        extension View {
+            public func gateStreamAccessibility(enabled: Bool) -> some View {
+                environment(\.gateStreamAccessibilityEnabled, enabled)
+            }
+        }
+
+        /// The in-process gate can read this native view even when SwiftUI's list exposes
+        /// only a reparented accessibility proxy. Keep it out of the user-facing AX tree.
+        private struct GateStreamMarker: NSViewRepresentable {
+            var identifier: String? = nil
+            var title: String? = nil
+
+            func makeNSView(context: Context) -> NSView {
+                let view = NSView()
+                view.setAccessibilityElement(false)
+                return view
+            }
+
+            func updateNSView(_ view: NSView, context: Context) {
+                view.setAccessibilityIdentifier(identifier)
+                view.setAccessibilityTitle(title)
+            }
+        }
+    #endif
 
     /// The stream, with search above it. A thin view: the behaviour is in `StreamViewModel` and
     /// `SearchViewModel`. The Watch shows no stream (docs/product-spec.md §6).
@@ -9,6 +40,7 @@
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
         #if DEBUG && os(macOS)
             @State private var initialLoadFinished = false
+            @Environment(\.gateStreamAccessibilityEnabled) private var gateStreamAccessibilityEnabled
         #endif
         let stream: StreamViewModel
         let search: SearchViewModel
@@ -113,11 +145,15 @@
             .task { await stream.observeChanges() }
         }
 
-        private func emptyState(_ content: FirstRunContent) -> FirstRunView {
+        private func emptyState(_ content: FirstRunContent) -> some View {
             #if DEBUG && os(macOS)
                 var view = FirstRunView(content, onOpen: openSetupRow, onDismiss: stream.dismissSetupRow)
                 view.initialLoadFinished = initialLoadFinished
-                return view
+                return view.background {
+                    if gateStreamAccessibilityEnabled && initialLoadFinished {
+                        GateStreamMarker(identifier: "stream.empty.loaded")
+                    }
+                }
             #else
                 FirstRunView(content, onOpen: openSetupRow, onDismiss: stream.dismissSetupRow)
             #endif
@@ -130,6 +166,13 @@
                 StreamRowView(row)
             }
             .buttonStyle(.plain)
+            #if DEBUG && os(macOS)
+                .background {
+                    if gateStreamAccessibilityEnabled {
+                        GateStreamMarker(title: row.title)
+                    }
+                }
+            #endif
         }
     }
 #endif

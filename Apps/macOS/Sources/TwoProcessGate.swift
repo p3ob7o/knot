@@ -17,6 +17,7 @@
         }
 
         private static var observation = Observation()
+        private static var isStopping = false
 
         static var isEnabled: Bool {
             let environment = ProcessInfo.processInfo.environment
@@ -49,73 +50,21 @@
                 observation.hasWindow = window.map { $0.isVisible && !$0.isMiniaturized } ?? false
                 observation.visitedCount = 0
                 if let window, observation.hasWindow {
-                    if observation.ready {
-                        if contains(
-                            in: window,
-                            matching: {
-                                $0.accessibilityLabel()?.contains(fixture) == true
-                                    || $0.accessibilityTitle()?.contains(fixture) == true
-                                    || ($0.accessibilityValue() as? String)?.contains(fixture) == true
-                            })
-                        {
+                    let scan = GateWindowAccessibility.scan(
+                        window, for: observation.ready ? .text(fixture) : .identifier("stream.empty.loaded"))
+                    observation.visitedCount = scan.visitedCount
+                    if scan.found {
+                        if observation.ready {
                             observation.noteVisible = true
                             mark("two-process: note visible")
                             return
                         }
-                    } else if contains(
-                        in: window,
-                        matching: {
-                            $0.accessibilityIdentifier() == "stream.empty.loaded"
-                        })
-                    {
                         observation.ready = true
                         mark("two-process: app ready")
                     }
                 }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             }
-        }
-
-        private static func contains(
-            in window: NSWindow, matching predicate: (any NSAccessibilityProtocol) -> Bool
-        ) -> Bool {
-            // Keep discovered elements alive for this scan so AppKit cannot reuse their identities.
-            var elements: [any NSAccessibilityProtocol] = [window]
-            var visited: Set<ObjectIdentifier> = [ObjectIdentifier(window)]
-            func append(_ children: [Any]) {
-                for case let child as any NSAccessibilityProtocol in children {
-                    if visited.insert(ObjectIdentifier(child as AnyObject)).inserted { elements.append(child) }
-                }
-            }
-            if let content = window.contentView { append([content]) }
-            var index = 0
-            while index < elements.count {
-                let element = elements[index]
-                index += 1
-                observation.visitedCount = index
-                if predicate(element), isVisible(element, in: window) { return true }
-                // AppKit can put private cell proxies in its typed accessibility arrays.
-                append(element.accessibilityChildren() ?? [])
-                if let view = element as? NSView { append(view.subviews) }
-                if let table = element as? NSTableView {
-                    for row in 0..<table.numberOfRows {
-                        if let view = table.rowView(atRow: row, makeIfNecessary: false) { append([view]) }
-                    }
-                }
-            }
-            return false
-        }
-
-        private static func isVisible(_ element: any NSAccessibilityProtocol, in window: NSWindow) -> Bool {
-            var frame = element.accessibilityFrame()
-            if let view = element as? NSView {
-                guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
-                if frame.isEmpty {
-                    frame = window.convertToScreen(view.convert(view.bounds, to: nil))
-                }
-            }
-            let overlap = frame.intersection(window.frame)
-            return !overlap.isNull && overlap.width > 0 && overlap.height > 0
         }
 
         private static func reportIncompleteObservation() {
@@ -132,28 +81,22 @@
             FileHandle.standardOutput.write(Data((line + "\n").utf8))
         }
 
-        static func listenForTermination() -> any DispatchSourceSignal {
+        static func listenForTermination(shell: Shell) -> any DispatchSourceSignal {
             signal(SIGTERM, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
             source.setEventHandler {
-                MainActor.assumeIsolated {
+                Task { @MainActor in
+                    guard !isStopping else { return }
+                    isStopping = true
                     reportIncompleteObservation()
-                    NSApp.terminate(nil)
-                    wakeApplication(NSApp)
+                    await shell.recording.stopAndSettle()
+                    let flushed = await shell.flush()
+                    shell.recording.shutDown()
+                    exit(flushed ? 0 : 1)
                 }
             }
             source.resume()
             return source
-        }
-
-        static func wakeApplication(_ application: NSApplication) {
-            // Post a private AppKit event so an idle run loop can finish termination.
-            if let event = NSEvent.otherEvent(
-                with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0)
-            {
-                application.postEvent(event, atStart: true)
-            }
         }
 
         // Run before SwiftUI starts, with the same sandbox and worktree identifier. This
