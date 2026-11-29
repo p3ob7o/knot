@@ -233,7 +233,7 @@ extension StoreTransaction {
                     synced_version = excluded.synced_version,
                     remote_deleted = excluded.remote_deleted, server_modified_at = excluded.server_modified_at,
                     server_deleted_at = excluded.server_deleted_at,
-                    opaque_fields = excluded.opaque_fields
+                    opaque_fields = excluded.opaque_fields, held_live_digest = NULL
                 WHERE sync_record.server_modified_at IS NULL
                     OR sync_record.server_modified_at <= excluded.server_modified_at
                 """,

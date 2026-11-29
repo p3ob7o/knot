@@ -20,6 +20,10 @@ extension StoreSchema {
         try db.execute(sql: version4)
     }
 
+    static func migrateToVersion5(_ db: Database) throws {
+        try db.execute(sql: "ALTER TABLE sync_record ADD COLUMN held_live_digest BLOB")
+    }
+
     private static let version4 = """
         ALTER TABLE store_meta ADD COLUMN install_fingerprint BLOB;
         ALTER TABLE job ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 0;

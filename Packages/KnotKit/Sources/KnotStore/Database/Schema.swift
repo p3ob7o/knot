@@ -22,6 +22,7 @@ public enum StoreSchema {
     public static let migrations: [Migration] = [
         Migration(version: 1, apply: createVersion1), Migration(version: 2, apply: migrateToVersion2),
         Migration(version: 3, apply: migrateToVersion3), Migration(version: 4, apply: migrateToVersion4),
+        Migration(version: 5, apply: migrateToVersion5),
     ]
 
     /// One numbered step of the schema. It runs inside the migration's transaction.

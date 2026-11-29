@@ -415,9 +415,23 @@ extension SyncStoreTests {
         await expectFailure(.revisionStale) { try await port.applyCleanup(cleanup, to: voiceID) }
         await expectFailure(.revisionStale) { try await port.applyRecognition(recognition, to: inkID) }
 
-        let transcribe = try await start(drafts[0])
-        let clean = try await start(drafts[1])
-        let recognise = try await start(drafts[2])
+        var retries: [Job] = []
+        for draft in drafts {
+            var failed = try await replica.notes.saveJob(draft)
+            failed.state = .failed("synthetic_failure")
+            var retry = try await replica.notes.saveJob(failed)
+            retry.state = .queued
+            retries.append(retry)
+        }
+        await expectFailure(.revisionStale) {
+            try await port.appendTranscript(transcription, to: voiceID, job: oldTranscribe.id)
+        }
+        await expectFailure(.revisionStale) { try await port.applyCleanup(cleanup, to: voiceID) }
+        await expectFailure(.revisionStale) { try await port.applyRecognition(recognition, to: inkID) }
+
+        let transcribe = try await start(retries[0])
+        let clean = try await start(retries[1])
+        let recognise = try await start(retries[2])
         #expect(transcribe.revision > oldTranscribe.revision)
         #expect(clean.revision > oldClean.revision)
         #expect(recognise.revision > oldRecognise.revision)

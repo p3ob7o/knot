@@ -363,7 +363,7 @@ final class StoreTransaction {
                 db,
                 sql: """
                     SELECT EXISTS (SELECT 1 FROM job WHERE segment_id = ? AND kind = ?
-                        AND owner_generation = ? AND state != 'done' \(scope))
+                        AND owner_generation = ? AND state = 'running' \(scope))
                     """, arguments: arguments + StatementArguments(jobID.map { [$0.description] } ?? [])) ?? false
         }
         guard execution.segmentID == segment.id, execution.kind == kind,

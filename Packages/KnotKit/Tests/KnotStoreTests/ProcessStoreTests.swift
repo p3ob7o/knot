@@ -146,6 +146,7 @@ import Testing
             ])
             defer { try? Data().write(to: root.appending(path: "release-writer")) }
             #expect(await host.waitFor("writing"), "Child output: \(host.text)")
+            #expect(try await notes.capture(first) == nil, "The WAL reader never sees the uncommitted capture.")
             began.withLock { $0 = false }
             let second = captures.typed("Synthetic app capture", from: 1, to: 2)
             let writing = Task { try await notes.record(second) }
@@ -153,7 +154,6 @@ import Testing
                 began.withLock { $0 }
             }
             #expect(competing)
-            #expect(try await notes.capture(first) == nil, "The WAL reader never sees the uncommitted capture.")
             try Data().write(to: root.appending(path: "release-writer"))
             let received = try await writing.value
             #expect(await host.exitStatus() == 0, "Child output: \(host.text)")

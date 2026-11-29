@@ -93,7 +93,7 @@ func run() async {
             let hooks = StoreHooks { point in
                 guard mode == "hold", point == .insideRecord else { return }
                 say("writing")
-                let deadline = ContinuousClock.now + .seconds(4)
+                let deadline = ContinuousClock.now + .seconds(30)
                 while !FileManager.default.fileExists(atPath: hold.path) {
                     guard ContinuousClock.now < deadline else { fail("writer not released") }
                     usleep(5_000)

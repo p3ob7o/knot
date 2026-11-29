@@ -27,24 +27,42 @@ extension SyncMerge {
         if value.deletedAt == nil {
             try supersedeHeld(key, with: record.serverDate)
         } else if let deleted = value.deletedAt {
-            let localDate = try tx.syncValue(key)?.deletedAt
-            if let localDate, localDate <= deleted {
+            let local = try tx.syncValue(key)
+            if let localDate = local?.deletedAt, localDate <= deleted {
                 try tx.markServerDelete(key, at: localDate, serverDate: record.serverDate, zone: zone)
-            } else if key.kind == .note {
+            } else if case .note(var live) = value {
                 let archived = try tx.store.syncPrivacy.seal(SyncCoding.encode(record))
                 try hold(key, at: deleted, serverDate: record.serverDate, hard: false, softRecord: archived)
                 // Preserve the server's change tag for an explicit keep-local answer. The
                 // digest and soft-delete evidence still describe the last settled record.
+                // With no settled digest, inventory can compare against the live form.
+                // A local note with no changes that would survive a merge is also a baseline.
+                live.deletedAt = nil
+                let liveDigest: Data?
+                if baseDigest != nil {
+                    liveDigest = nil
+                } else if case .note(let note)? = local, note.deletedAt == nil,
+                    !Self.prefersTitle(note, over: live), earliest(note.closedAt, live.closedAt) == live.closedAt
+                {
+                    liveDigest = try SyncValue.note(note).digest()
+                } else {
+                    liveDigest = try SyncValue.note(live).digest()
+                }
                 try db.execute(
                     sql: """
-                        UPDATE sync_record SET system_fields = ?, opaque_fields = ?, server_modified_at = ?
-                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
-                            AND record_type = ? AND record_id = ?
+                        INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
+                            system_fields, opaque_fields, server_modified_at, held_live_digest)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id) DO UPDATE SET
+                            system_fields = excluded.system_fields, opaque_fields = excluded.opaque_fields,
+                            server_modified_at = excluded.server_modified_at, held_live_digest = excluded.held_live_digest
                         """,
-                    arguments: [
+                    arguments: zone + [
+                        key.kind.rawValue, key.id,
                         try tx.store.syncPrivacy.seal(record.systemFields),
                         try tx.store.syncPrivacy.seal(record.opaqueFields), record.serverDate.stored,
-                    ] + zone + [key.kind.rawValue, key.id])
+                        liveDigest,
+                    ])
                 return
             }
         }

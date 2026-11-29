@@ -138,23 +138,27 @@ struct SyncMerge {
         let missing = try Row.fetchAll(
             db,
             sql: """
-                SELECT r.record_type, r.record_id, r.synced_digest FROM sync_record AS r
+                SELECT r.record_type, r.record_id, COALESCE(r.synced_digest, r.held_live_digest) AS prior_digest
+                FROM sync_record AS r
                 WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
-                    AND r.record_type IN ('note', 'segment') AND r.remote_deleted = 0 AND r.synced_digest IS NOT NULL
+                    AND r.record_type IN ('note', 'segment') AND r.remote_deleted = 0
+                    AND (r.synced_digest IS NOT NULL OR r.held_live_digest IS NOT NULL)
                     AND NOT EXISTS (SELECT 1 FROM sync_seen AS s WHERE s.fetch_id = ?
                         AND s.record_type = r.record_type AND s.record_id = r.record_id)
                 """, arguments: zone + [fetchID])
         for row in missing {
             guard let kind = SyncRecordKind(rawValue: row["record_type"]) else { throw KnotError.storeDamaged }
             let key = SyncRecordKey(kind, row["record_id"])
-            let prior: Data = row["synced_digest"]
+            let prior: Data = row["prior_digest"]
             if try tx.queuedVersion(key) != nil, try tx.syncValue(key)?.digest() != prior {
                 guard kind == .note, try hasUnsentChild(Stored.id(key.id)) else { continue }
             }
             try db.execute(
                 sql: """
-                    INSERT OR IGNORE INTO sync_held (fetch_id, record_type, record_id, deleted_at, server_date, hard)
+                    INSERT INTO sync_held (fetch_id, record_type, record_id, deleted_at, server_date, hard)
                     VALUES (?, ?, ?, ?, ?, 1)
+                    ON CONFLICT (fetch_id, record_type, record_id) DO UPDATE SET hard = 1, soft_record = NULL
+                    WHERE sync_held.hard = 0
                     """, arguments: [fetchID, key.kind.rawValue, key.id, date.stored, date.stored])
         }
     }
@@ -224,6 +228,7 @@ struct SyncMerge {
             let hard: Bool = row["hard"]
             guard try !hasNewerSave(key, than: serverDate) else { continue }
             if hard, kind != .note, try hasUnsentEdit(key) { continue }
+            if !hard, try tx.isPurged(key) { continue }
             let softRecord: SyncFetchedRecord?
             if !hard, let payload = try tx.store.syncPrivacy.open(row["soft_record"]) {
                 softRecord = try JSONDecoder().decode(SyncFetchedRecord.self, from: payload)

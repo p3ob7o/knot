@@ -238,14 +238,16 @@ extension SyncStoreTests {
 }
 
 extension SyncStoreTests {
-    @Test func switchingAccountsWithAHeldSoftDeleteDoesNotOfferALiveUpload() async throws {
+    @Test(arguments: [(false, false), (true, false), (false, true)])
+    func interruptedSoftDeleteOnlyOffersALiveUploadForALocalEdit(acknowledged: Bool, edited: Bool) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
         let receipt = try await replica.record()
         try await replica.fetchReady()
         let send = try await replica.sync.beginSend(generation: replica.generation)
-        try await replica.acknowledge(replica.pending(send), send: send)
+        let records = try await replica.pending(send)
+        try await replica.acknowledge(records.filter { acknowledged || $0.key.kind != .note }, send: send)
 
         var deleted = try #require(await replica.notes.note(receipt.noteID)?.note)
         deleted.deletedAt = replica.captures.at(2)
@@ -254,6 +256,9 @@ extension SyncStoreTests {
         _ = try await replica.sync.applyFetchedBatch(
             [replica.incoming(.note(deleted), minute: 3)], fetch: interrupted, generation: replica.generation)
         #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt == nil)
+        if edited {
+            _ = try await replica.notes.setTitle("Genuine unsent title", of: receipt.noteID, ifRevision: nil)
+        }
 
         let other = try await replica.sync.transitionAccount(
             "synthetic-second", environment: .development, generation: replica.generation)
@@ -267,8 +272,67 @@ extension SyncStoreTests {
         let pending = try await replica.sync.nextPendingRecords(send: next, generation: returned) { _ in
             .include(fieldBytes: 100)
         }
-        #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
-        #expect(!pending.contains { $0.key.id == receipt.noteID.description && $0.value != nil })
+        #expect((try await replica.notes.note(receipt.noteID)?.note.deletedAt == nil) == edited)
+        #expect(pending.contains { $0.key.id == receipt.noteID.description && $0.value != nil } == edited)
+    }
+
+    @Test func decliningLargeSoftDeleteKeepsFirstReceivedRecordFields() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipts = try await [replica.record(), replica.record(5)]
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        var deletions: [SyncFetchedRecord] = []
+        for (index, receipt) in receipts.enumerated() {
+            var note = try #require(await replica.notes.note(receipt.noteID)?.note)
+            note.deletedAt = replica.captures.at(8)
+            deletions.append(
+                SyncFetchedRecord(
+                    value: .note(note), systemFields: Data([UInt8(index), 4]), opaqueFields: Data([UInt8(index), 5]),
+                    serverDate: replica.captures.at(9)))
+        }
+        _ = try await replica.sync.applyFetchedBatch(deletions, fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        #expect(
+            try await replica.db.pool.read { db in
+                try Int.fetchOne(
+                    db,
+                    sql: """
+                        SELECT COUNT(*) FROM sync_record WHERE record_type = 'note'
+                        AND synced_digest IS NULL AND synced_deleted_at IS NULL AND server_modified_at IS NOT NULL
+                        """)
+            } == 2)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        let pending = try await replica.pending(send)
+        for deletion in deletions {
+            let offered = try #require(pending.first(where: { $0.key == deletion.value.key }))
+            let value = try #require(offered.value)
+            #expect(value.deletedAt == nil)
+            #expect(offered.systemFields == deletion.systemFields)
+            #expect(offered.opaqueFields == deletion.opaqueFields)
+        }
+    }
+
+    @Test func settlingASoftDeleteDoesNotRecreateALocallyPurgedNote() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        var deleted = try #require(await replica.notes.note(receipt.noteID)?.note)
+        deleted.deletedAt = replica.captures.at(2)
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 3)], fetch: fetch, generation: replica.generation)
+        #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt == nil)
+        _ = try await replica.notes.delete(.note(receipt.noteID))
+        replica.captures.clock.advance(by: 40 * 86_400)
+        _ = try await replica.notes.purge(before: replica.captures.clock.now())
+        #expect(try await replica.notes.note(receipt.noteID) == nil)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.notes.note(receipt.noteID) == nil)
     }
 
     @Test func settlingAnOrphanDoesNotRecreateALocallyPurgedSegment() async throws {
@@ -324,6 +388,38 @@ extension SyncStoreTests {
         replica.captures.clock.advance(by: 41 * 86_400)
         _ = try await replica.notes.purge(before: replica.captures.clock.now())
         #expect(try await replica.notes.note(id) == nil)
+    }
+
+    @Test func restartedInventoryUpgradesAHeldSoftDeletionAndKeepsItsDates() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let id: NoteID = replica.captures.ids.make()
+        var note = Note(id: id, createdAt: Captures.base)
+        let inventory = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(note))], fetch: inventory, generation: replica.generation)
+        let deletedAt = replica.captures.at(2)
+        let serverDate = replica.captures.at(3)
+        note.deletedAt = deletedAt
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(note), minute: 3)], fetch: inventory, generation: replica.generation)
+        let restarted = try await replica.sync.beginFetch(
+            fullInventory: true, restartInventory: true, generation: replica.generation)
+        #expect(restarted == inventory)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.setting(.appendWindow, value: "11"), minute: 40 * 24 * 60)],
+            fetch: restarted, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(restarted, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.notes.note(id)?.note.deletedAt == deletedAt)
+        #expect(
+            try await replica.db.pool.read { db in
+                try Bool.fetchOne(db, sql: "SELECT remote_deleted FROM sync_record WHERE record_type = 'note'")
+            } == true)
+        #expect(
+            try await replica.db.pool.read { db in
+                try Double.fetchOne(db, sql: "SELECT server_date FROM sync_delete_clock")
+            } == serverDate.timeIntervalSinceReferenceDate)
     }
 
     @Test func aFetchedLaterSoftDeleteProtectsTheEarlierLocalDelete() async throws {
