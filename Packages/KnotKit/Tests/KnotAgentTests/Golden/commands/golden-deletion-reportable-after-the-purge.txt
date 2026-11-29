@@ -1,0 +1,18 @@
+$ knot changes --after 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1 --json
+{
+  "schema": 1,
+  "note_text": "data",
+  "changes": [
+    {
+      "note_id": "01a1ee56-d330-7005-8704-c879c789544b",
+      "counter": 2,
+      "deleted": true,
+      "note": null
+    }
+  ],
+  "more": false,
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}

@@ -1,0 +1,3 @@
+$ knot changes --after 01a1ee56-5e00-7004-b77b-fa39b2a42b6f.0.0 --json
+{"schema":1,"error":{"code":"cursor_foreign","message":"A cursor from another store, or from another generation of this one.","class":"failure","next":"read_from_start","fix":"Read the changes again from the start, without a cursor.","retry":{"safe":false,"limit":0},"written":"nothing","exit_code":5,"context":{}}}
+[exit 5]

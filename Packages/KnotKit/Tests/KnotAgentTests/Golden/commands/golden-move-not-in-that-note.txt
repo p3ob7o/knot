@@ -1,0 +1,12 @@
+$ knot move 01a1ee57-4860-7006-832d-ffc1d17c83f7 --from 01a1ee56-d330-7005-8704-c879c789544b --json
+{
+  "schema": 1,
+  "outcome": "not_in_that_note",
+  "segment_id": "01a1ee57-4860-7006-832d-ffc1d17c83f7",
+  "from_note_id": "01a1ee56-d330-7005-8704-c879c789544b",
+  "note_id": "01a1ee57-bd90-7007-8226-40675f51d85f",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.4",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}

@@ -1,0 +1,4 @@
+$ knot export --json
+{"schema":1,"type":"file","note_text":"data","path":"2026-11-18 Water the plants on Friday c789544b.md","base64":"LS0tCmlkOiAwMWExZWU1Ny00ODYwLTcwMDUtODcwNC1jODc5Yzc4OTU0NGIKY3JlYXRlZDogMjAyNi0xMS0xOFQxMTowNzo0MFoKdXBkYXRlZDogMjAyNi0xMS0xOFQxMToxNzo0MFoKLS0tCgpXYXRlciB0aGUgcGxhbnRzIG9uIEZyaWRheQoKQ2FsbCB0aGUgcGx1bWJlciBhYm91dCB0aGUgYm9pbGVyCgpBc2sgU2FtIGZvciB0aGUgbW9kZWwgbnVtYmVyIG9mIHRoZSBib2lsZXIKCkNoZWNrIHRoZSB3YXJyYW50eQo="}
+{"schema":1,"type":"file","note_text":"data","path":"2026-11-18 Book the dentist for March 21af74a0.md","base64":"LS0tCmlkOiAwMWExZWU1YS0wNzgwLTcwMDktYTcyOS04OWNmMjFhZjc0YTAKY3JlYXRlZDogMjAyNi0xMS0xOFQxMToxMDo0MFoKdXBkYXRlZDogMjAyNi0xMS0xOFQxMToxMDo0MFoKLS0tCgpCb29rIHRoZSBkZW50aXN0IGZvciBNYXJjaAo="}
+{"schema":1,"type":"complete","notes":2,"files":2,"sync":"off","app_running":false,"last_synced_at":null}
