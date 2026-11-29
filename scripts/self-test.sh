@@ -508,7 +508,7 @@ fi
 team_repo="$scratch/team-repo"
 mkdir -p "$team_repo"
 git -C "$team_repo" init --quiet
-printf 'KNOT_SIGNING = team\nDEVELOPMENT_TEAM = SELFTEST01\n' >"$scratch/Team.xcconfig"
+printf 'KNOT_SIGNING = team\nDEVELOPMENT_TEAM = SELFTEST01 // synthetic team\n' >"$scratch/Team.xcconfig"
 printf 'nothing to find\n' >"$team_repo/clean.txt"
 git -C "$team_repo" add clean.txt
 team_id_status() {
@@ -1622,9 +1622,12 @@ printf 'some code\0-KnotSomethingElse\0more code\n' >"$da/clean"
 debug_list="$(python3 -I -B "$KNOT_SCRIPTS/lib/knot_tool.py" debug-arguments 2>&1 || true)"
 debug_holds="$(bash -c 'source "$1"; knot_debug_arguments_in "$2" "$3"' _ "$KNOT_SCRIPTS/lib/common.sh" "$da/holds" "$debug_list" 2>&1 || true)"
 debug_clean="$(bash -c 'source "$1"; knot_debug_arguments_in "$2" "$3" && echo found' _ "$KNOT_SCRIPTS/lib/common.sh" "$da/clean" "$debug_list" 2>&1 || true)"
-if [[ $(grep -c . <<<"$debug_list") == 9 && $debug_list == *"-KnotPreview"*"-KnotEnterLine"* &&
-    $debug_holds == "-KnotTemporaryStore" && -z $debug_clean ]]; then
-    pass "the scan for debug launch arguments finds one of the list's names in a file, by name, and nothing in a clean one"
+printf '%s\0' KNOT_TWO_PROCESS_GATE KNOT_TWO_PROCESS_NOTE KNOT_TWO_PROCESS_CLEANUP >"$da/two-process"
+debug_gate="$(knot_debug_arguments_in "$da/two-process" "$debug_list" || true)"
+if [[ $debug_list == *"-KnotPreview"*"-KnotEnterLine"* &&
+    $debug_holds == "-KnotTemporaryStore" && -z $debug_clean &&
+    $debug_gate == $'KNOT_TWO_PROCESS_CLEANUP\nKNOT_TWO_PROCESS_GATE\nKNOT_TWO_PROCESS_NOTE' ]]; then
+    pass "the Release scan finds debug launch arguments and all three two-process keys"
 else
     fail "the scan for debug launch arguments: the list '$debug_list'; a file that holds one '$debug_holds'; a clean one '$debug_clean'"
 fi
@@ -1812,6 +1815,21 @@ for team_config in "" "$pl/missing.xcconfig"; do
     fi
 done
 
+# Pass the same leading override as the two-process caller, through the real wrapper.
+xcb_code="$(sed -n '/^xcb() {$/,/^}$/p' "$KNOT_SCRIPTS/verify.sh")"
+xcb_paths="$(
+    xcodebuild() { printf '%s\n' "$@"; }
+    eval "$xcb_code"
+    knot_limit 10 xcb "$scratch/xcb-default.log" -scheme Knot-macOS
+    knot_limit 10 xcb "$scratch/xcb-isolated.log" -derivedDataPath "$scratch/isolated DerivedData" -scheme Knot-macOS
+    sed -n '/^-derivedDataPath$/{n;p;}' "$scratch/xcb-default.log" "$scratch/xcb-isolated.log"
+)"
+if [[ $xcb_paths == "$KNOT_DERIVED"$'\n'"$scratch/isolated DerivedData" ]]; then
+    pass "xcb passes one DerivedData path with the default or the two-process override"
+else
+    fail "xcb must pass one DerivedData path per build"
+fi
+
 # The team's ID leaves the logs the scripts keep, by pattern: the lines Xcode writes on a
 # Mac that knows the team, with a made-up ID. The filter keeps everything else, and the
 # scrub rewrites a kept log in place, keeping its time (item 115): the log of a step that an
@@ -1919,9 +1937,11 @@ forms="$(
         "        [String] $fake_team" 'Apple Development: Someone ('"$fake_team"')' |
         env -u KNOT_TEAM_CONFIG -u KNOT_LOCAL_CONFIG bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh"
 )"
-printf 'DEVELOPMENT_TEAM = %s\n' "$fake_team" >"$scratch/Owner.xcconfig"
+printf 'DEVELOPMENT_TEAM = %s // synthetic team\n' "$fake_team" >"$scratch/Owner.xcconfig"
 loose="a note that names $fake_team where no key stands before it"
 literal="$(printf '%s\n' "$loose" | KNOT_TEAM_CONFIG="$scratch/Owner.xcconfig" bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh")"
+prefix="$(printf 'KNOT_MAC_TEAM_PREFIX_team=%s.\n' "$fake_team" |
+    KNOT_TEAM_CONFIG="$scratch/Owner.xcconfig" knot_filter_team)"
 unknown="$(printf '%s\n' "$loose" | env -u KNOT_TEAM_CONFIG -u KNOT_LOCAL_CONFIG bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh")"
 # A tree into which bootstrap linked the configuration knows the ID too, with neither
 # variable set, as the team-ID step falls back to it.
@@ -1930,8 +1950,8 @@ cp "$scratch/Owner.xcconfig" "$scratch/linked-tree/.build/config/Local.xcconfig"
 linked="$(printf '%s\n' "$loose" | env -u KNOT_TEAM_CONFIG -u KNOT_LOCAL_CONFIG KNOT_TREE="$scratch/linked-tree" \
     bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh")"
 if [[ $forms != *"$fake_team"* && $(grep -c -e '<TEAM>' <<<"$forms") == 4 && $literal == "${loose/$fake_team/<TEAM>}" &&
-    $linked == "$literal" && $unknown == "$loose" ]]; then
-    pass "the filter masks the quoted wildcard, a plist string, codesign's value and a certificate's name, and the known ID anywhere, from a variable or the linked configuration"
+    $linked == "$literal" && $unknown == "$loose" && $prefix == 'KNOT_MAC_TEAM_PREFIX_team=<TEAM>.' ]]; then
+    pass "the filter masks the known ID, including the Mac team prefix from an inline-commented configuration"
 else
     fail "the filter left an ID in: $forms / $literal / $linked"
 fi

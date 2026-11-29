@@ -36,15 +36,25 @@
                 if let window = MainWindowOpener.window, window.isVisible, !window.isMiniaturized,
                     let content = window.contentView
                 {
-                    let found = contains(fixture, in: content, within: window.frame, depth: 0)
+                    let found = contains(in: content, within: window.frame) {
+                        $0.accessibilityLabel()?.contains(fixture) == true
+                            || ($0.accessibilityValue() as? String)?.contains(fixture) == true
+                    }
                     if ready, found {
                         mark("two-process: note visible")
                         return
                     }
                     if !ready {
                         guard !found else { return }
-                        mark("two-process: app ready")
-                        ready = true
+                        if contains(
+                            in: content, within: window.frame,
+                            matching: {
+                                $0.accessibilityIdentifier() == "stream.empty.loaded"
+                            })
+                        {
+                            mark("two-process: app ready")
+                            ready = true
+                        }
                     }
                 }
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
@@ -52,18 +62,14 @@
         }
 
         private static func contains(
-            _ fixture: String, in element: any NSAccessibilityProtocol, within frame: NSRect, depth: Int
+            in element: any NSAccessibilityProtocol, within frame: NSRect, depth: Int = 0,
+            matching predicate: (any NSAccessibilityProtocol) -> Bool
         ) -> Bool {
             guard depth < 50 else { return false }
-            if element.accessibilityFrame().intersects(frame),
-                element.accessibilityLabel()?.contains(fixture) == true
-                    || (element.accessibilityValue() as? String)?.contains(fixture) == true
-            {
-                return true
-            }
+            if element.accessibilityFrame().intersects(frame), predicate(element) { return true }
             return (element.accessibilityChildren() ?? []).contains {
                 guard let child = $0 as? any NSAccessibilityProtocol else { return false }
-                return contains(fixture, in: child, within: frame, depth: depth + 1)
+                return contains(in: child, within: frame, depth: depth + 1, matching: predicate)
             }
         }
 

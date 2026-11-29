@@ -7,6 +7,9 @@
     public struct StreamView: View {
         @Environment(\.knotTheme) private var theme
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        #if DEBUG && os(macOS)
+            @State private var initialLoadFinished = false
+        #endif
         let stream: StreamViewModel
         let search: SearchViewModel
         let showsInlineSearch: Bool
@@ -78,6 +81,10 @@
                     .listRowSeparator(.hidden)
                 } else if let firstRun = stream.firstRun {
                     FirstRunView(firstRun, onOpen: openSetupRow, onDismiss: stream.dismissSetupRow)
+                        #if DEBUG && os(macOS)
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier(initialLoadFinished ? "stream.empty.loaded" : "stream.empty")
+                        #endif
                 } else {
                     #if os(iOS)
                         ForEach(stream.rows) { row in
@@ -101,7 +108,12 @@
                 .listStyle(.plain)
             #endif
             .animation(theme.motion.animation(for: .listChange, reduceMotion: reduceMotion), value: stream.rows)
-            .task { await stream.load() }
+            .task {
+                await stream.load()
+                #if DEBUG && os(macOS)
+                    initialLoadFinished = !Task.isCancelled
+                #endif
+            }
             .task { await stream.observeChanges() }
         }
 

@@ -10,7 +10,11 @@ enum KnotMacMain {
                 if ProcessInfo.processInfo.environment["KNOT_TWO_PROCESS_CLEANUP"] == "1" {
                     exit(TwoProcessGate.cleanUp() ? 0 : 1)
                 }
-                guard TwoProcessGate.syncIsOff else { exit(1) }
+                guard TwoProcessGate.syncIsOff else {
+                    let message = "two-process: refused because sync_enabled is on in the shared group\n"
+                    FileHandle.standardError.write(Data(message.utf8))
+                    exit(1)
+                }
             }
         #endif
         KnotMacApp.main()

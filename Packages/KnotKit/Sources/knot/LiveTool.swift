@@ -54,6 +54,13 @@
         func open(output: any TextOutput, refreshAccess: Bool = false) throws(KnotError) -> AgentContext {
             guard gates.isOpen(.commandLine) else { throw KnotError.accessOff }
             let (override, suite) = try settingsSelection()
+            #if DEBUG
+                if environment["KNOT_TWO_PROCESS_GATE"] != nil {
+                    guard usesTwoProcessGateConsent, override == nil, !refreshAccess else {
+                        throw KnotError.devStoreFolderInvalid
+                    }
+                }
+            #endif
 
             // The opt-in is device-local. Check it before even resolving the store's folder.
             let consent = CommandLineConsent(suite: suite)

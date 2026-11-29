@@ -100,6 +100,19 @@ import Testing
         #expect(throws: KnotError.groupContainerMissing) { try missing.open(output: StandardOutput()) }
     }
 
+    #if DEBUG
+        @Test func theTwoProcessGateRefusesAMismatchedStoreFolder() {
+            let tool = ToolInfo(name: "knot-dev", version: "1", flavour: "dev")
+            let live = LiveTool(
+                info: [
+                    "KnotSyncAvailable": "YES", "KnotAppGroup": "group.example.knot.dev",
+                    "KnotDevStoreFolder": "another-worktree",
+                ],
+                tool: tool, environment: ["KNOT_AGENT": "1", "KNOT_TWO_PROCESS_GATE": "two-process-\(UUID())"])
+            #expect(throws: KnotError.devStoreFolderInvalid) { try live.open(output: StandardOutput()) }
+        }
+    #endif
+
     @Test func aMissingStoreLeavesNoCaptureOrInboxAndMatchesHelp() async throws {
         let root = FileManager.default.temporaryDirectory
             .resolvingSymlinksInPath().appending(path: "knot-cli-missing-\(UUID())")

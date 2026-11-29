@@ -149,10 +149,14 @@ fi
 # ------------------------------------------------------------------ helpers
 
 xcb() {
-    # xcb <log> <xcodebuild arguments…>
-    local log=$1
+    # xcb <log> [-derivedDataPath <path>] <xcodebuild arguments…>
+    local log=$1 derived="$KNOT_DERIVED"
     shift
-    knot_xcodebuild_settings
+    if [[ ${1:-} == -derivedDataPath ]]; then
+        derived=${2:?missing DerivedData path}
+        shift 2
+    fi
+    knot_xcodebuild_settings "$derived"
     # Xcode writes the team's prefix into the log of every app build on a Mac that knows the
     # team, so the log is filtered as it is written (knot_filter_team). xcodebuild's own
     # output goes to the log; the shell's standard error, where bash reports an xcodebuild
@@ -1081,7 +1085,11 @@ step_two_process() (
         { sub(/\/\/.*$/, "") }
         /^[[:space:]]*$/ { next }
         /^[[:space:]]*KNOT_SIGNING[[:space:]]*=[[:space:]]*team[[:space:]]*$/ { next }
-        /^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*[A-Z0-9]+[[:space:]]*$/ { team++; next }
+        /^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*[A-Z0-9]+[[:space:]]*$/ {
+            sub(/^[^=]*=[[:space:]]*/, "")
+            sub(/[[:space:]]*$/, "")
+            if (length($0) == 10) { team++; next }
+        }
         { unexpected = 1 }
         END { exit unexpected || team != 1 }
     ' "$config"; then
@@ -1112,7 +1120,7 @@ step_two_process() (
             kill -TERM "$pid" 2>/dev/null || true
             deadline=$(($(knot_now) + 5))
             while kill -0 "$pid" 2>/dev/null && (($(knot_now) < deadline)); do sleep 0.1; done
-            kill -KILL "$pid" 2>/dev/null || true
+            if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
             wait "$pid" || app_status=$?
             if ((status == 0 && app_status != 0)); then
                 echo "two-process: the app did not shut down cleanly."
@@ -1133,8 +1141,8 @@ step_two_process() (
     knot_generate_project
     : >"$log"
     if ! knot_run_limited "The team-signed Debug Mac build" "$KNOT_BUILD_LIMIT" \
-        xcb "$log" -scheme Knot-macOS -configuration Debug -destination 'platform=macOS' \
-        -xcconfig "$config" -derivedDataPath "$derived" \
+        xcb "$log" -derivedDataPath "$derived" -scheme Knot-macOS -configuration Debug -destination 'platform=macOS' \
+        -xcconfig "$config" \
         KNOT_FLAVOUR=dev KNOT_MILESTONE_LEVEL=none KNOT_SIGNING=team KNOT_WORKTREE_ID="$folder" build; then
         echo "two-process: the development build failed. See ${log#"$KNOT_ROOT"/}."
         return 1

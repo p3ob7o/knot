@@ -1,5 +1,6 @@
 """Verify the development app and its bare tool without printing signing data."""
 
+import platform
 import plistlib
 import re
 import subprocess
@@ -11,6 +12,14 @@ def codesign(*arguments):
     return subprocess.run(
         ["codesign", *arguments], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
+
+def embedded_info(path):
+    output = subprocess.run(
+        ["xcrun", "otool", "-arch", platform.machine(), "-v", "-s", "__TEXT", "__info_plist", str(path)],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ).stdout
+    _, _, plist = output.partition(b"(__TEXT,__info_plist) section\n")
+    return plistlib.loads(plist.strip())
 
 
 def check_signing(app, folder):
@@ -25,7 +34,15 @@ def check_signing(app, folder):
     ):
         return False
 
-    for path in (app, app / "Contents/MacOS/knot-dev"):
+    tool = app / "Contents/MacOS/knot-dev"
+    tool_info = embedded_info(tool)
+    if tool_info.get("CFBundleIdentifier") != "com.p3ob7o.knot.dev.cli" or any(
+        tool_info.get(key) != info.get(key)
+        for key in ("KnotDevStoreFolder", "KnotFlavour", "KnotAppGroup", "KnotSyncAvailable")
+    ):
+        return False
+
+    for path in (app, tool):
         signature = codesign("-dv", str(path)).stderr
         team = re.search(rb"^TeamIdentifier=([A-Z0-9]{10})$", signature, re.MULTILINE)
         if team is None or info.get("KnotAppGroup") != team[1].decode() + ".com.p3ob7o.knot.dev":
@@ -45,4 +62,4 @@ if __name__ == "__main__":
     except (OSError, ValueError, plistlib.InvalidFileException, subprocess.CalledProcessError):
         verified = False
     if not verified:
-        sys.exit("two-process: the app and tool must be development-signed for the same Team-ID sandbox group.")
+        sys.exit("two-process: the app and tool must be development-signed for the same Team-ID sandbox group and store folder.")
