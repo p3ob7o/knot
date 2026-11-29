@@ -23,14 +23,16 @@ public final class StoreGate: Sendable {
         public let assets: any AssetStore
         public let settings: any SettingsStore
         public let fetcher: any AssetFetcher
+        public let notifier: any ProcessNotifier
 
-        init(opened: OpenedStore) {
+        init(opened: OpenedStore, notes: (any NoteStore)? = nil) {
             let wired = KnotStoreLive.wire(.unavailable, store: opened)
             self.opened = opened
-            notes = wired.notes
+            self.notes = notes ?? wired.notes
             assets = wired.assets
             settings = wired.settings
             fetcher = wired.fetcher
+            notifier = wired.notifier
         }
     }
 
@@ -46,7 +48,7 @@ public final class StoreGate: Sendable {
 
     private struct State {
         var phase: Phase = .opening
-        var waiters: [CheckedContinuation<Ports?, Never>] = []
+        var waiters: [UUID: CheckedContinuation<Ports?, Never>] = [:]
     }
 
     private let state = Mutex(State())
@@ -65,26 +67,32 @@ public final class StoreGate: Sendable {
         }
     }
 
-    /// Waits until the store has opened, or `nil` once it failed to.
+    /// Waits until the store has opened. Returns `nil` on cancellation, failure or restore closure.
     public func opened() async -> Ports? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Ports?, Never>) in
-            let ready: Ports?? = state.withLock { state in
-                switch state.phase {
-                case .opening:
-                    state.waiters.append(continuation)
-                    return nil
-                case .open(let ports): return .some(ports)
-                case .failed, .closedForRestore: return .some(nil)
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Ports?, Never>) in
+                let ready: Ports?? = state.withLock { state in
+                    // Cancellation can beat registration. Check under the same lock used to remove waiters.
+                    guard !Task.isCancelled else { return .some(nil) }
+                    switch state.phase {
+                    case .opening:
+                        state.waiters[id] = continuation
+                        return nil
+                    case .open(let ports): return .some(ports)
+                    case .failed, .closedForRestore: return .some(nil)
+                    }
                 }
+                if let ready { continuation.resume(returning: ready) }
             }
-            if let ready { continuation.resume(returning: ready) }
+        } onCancel: {
+            let waiter = state.withLock { $0.waiters.removeValue(forKey: id) }
+            waiter?.resume(returning: nil)
         }
     }
 
-    func open(_ opened: OpenedStore) -> Ports {
-        let ports = Ports(opened: opened)
+    func open(_ ports: Ports) {
         settle(.open(ports), with: ports)
-        return ports
     }
 
     func fail(_ error: KnotError) {
@@ -112,8 +120,8 @@ public final class StoreGate: Sendable {
         let waiters = state.withLock { state -> [CheckedContinuation<Ports?, Never>] in
             guard case .opening = state.phase else { return [] }
             state.phase = phase
-            defer { state.waiters = [] }
-            return state.waiters
+            defer { state.waiters.removeAll() }
+            return Array(state.waiters.values)
         }
         for waiter in waiters { waiter.resume(returning: ports) }
     }
@@ -123,8 +131,8 @@ public final class StoreGate: Sendable {
         -> AsyncStream<Element>
     {
         AsyncStream { continuation in
-            let task = Task {
-                guard let ports = await self.opened() else {
+            let task = Task.immediate {
+                guard let ports = await self.opened(), !Task.isCancelled else {
                     continuation.finish()
                     return
                 }
@@ -146,6 +154,8 @@ struct GatedNoteStore: NoteStore {
     private func notes() throws(KnotError) -> any NoteStore { try gate.ports().notes }
 
     func cursor() async throws(KnotError) -> StoreCursor { try await notes().cursor() }
+
+    func storeMetadata() async throws(KnotError) -> StoreMetadata { try await notes().storeMetadata() }
 
     /// The cursor once the store opens, so that a view that read nothing before reads again,
     /// then every signal the store gives.
@@ -180,6 +190,12 @@ struct GatedNoteStore: NoteStore {
         try await notes().predictPlacement(request, kind: kind, surface: surface)
     }
 
+    func predictPlacementForecast(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+        async throws(KnotError) -> PlacementForecast
+    {
+        try await notes().predictPlacementForecast(request, kind: kind, surface: surface)
+    }
+
     func record(_ capture: NewCapture) async throws(KnotError) -> CaptureReceipt {
         try await notes().record(capture)
     }
@@ -211,6 +227,14 @@ struct GatedNoteStore: NoteStore {
     }
 
     func segment(_ id: SegmentID) async throws(KnotError) -> SegmentRead? { try await notes().segment(id) }
+
+    func findNote(endingWith suffix: String) async throws(KnotError) -> IDMatch<NoteID> {
+        try await notes().findNote(endingWith: suffix)
+    }
+
+    func findSegment(endingWith suffix: String) async throws(KnotError) -> IDMatch<SegmentID> {
+        try await notes().findSegment(endingWith: suffix)
+    }
 
     func keptFiles(of capture: CaptureID) async throws(KnotError) -> [KeptFile] {
         try await notes().keptFiles(of: capture)
@@ -345,5 +369,24 @@ struct GatedAssetFetcher: AssetFetcher {
 
     func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
         try await gate.ports().fetcher.fetch(asset, progress: progress)
+    }
+}
+
+/// On the Mac the shell can already listen before launch. That subscription continues to
+/// receive the same Darwin notification once the store opens.
+struct GatedProcessNotifier: ProcessNotifier {
+    let gate: StoreGate
+    let bootstrap: any ProcessNotifier
+
+    private var current: any ProcessNotifier { (try? gate.ports().notifier) ?? bootstrap }
+
+    var isUnavailable: Bool { current is UnavailableProcessNotifier }
+
+    func postStoreChanged() { current.postStoreChanged() }
+
+    func storeChanges() -> AsyncStream<Void> {
+        let notifier = current
+        if notifier is UnavailableProcessNotifier { return gate.relay { $0.notifier.storeChanges() } }
+        return notifier.storeChanges()
     }
 }

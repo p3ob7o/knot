@@ -149,10 +149,9 @@ public actor LaunchSequence {
         // items in its order; it is answered now, once, for an item that came after recovery's own
         // ingest had looked (`RecoveryLatch.end()`).
         if composition.recoveryLatch.end() { _ = await composition.ingest?.ingestAll() }
-        let jobs = await step(.resumeJobs, into: &report) { () throws(KnotError) -> Void in
+        _ = await step(.resumeJobs, into: &report) { () throws(KnotError) -> Void in
             try await self.resumeJobs()
         }
-        if jobs == .done { watchSpeech() }
         _ = await step(.purge, into: &report) { () throws(KnotError) -> Void in
             try await self.purge(ports)
         }
@@ -229,7 +228,7 @@ public actor LaunchSequence {
                         locations: locations, role: .app, clock: composition.clock, ids: composition.ids,
                         creation: StoreCreation(deviceID: composition.deviceID),
                         migrations: composition.seams.migrations ?? StoreSchema.migrations,
-                        hooks: composition.seams.storeHooks)
+                        hooks: composition.seams.storeHooks, installIdentity: composition.seams.installIdentity)
                     continuation.resume(
                         returning: .success(
                             try OpenedStore(database: database, settingsSuite: composition.configuration.settingsSuite))
@@ -243,11 +242,7 @@ public actor LaunchSequence {
         }
         switch result {
         case .success(let opened):
-            _ = composition.gate.open(opened)
-            if opened.database.deviceID != composition.deviceID {
-                DeviceIdentity(storage: composition.launchState).adopt(opened.database.deviceID)
-                log.log(.notice, "launch_device_id_from_store")
-            }
+            composition.publishStore(opened)
         case .failure(let error):
             composition.gate.fail(error)
             throw error
@@ -330,8 +325,18 @@ public actor LaunchSequence {
 
     private func resumeJobs() async throws(KnotError) {
         guard let queue = composition.gatedQueue else { throw KnotError.portUnavailable }
-        try await queue.resume()
+        let recoveryError: KnotError?
+        do throws(KnotError) {
+            try await queue.resume()
+            recoveryError = nil
+        } catch {
+            recoveryError = error
+        }
+        // A recovery write can fail for a job owned by the former device after restore.
+        // Release local processing and observe speech readiness even when recovery reports an error.
         await queue.release()
+        watchSpeech()
+        if let recoveryError { throw recoveryError }
     }
 
     /// Wakes the queue when the speech model arrives, and asks for the model once when it is
