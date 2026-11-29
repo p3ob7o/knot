@@ -636,6 +636,7 @@ extension StoreDatabase {
     /// answers (§6, rule 7).
     @discardableResult
     public func makeDailyCopy() throws(KnotError) -> URL {
+        try checkToolAccess()
         let day = Self.utcDay(clock.now())
         let copy = StoreCopies.dailyCopy(locations, day: day)
         do {

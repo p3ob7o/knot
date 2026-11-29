@@ -113,7 +113,7 @@ import Testing
         #expect(
             try version(of: .testing(root: root)) == StoreSchema.currentVersion,
             "The tool left the store at its version.")
-        try openStore(in: root, role: .tool).close()
+        try openStore(in: root, role: .tool, toolAccessCheck: { true }).close()
     }
 
     /// A migration needs its checked copy, which is kept until the following migration; then

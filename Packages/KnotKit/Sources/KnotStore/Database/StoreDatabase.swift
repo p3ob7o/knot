@@ -89,8 +89,8 @@ public final class StoreDatabase: Sendable {
     /// Whether opening this store replaced the restored device ID.
     public let didRotateDeviceID: Bool
     let role: StoreRole
-    let expectedSchemaVersion: Int
-    let toolAccessCheck: (@Sendable () -> Bool)?
+    private let expectedSchemaVersion: Int
+    private let toolAccessCheck: (@Sendable () -> Bool)?
     let secret: StoreSecret
     let pool: DatabasePool
     let files: StoreFiles
@@ -148,7 +148,7 @@ public final class StoreDatabase: Sendable {
     /// - Parameters:
     ///   - migrations: the migrations this build applies. Shipping code passes none; a test
     ///     passes a later step of its own to exercise a migration.
-    ///   - toolAccessCheck: the opt-in check to run inside each tool transaction after open.
+    ///   - toolAccessCheck: required for tool access. Checked at open and again in each transaction.
     public static func open(
         locations: StoreLocations, role: StoreRole, clock: any WallClock = SystemWallClock(),
         ids: any IDGenerator = SystemIDGenerator(), creation: StoreCreation = StoreCreation(),
@@ -181,11 +181,17 @@ public final class StoreDatabase: Sendable {
         let pool = try openPool(at: path, hooks: hooks, syncTriggers: syncTriggers)
         do {
             try setWriterDurability(pool)
-            let found = try pool.read { db in try (version: Self.userVersion(db), meta: StoreMeta.fetch(db)) }
-            guard found.version <= latest else { throw KnotError.storeNewerThanBuild }
+            let found = try pool.read { db in
+                let version = try Self.userVersion(db)
+                guard version <= latest else { throw KnotError.storeNewerThanBuild }
+                if role == .tool {
+                    guard version == latest else { throw KnotError.storeOlderThanTool }
+                    guard toolAccessCheck?() == true else { throw KnotError.accessOff }
+                }
+                return (version: version, meta: try StoreMeta.fetch(db))
+            }
             guard var meta = found.meta else { throw KnotError.storeNotCreatedByKnot }
             if found.version < latest {
-                guard role == .app else { throw KnotError.storeOlderThanTool }
                 try StoreCopies.migrate(
                     pool: pool, from: found.version, migrations: migrations, locations: locations, files: files,
                     clock: clock, hooks: hooks)
@@ -443,10 +449,25 @@ public final class StoreDatabase: Sendable {
     func checkToolTransaction(_ db: Database) throws {
         guard role == .tool else { return }
         assert(db.isInsideTransaction)
-        guard toolAccessCheck?() ?? true else { throw KnotError.accessOff }
+        guard toolAccessCheck?() == true else { throw KnotError.accessOff }
         let version = try Self.userVersion(db)
         if version > expectedSchemaVersion { throw KnotError.storeNewerThanBuild }
         if version < expectedSchemaVersion { throw KnotError.storeOlderThanTool }
+    }
+
+    /// Checks operations that would otherwise use only the store's files or cached values.
+    func checkToolAccess() throws(KnotError) {
+        guard role == .tool else { return }
+        do { try pool.read { try checkToolTransaction($0) } } catch {
+            throw StoreErrors.knotError(error)
+        }
+    }
+
+    func checkToolAccess() async throws(KnotError) {
+        guard role == .tool else { return }
+        do { try await pool.read { try self.checkToolTransaction($0) } } catch {
+            throw StoreErrors.knotError(error)
+        }
     }
 
     /// iOS file protection: `completeUntilFirstUserAuthentication` on the database and its

@@ -34,6 +34,7 @@ public final class AssetRepository: AssetStore {
     }
 
     public func place(_ data: Data, as asset: AssetID, kind: AssetKind) async throws(KnotError) -> StoredFile {
+        try await database?.checkToolAccess()
         let url = try destination(asset, kind)
         try refuseOtherKinds(asset, kind)
         let sha = Self.sha256(data)
@@ -56,6 +57,7 @@ public final class AssetRepository: AssetStore {
     }
 
     public func move(_ source: URL, as asset: AssetID, kind: AssetKind) async throws(KnotError) -> StoredFile {
+        try await database?.checkToolAccess()
         let url = try destination(asset, kind)
         try refuseOtherKinds(asset, kind)
         if let stored = try find(url, asset: asset, kind: kind) {
@@ -88,10 +90,12 @@ public final class AssetRepository: AssetStore {
     }
 
     public func find(_ asset: AssetID, kind: AssetKind) async throws(KnotError) -> StoredFile? {
-        try find(try destination(asset, kind), asset: asset, kind: kind)
+        try await database?.checkToolAccess()
+        return try find(try destination(asset, kind), asset: asset, kind: kind)
     }
 
     public func verify(_ asset: AssetID, kind: AssetKind, sha256: String) async throws(KnotError) {
+        try await database?.checkToolAccess()
         guard let stored = try find(try destination(asset, kind), asset: asset, kind: kind) else {
             throw KnotError.notFound.with(.init(assetID: asset))
         }
@@ -103,6 +107,7 @@ public final class AssetRepository: AssetStore {
     /// takes, so a row that comes to name the file meanwhile keeps it; and an ID a purge retired
     /// is taken by no capture again.
     public func remove(_ asset: AssetID, kind: AssetKind) async throws(KnotError) {
+        try await database?.checkToolAccess()
         let url = try destination(asset, kind)
         guard layer.entryKind(url) != nil else { return }
         guard let database else {
@@ -231,6 +236,7 @@ public final class LocalAssetFetcher: AssetFetcher {
 
     public func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
         if Task.isCancelled { throw KnotError.cancelled.with(.init(assetID: asset.id)) }
+        try await notes.database.checkToolAccess()
         guard try await assets.find(asset.id, kind: asset.kind) != nil else {
             throw KnotError.syncUnknownItem.with(.init(assetID: asset.id))
         }
@@ -244,7 +250,11 @@ public final class LocalAssetFetcher: AssetFetcher {
         // (`SerializedDatabase.execute` checks the task first), and interrupts one that a
         // cancellation meets, which then rolls back. `aFetchCancelledAtItsEndKeepsTheRowAsItWas`
         // fails when the row changes before the last report.
-        if asset.availability != .local { try await notes.markAvailable(local) }
+        if asset.availability == .local {
+            try await notes.database.checkToolAccess()
+        } else {
+            try await notes.markAvailable(local)
+        }
         return local
     }
 }

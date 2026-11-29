@@ -99,7 +99,7 @@ import Testing
         defer { try? replica.db.close() }
         try await replica.fetchReady()
         let locations = replica.db.locations
-        let tool = try StoreDatabase.open(locations: locations, role: .tool)
+        let tool = try StoreDatabase.open(locations: locations, role: .tool, toolAccessCheck: { true })
         defer { try? tool.close() }
         let notes = NoteRepository(database: tool)
         let original = try await notes.storeMetadata()

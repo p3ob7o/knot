@@ -32,7 +32,17 @@ import Testing
         defer { try? tool.database.close() }
         let capture = makeCapture(in: app)
         let assetID: AssetID = app.ids.make()
-        _ = try await tool.assets.place(Data([1, 2, 3]), as: assetID, kind: .audio)
+        let bytes = Data([1, 2, 3])
+        let file = try await tool.assets.place(bytes, as: assetID, kind: .audio)
+        let asset = Asset(
+            id: assetID, segmentID: app.ids.make(), kind: .audio, byteCount: file.byteCount, sha256: file.sha256)
+        let placeID: AssetID = app.ids.make()
+        let moveID: AssetID = app.ids.make()
+        let source = folders.make("source").appending(path: "asset.m4a")
+        try bytes.write(to: source)
+        let daily = try tool.database.makeDailyCopy()
+        var existingWatcher = tool.settings.changes().makeAsyncIterator()
+        #expect(await existingWatcher.next() != nil)
         _ = try await tool.notes.storeMetadata()
 
         if injected {
@@ -43,8 +53,23 @@ import Testing
         try await expectNoteTransactionsRefused(.accessOff, by: tool.notes, capture: capture, app: app)
         await expectFailure(.accessOff) { try await tool.settings.load() }
         await expectFailure(.accessOff) { try await tool.settings.save(.defaults) }
+        var refusedWatcher = tool.settings.changes().makeAsyncIterator()
+        #expect(await refusedWatcher.next() == nil)
+        tool.database.syncSettings.publish(StoreSettings.Synced(.defaults))
+        #expect(await existingWatcher.next() == nil)
+        await expectFailure(.accessOff) { try await tool.assets.find(assetID, kind: .audio) }
+        await expectFailure(.accessOff) { try await tool.assets.verify(assetID, kind: .audio, sha256: file.sha256) }
+        await expectFailure(.accessOff) { try await tool.assets.place(bytes, as: placeID, kind: .audio) }
+        await expectFailure(.accessOff) { try await tool.assets.move(source, as: moveID, kind: .audio) }
+        await expectFailure(.accessOff) { try await tool.fetcher.fetch(asset) { _ in } }
         await expectFailure(.accessOff) { try await tool.assets.remove(assetID, kind: .audio) }
-        #expect(try await tool.assets.find(assetID, kind: .audio) != nil)
+        let appAssets = AssetRepository(locations: app.locations, database: app)
+        #expect(try await appAssets.find(assetID, kind: .audio) == file)
+        #expect(try await appAssets.find(placeID, kind: .audio) == nil)
+        #expect(try await appAssets.find(moveID, kind: .audio) == nil)
+        #expect(FileManager.default.fileExists(atPath: source.path))
+        await expectFailure(.accessOff) { try tool.database.makeDailyCopy() }
+        #expect(FileManager.default.fileExists(atPath: daily.path))
         await expectFailure(.accessOff) { try tool.database.dailyCounts() }
         await expectFailure(.accessOff) { try tool.database.consistencyProblems() }
         let copy = folders.make("export").appending(path: "copy.sqlite")
@@ -59,7 +84,35 @@ import Testing
         let receipt = try await tool.notes.record(capture)
         #expect(try await tool.notes.note(receipt.noteID) != nil)
         #expect(try await appNotes.note(receipt.noteID) != nil)
+        #expect(try await tool.assets.find(assetID, kind: .audio) == file)
+        try await tool.assets.verify(assetID, kind: .audio, sha256: file.sha256)
+        _ = try await tool.assets.place(bytes, as: placeID, kind: .audio)
+        _ = try await tool.assets.move(source, as: moveID, kind: .audio)
+        #expect(try await tool.fetcher.fetch(asset) { _ in } == asset)
+        #expect(try tool.database.makeDailyCopy() == daily)
+        var restoredWatcher = tool.settings.changes().makeAsyncIterator()
+        #expect(await restoredWatcher.next() != nil)
         try await tool.assets.remove(assetID, kind: .audio)
+    }
+
+    @Test func openingChecksConsentBeforeReadingMetadata() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let app = try openStore(in: folders.make())
+        defer { try? app.close() }
+        let suite = folders.settingsSuite()
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(false, forKey: SettingKey.commandLineAccess.rawValue)
+        let statements = QueryPlanTests.Statements()
+        let hooks = StoreHooks(statements: { statements.add($0) })
+
+        await expectFailure(.accessOff) {
+            try StoreDatabase.open(locations: app.locations, role: .tool, hooks: hooks)
+        }
+        await expectFailure(.accessOff) {
+            try OpenedStore.open(locations: app.locations, role: .tool, settingsSuite: suite, hooks: hooks)
+        }
+        #expect(!statements.all.contains { $0.lowercased().contains("store_meta") })
     }
 
     @Test(arguments: [-1, 1])
@@ -68,7 +121,7 @@ import Testing
         defer { folders.removeAll() }
         let app = try openStore(in: folders.make())
         defer { try? app.close() }
-        let tool = try StoreDatabase.open(locations: app.locations, role: .tool)
+        let tool = try StoreDatabase.open(locations: app.locations, role: .tool, toolAccessCheck: { true })
         defer { try? tool.close() }
         let notes = NoteRepository(database: tool)
         let originalVersion = try await notes.storeMetadata().schemaVersion
@@ -79,6 +132,9 @@ import Testing
 
         let error: KnotError = versionChange > 0 ? .storeNewerThanBuild : .storeOlderThanTool
         try await expectNoteTransactionsRefused(error, by: notes, capture: makeCapture(in: app), app: app)
+        await expectFailure(error) {
+            try StoreDatabase.open(locations: app.locations, role: .tool, toolAccessCheck: { true })
+        }
     }
 
     @Test func checksAccessWhenTheWriterStartsItsTransaction() async throws {
@@ -86,7 +142,7 @@ import Testing
         defer { folders.removeAll() }
         let app = try openStore(in: folders.make())
         defer { try? app.close() }
-        let access = Mutex(false)
+        let access = Mutex(true)
         let hooks = StoreHooks(statements: { sql in
             if sql.hasPrefix("BEGIN IMMEDIATE") { access.withLock { $0 = false } }
         })
@@ -94,10 +150,44 @@ import Testing
             locations: app.locations, role: .tool, hooks: hooks, toolAccessCheck: { access.withLock { $0 } })
         defer { try? tool.close() }
         let notes = NoteRepository(database: tool)
-        access.withLock { $0 = true }
         #expect(try await notes.storeMetadata().schemaVersion == StoreSchema.currentVersion)
         await expectFailure(.accessOff) { try await notes.record(makeCapture(in: app)) }
         #expect(try await captureCount(app) == 0)
+    }
+
+    @Test func settingsRevokesAccessBeforeCommitAndGrantsItAfterCommit() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let suite = folders.settingsSuite()
+        let key = SettingKey.commandLineAccess.rawValue
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(true, forKey: key)
+        let accessAtCommit = Mutex<[Bool]>([])
+        let hooks = StoreHooks(statements: { sql in
+            if sql == "COMMIT TRANSACTION" {
+                accessAtCommit.withLock {
+                    $0.append(UserDefaults(suiteName: suite)?.bool(forKey: key) == true)
+                }
+            }
+        })
+        let app = try OpenedStore.open(
+            locations: .testing(root: folders.make()), role: .app, settingsSuite: suite,
+            hooks: hooks)
+        defer { try? app.database.close() }
+        let tool = try OpenedStore.open(locations: app.database.locations, role: .tool, settingsSuite: suite)
+        defer { try? tool.database.close() }
+        accessAtCommit.withLock { $0.removeAll() }
+        let capture = makeCapture(in: app.database)
+
+        // SQLite traces COMMIT before execution, while the app still holds the write lock.
+        try await app.settings.save(.defaults)
+        #expect(accessAtCommit.withLock { $0 } == [false])
+        await expectFailure(.accessOff) { try await tool.notes.record(capture) }
+        var enabled = Settings.defaults
+        enabled.commandLineAccess = true
+        try await app.settings.save(enabled)
+        #expect(accessAtCommit.withLock { $0 } == [false, false])
+        _ = try await tool.notes.record(capture)
     }
 
     @Test func appIgnoresToolAccessWithoutReadingTheSchemaVersion() async throws {

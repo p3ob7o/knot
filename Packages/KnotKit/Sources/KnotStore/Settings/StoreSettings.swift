@@ -39,7 +39,7 @@ public final class StoreSettings: SettingsStore {
         } catch {
             throw StoreErrors.knotError(error)
         }
-        let view = View(synced: synced, suiteName: suiteName)
+        let view = View(synced: synced, suiteName: suiteName, database: database)
         self.view = view
         observer = database.syncSettings.observe { [weak view] value in view?.publish(value) }
     }
@@ -51,18 +51,27 @@ public final class StoreSettings: SettingsStore {
     private final class View: Sendable {
         let current: Mutex<Watched>
         let suiteName: String
+        let database: StoreDatabase
 
-        init(synced: Synced, suiteName: String) {
+        init(synced: Synced, suiteName: String, database: StoreDatabase) {
             self.suiteName = suiteName
+            self.database = database
             current = Mutex(Watched(value: StoreSettings.merge(synced, device: StoreSettings.device(suiteName))))
         }
 
         func publish(_ synced: Synced) {
             let value = StoreSettings.merge(synced, device: StoreSettings.device(suiteName))
-            current.withLock { watched in
+            let closed = current.withLock { watched -> [AsyncStream<Settings>.Continuation] in
                 watched.value = value
+                if !watched.watchers.isEmpty, (try? database.checkToolAccess()) == nil {
+                    let closed = Array(watched.watchers.values)
+                    watched.watchers.removeAll()
+                    return closed
+                }
                 for watcher in watched.watchers.values { watcher.yield(value) }
+                return []
             }
+            for watcher in closed { watcher.finish() }
         }
     }
 
@@ -95,9 +104,15 @@ public final class StoreSettings: SettingsStore {
         let key = UUID()
         // The current value is given under the lock that records the subscriber, so no change
         // reaches it first.
-        view.current.withLock { watched in
+        let subscribed = view.current.withLock { watched in
+            guard (try? database.checkToolAccess()) != nil else { return false }
             continuation.yield(watched.value)
             watched.watchers[key] = continuation
+            return true
+        }
+        guard subscribed else {
+            continuation.finish()
+            return stream
         }
         continuation.onTermination = { [weak self] _ in
             _ = self?.view.current.withLock { $0.watchers.removeValue(forKey: key) }
@@ -113,6 +128,12 @@ public final class StoreSettings: SettingsStore {
             try await database.pool.write { [self] db in
                 try database.checkToolTransaction(db)
                 try synced.write(in: db)
+                if let device, !device.commandLineAccess {
+                    // A waiting tool can acquire SQLite's writer lock as soon as we commit.
+                    // Publish revocation before that point, even if the commit later fails.
+                    guard let defaults = UserDefaults(suiteName: suiteName) else { throw KnotError.unexpected }
+                    defaults.set(false, forKey: SettingKey.commandLineAccess.rawValue)
+                }
                 db.afterNextTransaction { _ in
                     if let device { Self.writeDevice(device, suiteName: suiteName) }
                     self.database.syncSettings.publish(synced)
@@ -209,7 +230,7 @@ public final class StoreSettings: SettingsStore {
             defaults.removeObject(forKey: SettingKey.hotkey.rawValue)
         }
         defaults.set(settings.launchAtLogin, forKey: SettingKey.launchAtLogin.rawValue)
-        defaults.set(settings.commandLineAccess, forKey: SettingKey.commandLineAccess.rawValue)
+        if settings.commandLineAccess { defaults.set(true, forKey: SettingKey.commandLineAccess.rawValue) }
     }
 
     private static func merge(_ synced: Synced, device: Settings) -> Settings {
