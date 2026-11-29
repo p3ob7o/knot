@@ -102,6 +102,8 @@ public final class StoreDatabase: Sendable {
     let clock: any WallClock
     let ids: any IDGenerator
     let installIdentity: any InstallIdentity
+    /// A tool can use an injected install key on the exported snapshot after its access check.
+    let exportInstallIdentity: (any InstallIdentity)?
     let syncTriggers: SyncTriggerGate
     let syncSettings = SyncedSettingsChanges()
     let syncPrivacy: SyncPrivacy
@@ -110,7 +112,7 @@ public final class StoreDatabase: Sendable {
         locations: StoreLocations, meta: StoreMeta, pool: DatabasePool, files: StoreFiles, layer: any FileLayer,
         hooks: StoreHooks, clock: any WallClock, ids: any IDGenerator, installID: UUID?,
         didRotateDeviceID: Bool, syncTriggers: SyncTriggerGate, role: StoreRole, expectedSchemaVersion: Int,
-        toolAccessCheck: (@Sendable () -> Bool)?
+        toolAccessCheck: (@Sendable () -> Bool)?, exportInstallIdentity: (any InstallIdentity)?
     ) {
         self.locations = locations
         self.storeID = meta.storeID
@@ -125,6 +127,7 @@ public final class StoreDatabase: Sendable {
         self.clock = clock
         self.ids = ids
         self.installIdentity = StoreInstallIdentity(id: installID ?? meta.deviceID.uuid)
+        self.exportInstallIdentity = exportInstallIdentity
         self.didRotateDeviceID = didRotateDeviceID
         self.role = role
         self.expectedSchemaVersion = expectedSchemaVersion
@@ -215,7 +218,8 @@ public final class StoreDatabase: Sendable {
             return StoreDatabase(
                 locations: locations, meta: meta, pool: pool, files: files, layer: fileLayer, hooks: hooks,
                 clock: clock, ids: ids, installID: installID, didRotateDeviceID: rotated, syncTriggers: syncTriggers,
-                role: role, expectedSchemaVersion: latest, toolAccessCheck: toolAccessCheck)
+                role: role, expectedSchemaVersion: latest, toolAccessCheck: toolAccessCheck,
+                exportInstallIdentity: role == .tool ? installIdentity : nil)
         } catch {
             try? pool.close()
             throw StoreErrors.knotError(error)

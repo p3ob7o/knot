@@ -31,6 +31,11 @@ extension SyncMerge {
             if let localDate = local?.deletedAt, localDate <= deleted {
                 try tx.markServerDelete(key, at: localDate, serverDate: record.serverDate, zone: zone)
             } else if case .note(var live) = value {
+                if (base?["keep_local"] as Bool?) == true,
+                    let modified: Double = base?["server_modified_at"], modified >= record.serverDate.stored
+                {
+                    return
+                }
                 let archived = try tx.store.syncPrivacy.seal(SyncCoding.encode(record))
                 try hold(key, at: deleted, serverDate: record.serverDate, hard: false, softRecord: archived)
                 // Preserve the server's change tag for an explicit keep-local answer.
@@ -51,7 +56,11 @@ extension SyncMerge {
                             system_fields, opaque_fields, server_modified_at, held_live_digest)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id) DO UPDATE SET
-                            system_fields = excluded.system_fields, opaque_fields = excluded.opaque_fields,
+                            system_fields = excluded.system_fields,
+                            opaque_fields = CASE WHEN excluded.server_modified_at <= sync_record.opaque_fields_floor
+                                THEN sync_record.opaque_fields ELSE excluded.opaque_fields END,
+                            opaque_fields_floor = CASE WHEN excluded.server_modified_at <= sync_record.opaque_fields_floor
+                                THEN sync_record.opaque_fields_floor END,
                             server_modified_at = excluded.server_modified_at, held_live_digest = excluded.held_live_digest
                         """,
                     arguments: zone + [

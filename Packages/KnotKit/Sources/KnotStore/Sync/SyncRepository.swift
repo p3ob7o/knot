@@ -199,16 +199,27 @@ public struct SyncRepository: Sendable {
                     ? """
                     , synced_digest = NULL, synced_text_digest = NULL, synced_deleted_at = NULL,
                     synced_version = NULL, held_live_digest = NULL, server_modified_at = NULL,
-                    server_deleted_at = NULL, remote_deleted = 0
+                    server_deleted_at = NULL,
+                    opaque_fields_floor = CASE WHEN opaque_fields IS NOT NULL
+                        THEN COALESCE(opaque_fields_floor, server_modified_at) END
                     """
                     : ""
                 try tx.db.execute(
                     sql: """
                         UPDATE sync_record SET system_fields = NULL\(resetEvidence)
                         WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                            AND remote_deleted = 0
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_record SET keep_local = 1
+                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                            AND (remote_deleted = 0 OR held_live_digest IS NOT NULL)
+                            AND (record_type, record_id) IN (
+                                SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND (? OR hard = 0))
+                        """, arguments: zone + [fetchID, fetched])
                 try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
             }
             try control.clearFetch()

@@ -111,12 +111,23 @@ public enum StoreCopies {
     /// another's to remove: the app removes what a dead writer left when it opens the store.
     static func makeCopy(
         of store: StoreDatabase, to destination: URL, files: some CopyFiles, publishing: StoreFiles? = nil,
-        hooks: StoreHooks, killPoint: StoreKillPoint? = nil
+        hooks: StoreHooks, killPoint: StoreKillPoint? = nil, portableOpaqueFields: Bool = false
     ) throws {
         try store.pool.read { db in
             try store.checkToolTransaction(db)
+            let privacy: SyncPrivacy?
+            if portableOpaqueFields {
+                if let installID = try StoreDatabase.resolveInstall(store.exportInstallIdentity) {
+                    privacy = SyncPrivacy(installID: installID, storeSecret: store.secret)
+                } else {
+                    privacy = store.syncPrivacy
+                }
+            } else {
+                privacy = nil
+            }
             try makeCopy(
-                of: db, to: destination, files: files, publishing: publishing, hooks: hooks, killPoint: killPoint)
+                of: db, to: destination, files: files, publishing: publishing, hooks: hooks, killPoint: killPoint,
+                exportPrivacy: privacy)
         }
     }
 
@@ -124,7 +135,7 @@ public enum StoreCopies {
     /// `destination`, as `makeCopy(of:to:files:publishing:hooks:killPoint:)` does.
     static func makeCopy(
         of db: Database, to destination: URL, files: some CopyFiles, publishing: StoreFiles? = nil,
-        hooks: StoreHooks, killPoint: StoreKillPoint? = nil
+        hooks: StoreHooks, killPoint: StoreKillPoint? = nil, exportPrivacy: SyncPrivacy? = nil
     ) throws {
         let folder = destination.deletingLastPathComponent()
         try files.makeFolder(folder)
@@ -151,6 +162,14 @@ public enum StoreCopies {
             // connection sees, so a new one turns it off.
             let plain = try DatabaseQueue(path: partial.path)
             try plain.writeWithoutTransaction { db in try db.execute(sql: "PRAGMA journal_mode = DELETE") }
+            if let exportPrivacy {
+                try plain.write { db in
+                    if try db.tableExists("sync_record") {
+                        try StoreTransaction.rekeyLegacyOpaqueFields(
+                            in: db, privacy: exportPrivacy, requireReadable: true)
+                    }
+                }
+            }
             try plain.close()
             hooks.copyWritten?(partial)
             try check(partial, against: counts)
@@ -624,7 +643,7 @@ extension StoreDatabase {
             // to that folder. Sync the file and its containing folder without opening ancestors.
             let exportFiles = ExportCopyFiles(layer: fileLayer)
             try exportFiles.requireVacant(target)
-            try StoreCopies.makeCopy(of: self, to: target, files: exportFiles, hooks: hooks)
+            try StoreCopies.makeCopy(of: self, to: target, files: exportFiles, hooks: hooks, portableOpaqueFields: true)
         } catch {
             throw StoreErrors.knotError(error)
         }

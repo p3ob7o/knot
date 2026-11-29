@@ -292,7 +292,7 @@ extension SyncStoreTests {
         expectConsistent(restored)
     }
 
-    private func fetchKnownRecords(
+    func fetchKnownRecords(
         _ records: [SyncFetchedRecord], inventory: Bool = false, sync: SyncRepository, generation: SyncGeneration
     ) async throws {
         let fetch = try await sync.beginFetch(fullInventory: inventory, generation: generation)
@@ -300,7 +300,7 @@ extension SyncStoreTests {
         _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
     }
 
-    private func fetchKnownFields(in replica: Replica) async throws -> [SyncFetchedRecord] {
+    func fetchKnownFields(in replica: Replica) async throws -> [SyncFetchedRecord] {
         let id: NoteID = replica.captures.ids.make()
         let values: [SyncValue] = [
             .note(Note(id: id, createdAt: Captures.base)),

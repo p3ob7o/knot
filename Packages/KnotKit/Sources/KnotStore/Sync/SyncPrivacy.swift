@@ -50,17 +50,20 @@ struct SyncPrivacy: Sendable {
 
     func openOpaqueFields(_ sealed: Data?) throws -> Data? {
         guard let sealed else { return nil }
-        if sealed.starts(with: Self.opaqueFieldsFormat) {
-            return try openPayload(sealed.dropFirst(Self.opaqueFieldsFormat.count))
+        do {
+            if sealed.starts(with: Self.opaqueFieldsFormat) {
+                return try openPayload(sealed.dropFirst(Self.opaqueFieldsFormat.count))
+            }
+            return try open(sealed)
+        } catch {
+            throw KnotError.storeDamaged
         }
-        // Pre-release stores used the install key. If it is gone, those archives
-        // cannot be recovered. A damaged store-key payload still fails the operation.
-        return try? open(sealed)
     }
 
-    func upgradeOpaqueFields(_ sealed: Data) throws -> Data? {
+    func upgradeOpaqueFields(_ sealed: Data) throws -> Data {
+        guard let fields = try openOpaqueFields(sealed) else { throw KnotError.storeDamaged }
         if sealed.starts(with: Self.opaqueFieldsFormat) { return sealed }
-        return try sealOpaqueFields(openOpaqueFields(sealed))
+        return try Self.opaqueFieldsFormat + sealPayload(fields)
     }
 
     private func seal(_ data: Data, using key: SymmetricKey) throws -> Data {

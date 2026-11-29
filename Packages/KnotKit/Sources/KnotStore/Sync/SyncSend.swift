@@ -174,6 +174,7 @@ extension StoreTransaction {
         guard let archive = record.systemFields else { return }
         guard try store.syncPrivacy.open(prior?["system_fields"]) == archive else { return }
         if key.kind == .note || key.kind == .segment,
+            (prior?["keep_local"] as Bool?) != true,
             (prior?["synced_digest"] as Data?) != nil || (prior?["held_live_digest"] as Data?) != nil
         {
             // A failed save alone cannot distinguish a purge from zone loss. Fetch
@@ -276,7 +277,15 @@ extension StoreTransaction {
                     synced_version = excluded.synced_version,
                     remote_deleted = excluded.remote_deleted, server_modified_at = excluded.server_modified_at,
                     server_deleted_at = excluded.server_deleted_at,
-                    opaque_fields = excluded.opaque_fields, held_live_digest = NULL
+                    opaque_fields = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        AND excluded.server_modified_at <= sync_record.opaque_fields_floor THEN sync_record.opaque_fields
+                        ELSE excluded.opaque_fields END,
+                    opaque_fields_floor = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        AND excluded.server_modified_at <= sync_record.opaque_fields_floor
+                        THEN sync_record.opaque_fields_floor END,
+                    keep_local = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        THEN sync_record.keep_local ELSE 0 END,
+                    held_live_digest = NULL
                 WHERE sync_record.server_modified_at IS NULL
                     OR sync_record.server_modified_at <= excluded.server_modified_at
                 """,
