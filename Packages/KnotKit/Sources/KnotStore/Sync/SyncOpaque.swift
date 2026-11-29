@@ -219,10 +219,10 @@ extension StoreTransaction {
         try db.execute(
             sql: """
                 UPDATE sync_opaque_record AS r
-                SET system_fields = NULL, server_date = MAX(r.server_date, h.server_date)
+                SET system_fields = NULL, server_date = h.server_date
                 FROM sync_held AS h
                 WHERE \(Self.opaqueZonePredicate) AND h.fetch_id = ? AND h.record_type = 'opaque'
-                    AND h.record_id = r.queue_id AND h.server_date >= r.server_date
+                    AND h.record_id = r.queue_id AND (r.server_date IS NULL OR h.server_date >= r.server_date)
                 """, arguments: zone + [fetchID])
     }
 }

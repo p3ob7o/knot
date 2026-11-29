@@ -242,6 +242,72 @@ extension SyncStoreTests {
         expectConsistent(replica.db)
     }
 
+    @Test(arguments: [false, true])
+    func replacementZoneConsentSetsAnOpaqueReplayCutoff(hasTombstone: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let retained = Self.opaque()
+        try await fetchOpaque(retained, replica: replica)
+        let first = try await replica.record()
+        let second = try await replica.record(2)
+        let sync = replica.sync
+        let replacement = UUID()
+        let generation = try await sync.observeZone(replacement, generation: replica.generation)
+        try await sync.answer(.zoneRemoved(.deleted), .upload, generation: generation)
+
+        if hasTombstone {
+            let prior = try await sync.beginFetch(fullInventory: false, generation: generation)
+            _ = try await sync.applyFetchedBatch(
+                [], opaqueDeletions: [SyncOpaqueDeletion(key: retained.key, serverDate: replica.captures.at(1))],
+                fetch: prior, generation: generation)
+            _ = try await sync.settleFetch(prior, everyZoneSucceeded: true, generation: generation)
+        }
+        let moved = try await replica.db.pool.read { db in
+            let row = try Row.fetchOne(
+                db, sql: "SELECT server_date FROM sync_opaque_record WHERE zone_identity = ?",
+                arguments: [replacement.uuidString])
+            return (exists: row != nil, date: row?["server_date"] as Double?)
+        }
+        #expect(moved.exists)
+        #expect(moved.date == nil)
+
+        let cutoff = replica.captures.at(2)
+        let fetch = try await sync.beginFetch(fullInventory: false, generation: generation)
+        _ = try await sync.applyFetchedBatch(
+            [],
+            deletions: [first, second].map {
+                SyncRemoteDeletion(key: SyncRecordKey(.note, $0.noteID.description), serverDate: cutoff)
+            },
+            opaqueDeletions: [SyncOpaqueDeletion(key: retained.key, serverDate: cutoff)],
+            fetch: fetch, generation: generation)
+        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await sync.question() == question)
+        try await sync.answer(question, .upload, generation: generation)
+
+        for minute in [1.5, 2.0, 3.0] {
+            let incoming = SyncFetchedOpaqueRecord(
+                key: retained.key, payload: Data("Synthetic replay or newer payload".utf8),
+                systemFields: Data([3]), serverDate: replica.captures.at(minute))
+            let run = try await sync.beginFetch(fullInventory: false, generation: generation)
+            _ = try await sync.applyFetchedBatch(
+                [], opaqueRecords: [incoming], fetch: run, generation: generation)
+            _ = try await sync.settleFetch(run, everyZoneSucceeded: true, generation: generation)
+            let loaded = try #require(await sync.opaqueRecord(retained.key, generation: generation))
+            if minute <= 2 {
+                #expect(loaded.payload == retained.payload)
+                #expect(loaded.systemFields == nil)
+                #expect(loaded.pendingVersion != nil)
+            } else {
+                #expect(loaded.payload == incoming.payload)
+                #expect(loaded.systemFields == incoming.systemFields)
+                #expect(loaded.pendingVersion == nil)
+            }
+            expectConsistent(replica.db)
+        }
+    }
+
     @Test func opaqueTombstoneRejectsReplaysUntilAStrictlyNewerSave() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
