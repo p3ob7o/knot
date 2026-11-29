@@ -14,14 +14,17 @@ struct CommandIssue {
 
 extension CommandIssue {
     init(_ error: KnotError) {
+        // CLI captures go straight to the store. The app's Inbox fallback is unavailable here.
+        let written: WriteOutcome =
+            error.code == KnotError.storeNotOpen.code && error.written == .keptInInbox ? .nothing : error.written
         let message =
-            if error.code == KnotError.storeNotOpen.code, error.written == .nothing {
+            if error.code == KnotError.storeNotOpen.code, written == .nothing {
                 "The store is not open yet, is migrating, or did not answer in time."
             } else {
                 ErrorSentences.meaning[error.code] ?? "An error that this build does not describe."
             }
         self.init(
             code: error.code, message: message, errorClass: error.errorClass, next: error.next,
-            retry: error.retry, written: error.written, exitStatus: error.exitStatus, context: error.context)
+            retry: error.retry, written: written, exitStatus: error.exitStatus, context: error.context)
     }
 }

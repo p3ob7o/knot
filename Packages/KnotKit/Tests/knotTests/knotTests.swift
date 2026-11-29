@@ -1,10 +1,12 @@
 import Foundation
+import KnotAgent
 import KnotCore
 import KnotStore
 import KnotTestSupport
 import Testing
 
 #if os(macOS)
+    @testable import knot
     /// One run of the built `knot`, with standard input closed and its output in files, so it
     /// has no terminal.
     struct ToolRun: Sendable {
@@ -83,6 +85,40 @@ import Testing
         } else {
             #expect(try String(contentsOf: golden, encoding: .utf8) == transcript)
         }
+    }
+
+    @Test func aConfiguredInstallUsesItsAppGroupDefaultsSuite() throws {
+        let group = "group.example.knot.dev"
+        let tool = ToolInfo(name: "knot-dev", version: "1", flavour: "dev")
+        let live = LiveTool(
+            info: ["KnotSyncAvailable": "YES", "KnotAppGroup": group, "CFBundleIdentifier": "example.knot.dev.cli"],
+            tool: tool, environment: [:])
+        let selection = try live.settingsSelection()
+        #expect(selection.root == nil && selection.suite == group)
+
+        let missing = LiveTool(info: ["KnotSyncAvailable": "YES"], tool: tool, environment: [:])
+        #expect(throws: KnotError.groupContainerMissing) { try missing.open(output: StandardOutput()) }
+    }
+
+    @Test func aMissingStoreLeavesNoCaptureOrInboxAndMatchesHelp() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath().appending(path: "knot-cli-missing-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suite = root.appending(path: "cli-settings", directoryHint: .notDirectory).path
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defaults.set(true, forKey: SettingKey.commandLineAccess.rawValue)
+        #expect(defaults.synchronize())
+
+        let before = Set(try FileManager.default.contentsOfDirectory(atPath: root.path))
+        let add = try await Tool.run(["add", "Synthetic capture", "--json"], storeRoot: root)
+        #expect(add.status == 6 && add.output.isEmpty)
+        #expect(add.errors.contains(#""code":"store_not_open""#))
+        #expect(add.errors.contains(#""written":"nothing""#))
+        let help = try await Tool.run(["help", "store_not_open", "--json"], storeRoot: root)
+        #expect(help.status == 0 && help.errors.isEmpty)
+        #expect(help.output.contains(#""written": "nothing""#))
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)) == before)
     }
 
     private final class ToolStore {

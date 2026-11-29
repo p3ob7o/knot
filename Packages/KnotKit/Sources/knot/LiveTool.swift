@@ -35,19 +35,20 @@
             gates = MilestoneGates(level: flavour == .milestone ? level ?? .m1 : nil)
         }
 
-        func open(output: any TextOutput) throws(KnotError) -> AgentContext {
-            guard gates.isOpen(.commandLine) else { throw KnotError.accessOff }
-            let override: URL?
-            let suite: String
+        /// The signed tool shares the app-group defaults domain with the Mac app.
+        func settingsSelection() throws(KnotError) -> (root: URL?, suite: String) {
             if let root = environment["KNOT_CLI_STORE_ROOT"], flavour == .dev {
                 let url = URL(fileURLWithPath: root, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
                 guard !root.isEmpty, Self.isTemporary(url) else { throw KnotError.devStoreFolderInvalid }
-                override = url
-                suite = url.appending(path: "cli-settings", directoryHint: .notDirectory).path
-            } else {
-                override = nil
-                suite = "\(appID).v1.device"
+                return (url, url.appending(path: "cli-settings", directoryHint: .notDirectory).path)
             }
+            guard let group else { throw KnotError.groupContainerMissing }
+            return (nil, group)
+        }
+
+        func open(output: any TextOutput) throws(KnotError) -> AgentContext {
+            guard gates.isOpen(.commandLine) else { throw KnotError.accessOff }
+            let (override, suite) = try settingsSelection()
 
             // The opt-in is device-local. Check it before even resolving the store's folder.
             guard UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true else {
@@ -62,26 +63,17 @@
                         .starts(with: override.pathComponents)
                 else { throw KnotError.devStoreFolderInvalid }
             } else {
-                guard let group else { throw KnotError.groupContainerMissing }
                 locations = try StoreLocations.resolve(
                     flavour: flavour, platform: .macOS, appContainer: .applicationSupportDirectory,
                     appGroup: .present(
-                        container: FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)),
+                        container: FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suite)),
                     devStoreFolder: worktree, environment: environment)
             }
 
             let clock = SystemWallClock()
             let ids = SystemIDGenerator()
-            let store: OpenedStore
-            do {
-                store = try OpenedStore.open(
-                    locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids)
-            } catch  where error.code == KnotError.storeNotOpen.code {
-                // CLI writes go directly to the store. There is no Inbox fallback.
-                throw KnotError(
-                    code: error.code, errorClass: error.errorClass, next: error.next, retry: error.retry,
-                    written: .nothing, exitStatus: error.exitStatus, context: error.context)
-            }
+            let store = try OpenedStore.open(
+                locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids)
             return AgentContext(
                 tool: tool, notes: store.notes, settings: store.settings, gates: gates,
                 clock: clock, ids: ids, notifier: store.notifier, launchID: ids.make(),

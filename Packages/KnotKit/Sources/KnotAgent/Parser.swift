@@ -58,31 +58,34 @@ enum Parser {
     }
 
     static func parse(_ arguments: [String]) throws(Failure) -> Invocation {
-        guard let first = arguments.first else { return .overview }
-        let rest = Array(arguments.dropFirst())
+        let globalJSON = arguments.first == "--json"
+        let words = globalJSON ? arguments.dropFirst() : arguments[...]
+        guard let first = words.first else { return .overview }
+        let rest = Array(words.dropFirst())
         switch first {
+        case "--json":
+            throw Failure(.usageInvalidArgument, option: "--json")
         case "--version":
-            guard rest.isEmpty else { throw Failure(.usageInvalidArgument) }
+            guard !globalJSON, rest.isEmpty else { throw Failure(.usageInvalidArgument) }
             return .version
         case "--help", "-h":
-            guard rest.allSatisfy({ $0 == "--json" }) else { throw Failure(.usageInvalidArgument) }
+            guard rest.count <= (globalJSON ? 0 : 1), rest.allSatisfy({ $0 == "--json" }) else {
+                throw Failure(.usageInvalidArgument)
+            }
             return .help(topic: nil)
-        case "--json" where rest.isEmpty:
-            return .overview
-        case "--json":
-            return try parse(Array(rest.prefix(1)) + ["--json"] + rest.dropFirst())
         default:
             break
         }
         guard let command = CommandTable.command(named: first) else { throw Failure(.usageUnknownCommand) }
-        let parsed = try read(rest, for: command)
+        let parsed = try read(rest, for: command, globalJSON: globalJSON)
         if parsed.flags.contains("--help") { return .commandHelp(command) }
         if command == CommandTable.help { return .help(topic: parsed.topic) }
         return .run(command, parsed)
     }
 
-    private static func read(_ words: [String], for command: Command) throws(Failure) -> Arguments {
+    private static func read(_ words: [String], for command: Command, globalJSON: Bool) throws(Failure) -> Arguments {
         var arguments = Arguments()
+        if globalJSON { arguments.flags.insert("--json") }
         var positionals: [String] = []
         var index = 0
         var optionsEnded = false

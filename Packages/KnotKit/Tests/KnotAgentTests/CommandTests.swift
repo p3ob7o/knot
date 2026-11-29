@@ -196,6 +196,21 @@ import Testing
 
 @Suite struct UsageTests {
     @Test(arguments: [
+        ["--json", "--json", "status"], ["--json", "--json"], ["--json", "status", "--json"],
+    ])
+    func duplicateJSONIsAUsageError(_ words: [String]) async {
+        let run = await TestSession().run(words)
+        #expect(run.status == .usage)
+        #expect(run.output.isEmpty && run.errors.contains(#""code":"usage_invalid_argument""#))
+    }
+
+    @Test func leadingJSONPreservesOptionTerminator() async {
+        let run = await TestSession().run(["--json", "add", "--", "--json"])
+        #expect(run.status == .done)
+        #expect(run.output.hasPrefix("{"))
+    }
+
+    @Test(arguments: [
         (["frobnicate"], "usage_unknown_command"),
         (["--frobnicate"], "usage_unknown_command"),
         (["list", "--frobnicate"], "usage_invalid_argument"),
@@ -328,7 +343,10 @@ import Testing
         for error in KnotError.catalog {
             let sentence = try #require(entries[error.code.rawValue], "docs/errors.md lacks \(error.code).")
             let entry = await session.run(["help", error.code.rawValue])
-            #expect(entry.output.hasPrefix("\(error.code)\n\n\(sentence)\n\n"), "\(error.code): the sentence differs.")
+            let expected =
+                error == .storeNotOpen
+                ? "The store is not open yet, is migrating, or did not answer in time." : sentence
+            #expect(entry.output.hasPrefix("\(error.code)\n\n\(expected)\n\n"), "\(error.code): the sentence differs.")
             #expect(entry.output.contains("  exit code: \(error.exitStatus.rawValue)\n"))
         }
     }
