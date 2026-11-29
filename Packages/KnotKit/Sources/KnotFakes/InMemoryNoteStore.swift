@@ -156,18 +156,12 @@
             self.window = window
         }
 
-        /// Configures the fake schema and the app's last observations for this store.
-        public func setMetadata(
-            schemaVersion: Int, lastSyncedAt: Date? = nil, speechReadiness: TranscriberReadiness? = nil
-        ) {
-            metadata = StoreMetadata(
-                schemaVersion: schemaVersion, deviceID: deviceID, lastSyncedAt: lastSyncedAt,
-                speechReadiness: speechReadiness)
+        /// Configures the fake schema and most recent sync for this store.
+        public func setMetadata(schemaVersion: Int, lastSyncedAt: Date? = nil) {
+            metadata = StoreMetadata(schemaVersion: schemaVersion, deviceID: deviceID, lastSyncedAt: lastSyncedAt)
         }
 
         public func setLastSyncedAt(_ date: Date?) { metadata.lastSyncedAt = date }
-
-        public func setSpeechReadiness(_ readiness: TranscriberReadiness?) { metadata.speechReadiness = readiness }
 
         /// Holds the next write that records, saves, ends or ingests a capture until the hold
         /// is released, so that a test can let another call commit first, as when a store call

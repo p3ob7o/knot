@@ -101,3 +101,8 @@ public protocol Lifecycle: Sendable {
 public protocol AppPresence: Sendable {
     var isAppRunning: Bool { get }
 }
+
+/// Reads the transcriber's readiness in the calling process.
+public protocol SpeechReadinessProbe: Sendable {
+    func readiness() async -> TranscriberReadiness
+}

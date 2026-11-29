@@ -636,10 +636,7 @@ struct AppendRow: Sendable, CustomTestStringConvertible {
             "b: window 0, a late Watch capture made while a phone recording ran: its own note",
             request("10:00", .window, .late), [prior(1, nb, "09:58", "10:20")], window: .off,
             .newNote(.appendingOff)),
-        AppendRow(
-            "c: A in NA 09:50 to 09:59, B in NB 09:58 to 10:20, late at 10:00: NB",
-            request("10:00", .window, .late), [prior(1, na, "09:50", "09:59"), prior(2, nb, "09:58", "10:20")],
-            .join(nb, .insideWindow)),
+        lateOverlap,
         AppendRow(
             "d: as c, and NB deleted afterwards: a new note", request("10:00", .window, .late),
             [prior(1, na, "09:50", "09:59"), prior(2, nb, "09:58", "10:20", noteDeleted: "11:00")],
@@ -677,6 +674,20 @@ struct AppendRow: Sendable, CustomTestStringConvertible {
             "k: from inside an open note whose last capture ended an hour ago", request("10:00", .named(na)),
             [prior(1, na, "08:59", "09:00"), prior(2, nb, "09:58", "09:59")], .join(na, .namedNote)),
     ]
+
+    static let lateOverlap =
+        AppendRow(
+            "c: A in NA 09:50 to 09:59, B in NB 09:58 to 10:20, late at 10:00: NB",
+            request("10:00", .window, .late), [prior(1, na, "09:50", "09:59"), prior(2, nb, "09:58", "10:20")],
+            .join(nb, .insideWindow))
+
+    @Test func lateOverlapHoldsTheWindowOpen() {
+        let row = Self.lateOverlap
+        let forecast = AppendRule.forecast(row.request, in: row.context)
+        #expect(forecast.decision == row.expected)
+        #expect(forecast.heldOpenByCapture)
+        #expect(forecast.closesAt == nil)
+    }
 
     @Test(arguments: rows) func reviewedCase(row: AppendRow) {
         #expect(AppendRule.decide(row.request, in: row.context) == row.expected)

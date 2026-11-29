@@ -22,7 +22,7 @@ public protocol NoteStore: Sendable {
     /// The store's ID, its generation and its counter now.
     func cursor() async throws(KnotError) -> StoreCursor
 
-    /// The store's schema and device identity, plus the last known sync and speech status.
+    /// The store's schema and device identity, plus when it last synced.
     /// The default implementation answers `port_unavailable`.
     func storeMetadata() async throws(KnotError) -> StoreMetadata
 

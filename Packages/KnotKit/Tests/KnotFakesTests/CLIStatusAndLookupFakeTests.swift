@@ -16,18 +16,14 @@ import Testing
         let store = InMemoryNoteStore(clock: clock, ids: ids, deviceID: deviceID)
         let cursor = try await store.cursor()
         let synced = clock.now()
-        await store.setMetadata(schemaVersion: 3, lastSyncedAt: synced, speechReadiness: .ready)
+        await store.setMetadata(schemaVersion: 3, lastSyncedAt: synced)
         #expect(
             try await store.storeMetadata()
                 == StoreMetadata(
-                    schemaVersion: 3, deviceID: deviceID, lastSyncedAt: synced, speechReadiness: .ready))
+                    schemaVersion: 3, deviceID: deviceID, lastSyncedAt: synced))
 
         await store.setLastSyncedAt(nil)
-        await store.setSpeechReadiness(.installing)
-        #expect(
-            try await store.storeMetadata()
-                == StoreMetadata(
-                    schemaVersion: 3, deviceID: deviceID, speechReadiness: .installing))
+        #expect(try await store.storeMetadata() == StoreMetadata(schemaVersion: 3, deviceID: deviceID))
         #expect(try await store.cursor() == cursor)
     }
 
@@ -43,9 +39,31 @@ import Testing
     }
 
     @Test func fakeAppPresenceAnswersItsConfiguredValue() {
-        var presence = FakeAppPresence()
+        let fake = FakeAppPresence()
+        let presence: any AppPresence = fake
         #expect(!presence.isAppRunning)
-        presence.isAppRunning = true
+        fake.setAppRunning(true)
         #expect(presence.isAppRunning)
+        fake.setAppRunning(false)
+        #expect(!presence.isAppRunning)
+    }
+
+    @Test func speechReadinessUpdatesIndependentlyOfStoreMetadata() async throws {
+        let clock = FakeClock()
+        let ids = SeededIDGenerator(seed: 42, clock: clock)
+        let store = InMemoryNoteStore(clock: clock, ids: ids, deviceID: ids.make())
+        let metadata = try await store.storeMetadata()
+        let fake = FakeSpeechReadinessProbe(.installing)
+        let probe: any SpeechReadinessProbe = fake
+
+        #expect(await probe.readiness() == .installing)
+        fake.setReadiness(.ready)
+        #expect(await probe.readiness() == .ready)
+        #expect(try await store.storeMetadata() == metadata)
+    }
+
+    @Test func unavailableProbesAnswerTheirDefaults() async {
+        #expect(!UnavailableAppPresence().isAppRunning)
+        #expect(await UnavailableSpeechReadinessProbe().readiness() == .unavailable)
     }
 }

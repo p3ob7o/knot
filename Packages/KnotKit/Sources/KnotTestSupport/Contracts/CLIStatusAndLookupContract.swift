@@ -21,7 +21,6 @@ extension NoteStoreContract {
         #expect(metadata.deviceID == h.device)
         #expect(metadata.schemaVersion > 0)
         #expect(metadata.lastSyncedAt == nil)
-        #expect(metadata.speechReadiness == nil)
         #expect(try await h.store.cursor() == cursor)
     }
 
@@ -45,7 +44,7 @@ extension NoteStoreContract {
         }
         #expect(try await h.store.findNote(endingWith: "ABCD1234") == .ambiguous(noteIDs))
         #expect(try await h.store.findSegment(endingWith: "ABCD1234") == .ambiguous(segmentIDs))
-        for query in ["bcd1234", " abcd1234", "abcd1234\n", "80000001abcd1234", "deadbeef"] {
+        for query in ["bcd1234", " abcd1234", "abcd1234\n", "80000001abcd1234", "deadbeef", "éabcd1234", "0" + lower] {
             #expect(try await h.store.findNote(endingWith: query) == .notFound)
             #expect(try await h.store.findSegment(endingWith: query) == .notFound)
         }

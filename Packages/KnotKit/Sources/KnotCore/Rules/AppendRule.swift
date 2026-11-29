@@ -181,7 +181,7 @@ public struct PlacementForecast: Hashable, Sendable {
     public var decision: AppendDecision
     /// The end of an active append window with a finished capture as its anchor.
     public var closesAt: Date?
-    /// Whether the placement joins a note because a capture is still open.
+    /// Whether a capture holds the window open at the time being evaluated.
     public var heldOpenByCapture: Bool
 
     public init(decision: AppendDecision, closesAt: Date? = nil, heldOpenByCapture: Bool = false) {
@@ -304,10 +304,12 @@ public enum AppendRule {
         guard context.window.contains(gap: gap(for: request, after: latest)) else {
             return PlacementForecast(decision: .newNote(.outsideWindow))
         }
+        if holdsWindowOpen(latest, for: request) {
+            return PlacementForecast(decision: .join(latest.noteID, .insideWindow), heldOpenByCapture: true)
+        }
         return PlacementForecast(
             decision: .join(latest.noteID, .insideWindow),
-            closesAt: latest.endedAt?.addingTimeInterval(context.window.length),
-            heldOpenByCapture: latest.endedAt == nil)
+            closesAt: latest.endedAt?.addingTimeInterval(context.window.length))
     }
 
     /// The gap from `latest` to the start of the request.
@@ -316,9 +318,13 @@ public enum AppendRule {
     /// zero; it comes out negative only when a clock moved back (rule 3). For a late capture,
     /// one that was still running when the late capture started gives zero.
     public static func gap(for request: AppendRequest, after latest: PriorCapture) -> TimeInterval {
-        guard let end = latest.endedAt else { return 0 }
-        if request.arrival == .late, end > request.startedAt { return 0 }
+        guard !holdsWindowOpen(latest, for: request), let end = latest.endedAt else { return 0 }
         return request.startedAt.timeIntervalSince(end)
+    }
+
+    private static func holdsWindowOpen(_ capture: PriorCapture, for request: AppendRequest) -> Bool {
+        guard let end = capture.endedAt else { return true }
+        return request.arrival == .late && end > request.startedAt
     }
 
     /// The capture the window looks at.
@@ -350,7 +356,7 @@ public enum AppendRule {
     private static func pick(for request: AppendRequest, from candidates: [PriorCapture]) -> PriorCapture? {
         guard request.arrival == .late else { return candidates.max(by: isOlder) }
         let earlier = candidates.filter { $0.startedAt < request.startedAt }
-        let running = earlier.filter { capture in capture.endedAt.map { $0 > request.startedAt } ?? true }
+        let running = earlier.filter { holdsWindowOpen($0, for: request) }
         if !running.isEmpty {
             return running.max { lhs, rhs in
                 lhs.startedAt != rhs.startedAt ? lhs.startedAt < rhs.startedAt : lhs.segmentID < rhs.segmentID
