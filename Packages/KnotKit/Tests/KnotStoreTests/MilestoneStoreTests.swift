@@ -43,6 +43,7 @@ import Testing
             let notes = NoteRepository(database: database)
             for note in manifest.notes {
                 #expect(try await notes.note(note) != nil, "Note \(note) of \(source.lastPathComponent)")
+                #expect(try await notes.findNote(endingWith: String(note.description.suffix(8))) == .unique(note))
             }
             #expect(try await notes.capture(manifest.openCapture)?.outcome == .open, "The open capture is still open.")
             #expect(try await notes.openCaptures().map(\.id) == [manifest.openCapture])
@@ -53,7 +54,9 @@ import Testing
             try database.close()
 
             // The whole contract, each check on a store made from this migrated one.
-            try await NoteStoreContract.run(migratedStore(from: root, folders: folders))
+            let factory = migratedStore(from: root, folders: folders)
+            try await NoteStoreContract.run(factory)
+            for check in NoteStoreContract.cliStatusAndLookupChecks { try await check.run(factory) }
         }
         folders.expectEveryStoreConsistent()
     }

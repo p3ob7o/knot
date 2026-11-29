@@ -137,6 +137,16 @@ public final class NoteRepository: NoteStore {
         try await read(counter: true) { tx in tx.cursor(tx.counter) }
     }
 
+    public func storeMetadata() async throws(KnotError) -> StoreMetadata {
+        try await read { tx in
+            let control = try SyncControl(tx.db)
+            let lastSyncAt: Double? = control.signedIn ? try control.state()?["last_sync_at"] : nil
+            return StoreMetadata(
+                schemaVersion: try StoreDatabase.userVersion(tx.db), deviceID: tx.store.deviceID,
+                lastSyncedAt: Stored.date(lastSyncAt))
+        }
+    }
+
     public func changeSignals() -> AsyncStream<StoreCursor> {
         #if os(macOS)
             if let notifier { return observingProcesses(notifier) }
@@ -195,11 +205,17 @@ public final class NoteRepository: NoteStore {
     public func predictPlacement(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
         async throws(KnotError) -> AppendDecision
     {
+        try await predictPlacementForecast(request, kind: kind, surface: surface).decision
+    }
+
+    public func predictPlacementForecast(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+        async throws(KnotError) -> PlacementForecast
+    {
         try await read { tx in
             do {
-                return try tx.decide(request, kind: kind, surface: surface, predicting: true)
+                return try tx.placementForecast(request, kind: kind, surface: surface, predicting: true)
             } catch let error as KnotError {
-                return .refused(error)
+                return PlacementForecast(decision: .refused(error))
             }
         }
     }
@@ -364,6 +380,38 @@ public final class NoteRepository: NoteStore {
 
     public func recentlyDeleted() async throws(KnotError) -> [DeletedItem] {
         try await read { tx in try tx.recentlyDeleted() }
+    }
+
+    public func findNote(endingWith suffix: String) async throws(KnotError) -> IDMatch<NoteID> {
+        try await findID(endingWith: suffix, in: "note")
+    }
+
+    public func findSegment(endingWith suffix: String) async throws(KnotError) -> IDMatch<SegmentID> {
+        try await findID(endingWith: suffix, in: "segment")
+    }
+
+    /// The table name comes from the callers above. The suffix index narrows the candidates
+    /// to IDs that share the last eight characters before checking the entire suffix.
+    private func findID<Tag: IdentifierTag>(endingWith suffix: String, in table: String)
+        async throws(KnotError) -> IDMatch<Identifier<Tag>>
+    {
+        guard let suffix = IDSuffix.normalize(suffix) else { return .notFound }
+        return try await read { tx in
+            if suffix.count == 36 {
+                guard
+                    let id = try String.fetchOne(
+                        tx.db, sql: "SELECT id FROM \(table) WHERE id = ?", arguments: [suffix])
+                else { return .notFound }
+                return .unique(try Stored.id(id))
+            }
+            let ids: [Identifier<Tag>] = try String.fetchAll(
+                tx.db, sql: "SELECT id FROM \(table) WHERE substr(id, 29) = ? ORDER BY id ASC",
+                arguments: [String(suffix.suffix(IDSuffix.minimumIDSuffixLength))]
+            ).filter { $0.hasSuffix(suffix) }.map { try Stored.id($0) }
+            if ids.isEmpty { return .notFound }
+            if ids.count == 1 { return .unique(ids[0]) }
+            return .ambiguous(ids)
+        }
     }
 
     public func search(_ query: String, limit: Int) async throws(KnotError) -> [NoteID] {

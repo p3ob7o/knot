@@ -91,9 +91,10 @@ extension StoreTransaction {
         if ingesting, capture.arrival == .live, let asked = try inboxPlacement(capture) {
             decision = asked
         } else {
-            decision = try decide(
+            decision = try placementForecast(
                 request, kind: capture.kind, surface: capture.origin.surface, predicting: false,
-                openRule: !ingesting && !lateStart, shown: shownNote(of: capture))
+                openRule: !ingesting && !lateStart, shown: shownNote(of: capture)
+            ).decision
         }
         let noteID: NoteID
         let joined: Bool
@@ -251,10 +252,10 @@ extension StoreTransaction {
 
     /// Applies rule 15 and then the append rule, as the record-a-capture transaction does. A
     /// capture of another kind or surface ends the open one; a prediction ends nothing.
-    func decide(
+    func placementForecast(
         _ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface, predicting: Bool, openRule: Bool = true,
         shown: NoteID? = nil
-    ) throws -> AppendDecision {
+    ) throws -> PlacementForecast {
         if openRule, request.arrival == .live, let open = try openOnDevice(), let row = try captureRow(open.id) {
             let decision = OpenCaptureRule.decide(
                 open: OpenCapture(
@@ -267,7 +268,7 @@ extension StoreTransaction {
                 if !predicting {
                     _ = try save(ended, .asItStands, revision: 0, endingAt: nil, mode: .end)
                 }
-                return .join(note, .openCaptureOnDevice)
+                return PlacementForecast(decision: .join(note, .openCaptureOnDevice), heldOpenByCapture: true)
             case .continueOpen(let id), .recordingPress(let id):
                 throw KnotError.segmentCaptureOpen.about(capture: id)
             case .refused(let error):
@@ -275,10 +276,10 @@ extension StoreTransaction {
             }
         }
         // The note the surface showed, when it can still take the capture.
-        if let shown { return .join(shown, .insideWindow) }
+        if let shown { return PlacementForecast(decision: .join(shown, .insideWindow)) }
         var context = try appendContext(for: request)
         if !openRule { context.openCapture = nil }
-        return AppendRule.decide(request, in: context)
+        return AppendRule.forecast(request, in: context)
     }
 
     /// The append rule's view of the stream: the captures that can decide for `request`, the

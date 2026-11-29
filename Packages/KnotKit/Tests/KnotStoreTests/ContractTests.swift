@@ -37,6 +37,14 @@ private func check(_ name: String) async throws {
         folders.expectEveryStoreConsistent()
     }
 
+    @Test(.tags(.contract), arguments: NoteStoreContract.cliStatusAndLookupChecks)
+    func cliStatusAndLookup(_ check: NoteStoreContract.Check) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        try await check.run(realStore(folders))
+        folders.expectEveryStoreConsistent()
+    }
+
     @Test("checkpoint-from-inbox-older-than-stored-text-real", .tags(.named, .contract))
     func checkpointFromInboxOlderThanStoredTextReal() async throws { try await check("checkpoint") }
 

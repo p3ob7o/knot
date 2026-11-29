@@ -64,6 +64,32 @@ import Testing
         }
     }
 
+    @Test func storeMetadataReportsLastSyncOfTheSignedInPartition() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let initial = try await replica.notes.storeMetadata()
+        #expect(initial.schemaVersion == StoreSchema.currentVersion)
+        #expect(initial.deviceID == replica.db.deviceID)
+        #expect(initial.lastSyncedAt == nil)
+
+        try await replica.fetchReady()
+        #expect(try await replica.notes.storeMetadata().lastSyncedAt == Captures.base)
+
+        let signedOut = try await replica.sync.transitionAccount(
+            nil, environment: .development, generation: replica.generation)
+        #expect(try await replica.notes.storeMetadata().lastSyncedAt == nil)
+
+        let signedIn = try await replica.sync.transitionAccount(
+            "synthetic-first", environment: .development, generation: signedOut)
+        #expect(try await replica.notes.storeMetadata().lastSyncedAt == Captures.base)
+
+        _ = try await replica.sync.transitionAccount(
+            "synthetic-second", environment: .development, generation: signedIn)
+        #expect(try await replica.notes.storeMetadata().lastSyncedAt == nil)
+    }
+
     @Test func replayKeepsCursorQueueAndProvenanceStable() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
