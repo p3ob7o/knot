@@ -198,9 +198,13 @@ struct AboutScreen: View {
             }
             if actions.showsTestActions {
                 Section {
-                    actionRow("Export diagnostics…", enabled: !actions.isBusy, action: makeDiagnostics)
-                    actionRow("Export store…", enabled: actions.canExportStore) { choose(.exportStore) }
-                    actionRow("Restore a kept copy…", enabled: actions.canRestore) { choose(.restoreCopy) }
+                    VStack(spacing: 0) {
+                        actionRow("Export diagnostics…", enabled: !actions.isBusy, action: makeDiagnostics)
+                        Divider()
+                        actionRow("Export store…", enabled: actions.canExportStore) { choose(.exportStore) }
+                        Divider()
+                        actionRow("Restore a kept copy…", enabled: actions.canRestore) { choose(.restoreCopy) }
+                    }
                 }
                 if actions.isBusy { ProgressView() }
                 if let message = actions.message {
