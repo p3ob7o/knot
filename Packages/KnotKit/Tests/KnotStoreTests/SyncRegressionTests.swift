@@ -348,10 +348,12 @@ extension SyncStoreTests {
 }
 
 extension SyncStoreTests {
-    @Test func workersFromBeforeAnOwnershipRoundTripCannotWriteResults() async throws {
+    @Test(arguments: [false, true])
+    func workersFromBeforeAnOwnershipRoundTripCannotWriteResults(usePort: Bool) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
+        let port: any NoteStore = replica.notes
         let note: NoteID = replica.captures.ids.make()
         let voiceID: SegmentID = replica.captures.ids.make()
         let inkID: SegmentID = replica.captures.ids.make()
@@ -400,13 +402,6 @@ extension SyncStoreTests {
             await expectFailure(.revisionStale) { try await replica.notes.applyRecognition(recognition, to: inkID) }
         }
         #expect(try await replica.notes.jobs(for: nil).isEmpty)
-        let transcribe = try await start(drafts[0])
-        let clean = try await start(drafts[1])
-        let recognise = try await start(drafts[2])
-        #expect(transcribe.revision > oldTranscribe.revision)
-        #expect(clean.revision > oldClean.revision)
-        #expect(recognise.revision > oldRecognise.revision)
-
         let transcription = TranscriptionRun(
             startsAt: .zero, pieces: [TranscriptPiece(text: "Fresh transcript", range: .zero..<(.seconds(1)))],
             resumeAt: nil,
@@ -414,6 +409,19 @@ extension SyncStoreTests {
         let cleanup = CleanupResult(
             outcome: .cleaned(body: "Fresh cleanup"), title: nil,
             provenance: CleanupProvenance(osBuild: "synthetic"), modelName: "synthetic")
+        await expectFailure(.revisionStale) {
+            try await port.appendTranscript(transcription, to: voiceID, job: oldTranscribe.id)
+        }
+        await expectFailure(.revisionStale) { try await port.applyCleanup(cleanup, to: voiceID) }
+        await expectFailure(.revisionStale) { try await port.applyRecognition(recognition, to: inkID) }
+
+        let transcribe = try await start(drafts[0])
+        let clean = try await start(drafts[1])
+        let recognise = try await start(drafts[2])
+        #expect(transcribe.revision > oldTranscribe.revision)
+        #expect(clean.revision > oldClean.revision)
+        #expect(recognise.revision > oldRecognise.revision)
+
         await expectFailure(.revisionStale) {
             try await replica.notes.appendTranscript(transcription, to: voiceID, execution: oldTranscribe)
         }
@@ -423,20 +431,25 @@ extension SyncStoreTests {
         await expectFailure(.revisionStale) {
             try await replica.notes.applyRecognition(recognition, to: inkID, execution: oldRecognise)
         }
-        await expectFailure(.revisionStale) {
-            try await replica.notes.appendTranscript(transcription, to: voiceID, job: transcribe.id)
-        }
-        await expectFailure(.revisionStale) { try await replica.notes.applyCleanup(cleanup, to: voiceID) }
         await expectFailure(.revisionStale) { try await replica.notes.saveJob(oldTranscribe) }
         #expect(try await replica.notes.segment(voiceID)?.segment.rawTranscript == nil)
         #expect(try await replica.notes.segment(inkID)?.segment.text.isEmpty == true)
 
-        let appended = try await replica.notes.appendTranscript(transcription, to: voiceID, execution: transcribe)
-        #expect(appended.segment.rawTranscript == "Fresh transcript")
-        let cleaned = try await replica.notes.applyCleanup(cleanup, to: voiceID, execution: clean)
-        #expect(cleaned.segment.segment.text == "Fresh cleanup")
+        let appended: SegmentRead
+        let cleaned: CleanupApplied
+        let recognised: SegmentRead
         let freshRecognition = InkRecognition(text: "Fresh recognition", provenance: recognition.provenance)
-        let recognised = try await replica.notes.applyRecognition(freshRecognition, to: inkID, execution: recognise)
+        if usePort {
+            appended = try await port.appendTranscript(transcription, to: voiceID, job: transcribe.id)
+            cleaned = try await port.applyCleanup(cleanup, to: voiceID)
+            recognised = try await port.applyRecognition(freshRecognition, to: inkID)
+        } else {
+            appended = try await replica.notes.appendTranscript(transcription, to: voiceID, execution: transcribe)
+            cleaned = try await replica.notes.applyCleanup(cleanup, to: voiceID, execution: clean)
+            recognised = try await replica.notes.applyRecognition(freshRecognition, to: inkID, execution: recognise)
+        }
+        #expect(appended.segment.rawTranscript == "Fresh transcript")
+        #expect(cleaned.segment.segment.text == "Fresh cleanup")
         #expect(recognised.segment.text == "Fresh recognition")
         for var job in [clean, recognise] {
             job.state = .done

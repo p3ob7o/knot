@@ -712,7 +712,7 @@ public final class NoteRepository: NoteStore {
             else { throw KnotError.notFound.with(.init(segmentID: segmentID, jobID: jobID)) }
             try tx.refuseIfOpen(segmentID)
             guard try tx.jobGeneration(jobID) == segment.ownerGeneration,
-                try tx.mayApplyProcessing(segment, kind: .transcribe, execution: execution)
+                try tx.mayApplyProcessing(segment, kind: .transcribe, execution: execution, jobID: jobID)
             else {
                 throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: jobID))
             }

@@ -110,6 +110,7 @@ extension StoreSchema {
             deleted_at REAL NOT NULL,
             server_date REAL NOT NULL,
             hard INTEGER NOT NULL CHECK (hard IN (0, 1)),
+            soft_record BLOB,
             PRIMARY KEY (fetch_id, record_type, record_id)
         ) WITHOUT ROWID;
         CREATE TABLE sync_orphan (

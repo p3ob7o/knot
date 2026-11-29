@@ -28,10 +28,24 @@ extension SyncMerge {
             try supersedeHeld(key, with: record.serverDate)
         } else if let deleted = value.deletedAt {
             let localDate = try tx.syncValue(key)?.deletedAt
-            if localDate == deleted {
-                try tx.markServerDelete(key, at: deleted, serverDate: record.serverDate, zone: zone)
-            } else if key.kind == .note, localDate == nil || deleted < (localDate ?? deleted) {
-                try hold(key, at: deleted, serverDate: record.serverDate, hard: false)
+            if let localDate, localDate <= deleted {
+                try tx.markServerDelete(key, at: localDate, serverDate: record.serverDate, zone: zone)
+            } else if key.kind == .note {
+                let archived = try tx.store.syncPrivacy.seal(SyncCoding.encode(record))
+                try hold(key, at: deleted, serverDate: record.serverDate, hard: false, softRecord: archived)
+                // Preserve the server's change tag for an explicit keep-local answer. The
+                // digest and soft-delete evidence still describe the last settled record.
+                try db.execute(
+                    sql: """
+                        UPDATE sync_record SET system_fields = ?, opaque_fields = ?, server_modified_at = ?
+                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                            AND record_type = ? AND record_id = ?
+                        """,
+                    arguments: [
+                        try tx.store.syncPrivacy.seal(record.systemFields),
+                        try tx.store.syncPrivacy.seal(record.opaqueFields), record.serverDate.stored,
+                    ] + zone + [key.kind.rawValue, key.id])
+                return
             }
         }
         if digest == baseDigest, baseFields == record.systemFields, baseOpaque == record.opaqueFields,
@@ -81,9 +95,13 @@ extension SyncMerge {
             }
         }
         if try merged.digest() != digest { queued.insert(key) }
+        try storeEvidence(record, key: key, digest: digest)
+    }
+
+    func storeEvidence(_ record: SyncFetchedRecord, key: SyncRecordKey, digest: Data) throws {
         try tx.storeEvidence(
-            key, zone: zone, fields: record.systemFields, digest: digest, text: value.textDigest,
-            opaque: record.opaqueFields, serverDate: record.serverDate, softDeletedAt: value.deletedAt)
+            key, zone: zone, fields: record.systemFields, digest: digest, text: record.value.textDigest,
+            opaque: record.opaqueFields, serverDate: record.serverDate, softDeletedAt: record.value.deletedAt)
     }
 
     mutating func applyNote(_ incoming: Note, syncedDeletedAt: Date?) throws -> Note {
@@ -197,10 +215,7 @@ extension SyncMerge {
             guard merged.noteGeneration < Int.max else { throw KnotError.unexpected }
             merged.noteGeneration += 1
         }
-        try db.execute(
-            sql: """
-                DELETE FROM sync_orphan WHERE account_digest = ? AND environment = ? AND zone_identity = ? AND record_id = ?
-                """, arguments: zone + [merged.id.description])
+        try removeOrphan(merged.id)
         if let local {
             if let copy = try mergeText(local, incoming: incoming, baseText: stage.baseText, into: &merged) {
                 stage.copies.append(copy)
@@ -238,6 +253,14 @@ extension SyncMerge {
         }
         let effectiveUpload = try tx.mergeAssetUpload(upload, for: merged)
         return .segment(merged, assetUpload: effectiveUpload)
+    }
+
+    func removeOrphan(_ id: SegmentID) throws {
+        try db.execute(
+            sql: """
+                DELETE FROM sync_orphan WHERE account_digest = ? AND environment = ?
+                    AND zone_identity = ? AND record_id = ?
+                """, arguments: zone + [id.description])
     }
 
     static func prefersPlacement(_ local: Segment, over remote: Segment) -> Bool {

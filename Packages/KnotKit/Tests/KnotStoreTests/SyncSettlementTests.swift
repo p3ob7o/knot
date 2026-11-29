@@ -236,3 +236,138 @@ extension SyncStoreTests {
         #expect(try await replica.sync.question() == expected)
     }
 }
+
+extension SyncStoreTests {
+    @Test func switchingAccountsWithAHeldSoftDeleteDoesNotOfferALiveUpload() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        try await replica.fetchReady()
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        try await replica.acknowledge(replica.pending(send), send: send)
+
+        var deleted = try #require(await replica.notes.note(receipt.noteID)?.note)
+        deleted.deletedAt = replica.captures.at(2)
+        try deleted.setTitle("Remote title on held delete", origin: .user, at: replica.captures.at(2))
+        let interrupted = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 3)], fetch: interrupted, generation: replica.generation)
+        #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt == nil)
+
+        let other = try await replica.sync.transitionAccount(
+            "synthetic-second", environment: .development, generation: replica.generation)
+        let returned = try await replica.sync.transitionAccount(
+            "synthetic-first", environment: .development, generation: other)
+        try await replica.sync.answer(.accountChanged, .upload, generation: returned)
+        let inventory = try await replica.sync.beginFetch(fullInventory: true, generation: returned)
+        _ = try await replica.sync.settleFetch(inventory, everyZoneSucceeded: true, generation: returned)
+
+        let next = try await replica.sync.beginSend(generation: returned)
+        let pending = try await replica.sync.nextPendingRecords(send: next, generation: returned) { _ in
+            .include(fieldBytes: 100)
+        }
+        #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
+        #expect(!pending.contains { $0.key.id == receipt.noteID.description && $0.value != nil })
+    }
+
+    @Test func settlingAnOrphanDoesNotRecreateALocallyPurgedSegment() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        let id = try #require(receipt.segmentIDs.first)
+        let target: NoteID = replica.captures.ids.make()
+        var moved = try #require(await replica.notes.segment(id)?.segment)
+        moved.noteID = target
+        moved.noteGeneration += 1
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.segment(moved, assetUpload: nil), minute: 3)],
+            fetch: fetch, generation: replica.generation)
+        _ = try await replica.notes.delete(.segment(id))
+        replica.captures.clock.advance(by: 40 * 86_400)
+        _ = try await replica.notes.purge(before: replica.captures.clock.now())
+        #expect(try await replica.notes.segment(id) == nil)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(Note(id: target, createdAt: Captures.base)), minute: 4)],
+            fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.notes.segment(id) == nil)
+        #expect(
+            try await replica.db.pool.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sync_orphan") } == 0)
+    }
+
+    @Test func inventoryDoesNotResetAnExplicitDeletionClock() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let id: NoteID = replica.captures.ids.make()
+        let initial = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(Note(id: id, createdAt: Captures.base)))], fetch: initial,
+            generation: replica.generation)
+        _ = try await replica.sync.settleFetch(initial, everyZoneSucceeded: true, generation: replica.generation)
+        let inventory = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        let date = replica.captures.at(1)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], deletions: [SyncRemoteDeletion(key: SyncRecordKey(.note, id.description), serverDate: date)],
+            fetch: inventory, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.setting(.appendWindow, value: "11"), minute: 40 * 24 * 60)],
+            fetch: inventory, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(inventory, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(
+            try await replica.db.pool.read { db in
+                try Double.fetchOne(db, sql: "SELECT server_date FROM sync_delete_clock")
+            } == date.timeIntervalSinceReferenceDate)
+        replica.captures.clock.advance(by: 41 * 86_400)
+        _ = try await replica.notes.purge(before: replica.captures.clock.now())
+        #expect(try await replica.notes.note(id) == nil)
+    }
+
+    @Test func aFetchedLaterSoftDeleteProtectsTheEarlierLocalDelete() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        _ = try await replica.notes.delete(.note(receipt.noteID))
+        var remote = try #require(await replica.notes.note(receipt.noteID)?.note)
+        let localDate = remote.deletedAt
+        remote.deletedAt = replica.captures.at(2)
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(remote), minute: 3)], fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        replica.captures.clock.advance(by: 40 * 86_400)
+        _ = try await replica.notes.purge(before: replica.captures.clock.now())
+        let note = try #require(await replica.notes.note(receipt.noteID)?.note)
+        #expect(note.deletedAt == localDate)
+    }
+
+    @Test func aChildCanJoinALocallyRestoredParentBeforeItsUpload() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let parent: NoteID = replica.captures.ids.make()
+        let first = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(Note(id: parent, createdAt: Captures.base)))],
+            fetch: first, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [],
+            deletions: [
+                SyncRemoteDeletion(key: SyncRecordKey(.note, parent.description), serverDate: replica.captures.at(2))
+            ],
+            fetch: first, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(first, everyZoneSucceeded: true, generation: replica.generation)
+        _ = try await replica.notes.restore(.note(parent))
+        let child = try replica.segment(in: parent)
+        let later = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.segment(child, assetUpload: nil), minute: 3)],
+            fetch: later, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(later, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.notes.segment(child.id)?.segment.noteID == parent)
+    }
+}

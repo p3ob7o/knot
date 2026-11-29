@@ -351,9 +351,21 @@ final class StoreTransaction {
                 """, arguments: [segment.id.description])
     }
 
-    func mayApplyProcessing(_ segment: Segment, kind: JobKind, execution: Job?) throws -> Bool {
+    func mayApplyProcessing(_ segment: Segment, kind: JobKind, execution: Job?, jobID: JobID? = nil) throws -> Bool {
         if let owner = segment.processingOwner, owner != store.deviceID { return false }
-        guard let execution else { return segment.ownerGeneration == 0 }
+        guard let execution else {
+            if segment.ownerGeneration == 0 { return true }
+            // The NoteStore port has no revision parameter. It can only check the active
+            // local job; callers holding a snapshot can additionally fence its revision.
+            let scope = jobID == nil ? "" : "AND id = ?"
+            let arguments: StatementArguments = [segment.id.description, kind.rawValue, segment.ownerGeneration]
+            return try Bool.fetchOne(
+                db,
+                sql: """
+                    SELECT EXISTS (SELECT 1 FROM job WHERE segment_id = ? AND kind = ?
+                        AND owner_generation = ? AND state != 'done' \(scope))
+                    """, arguments: arguments + StatementArguments(jobID.map { [$0.description] } ?? [])) ?? false
+        }
         guard execution.segmentID == segment.id, execution.kind == kind,
             let current = try job(execution.id), current.segmentID == segment.id,
             current.kind == kind, current.state == .running, current.revision == execution.revision
