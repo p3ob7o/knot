@@ -26,6 +26,12 @@ final class Shell {
     let capture: NoteViewModel
     let stream: StreamViewModel
     let search: SearchViewModel
+    @ObservationIgnored private(set) lazy var recentlyDeleted = RecentlyDeletedUndo.makeModel(environment: environment)
+    {
+        [weak self] in
+        guard let self else { return [] }
+        return [capture] + (openNote.map { [$0] } ?? [])
+    }
     let player: PlayerViewModel
     let panel: CapturePanel
     let recording: MacCaptureCoordinator
