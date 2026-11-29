@@ -229,7 +229,7 @@ public actor LaunchSequence {
                         locations: locations, role: .app, clock: composition.clock, ids: composition.ids,
                         creation: StoreCreation(deviceID: composition.deviceID),
                         migrations: composition.seams.migrations ?? StoreSchema.migrations,
-                        hooks: composition.seams.storeHooks)
+                        hooks: composition.seams.storeHooks, installIdentity: composition.seams.installIdentity)
                     continuation.resume(
                         returning: .success(
                             try OpenedStore(database: database, settingsSuite: composition.configuration.settingsSuite))
@@ -243,11 +243,7 @@ public actor LaunchSequence {
         }
         switch result {
         case .success(let opened):
-            _ = composition.gate.open(opened)
-            if opened.database.deviceID != composition.deviceID {
-                DeviceIdentity(storage: composition.launchState).adopt(opened.database.deviceID)
-                log.log(.notice, "launch_device_id_from_store")
-            }
+            composition.publishStore(opened)
         case .failure(let error):
             composition.gate.fail(error)
             throw error

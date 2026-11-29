@@ -23,14 +23,16 @@ public final class StoreGate: Sendable {
         public let assets: any AssetStore
         public let settings: any SettingsStore
         public let fetcher: any AssetFetcher
+        public let notifier: any ProcessNotifier
 
-        init(opened: OpenedStore) {
+        init(opened: OpenedStore, notes: (any NoteStore)? = nil) {
             let wired = KnotStoreLive.wire(.unavailable, store: opened)
             self.opened = opened
-            notes = wired.notes
+            self.notes = notes ?? wired.notes
             assets = wired.assets
             settings = wired.settings
             fetcher = wired.fetcher
+            notifier = wired.notifier
         }
     }
 
@@ -81,10 +83,8 @@ public final class StoreGate: Sendable {
         }
     }
 
-    func open(_ opened: OpenedStore) -> Ports {
-        let ports = Ports(opened: opened)
+    func open(_ ports: Ports) {
         settle(.open(ports), with: ports)
-        return ports
     }
 
     func fail(_ error: KnotError) {
@@ -147,6 +147,8 @@ struct GatedNoteStore: NoteStore {
 
     func cursor() async throws(KnotError) -> StoreCursor { try await notes().cursor() }
 
+    func storeMetadata() async throws(KnotError) -> StoreMetadata { try await notes().storeMetadata() }
+
     /// The cursor once the store opens, so that a view that read nothing before reads again,
     /// then every signal the store gives.
     func changeSignals() -> AsyncStream<StoreCursor> {
@@ -180,6 +182,12 @@ struct GatedNoteStore: NoteStore {
         try await notes().predictPlacement(request, kind: kind, surface: surface)
     }
 
+    func predictPlacementForecast(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+        async throws(KnotError) -> PlacementForecast
+    {
+        try await notes().predictPlacementForecast(request, kind: kind, surface: surface)
+    }
+
     func record(_ capture: NewCapture) async throws(KnotError) -> CaptureReceipt {
         try await notes().record(capture)
     }
@@ -211,6 +219,14 @@ struct GatedNoteStore: NoteStore {
     }
 
     func segment(_ id: SegmentID) async throws(KnotError) -> SegmentRead? { try await notes().segment(id) }
+
+    func findNote(endingWith suffix: String) async throws(KnotError) -> IDMatch<NoteID> {
+        try await notes().findNote(endingWith: suffix)
+    }
+
+    func findSegment(endingWith suffix: String) async throws(KnotError) -> IDMatch<SegmentID> {
+        try await notes().findSegment(endingWith: suffix)
+    }
 
     func keptFiles(of capture: CaptureID) async throws(KnotError) -> [KeptFile] {
         try await notes().keptFiles(of: capture)
@@ -345,5 +361,24 @@ struct GatedAssetFetcher: AssetFetcher {
 
     func fetch(_ asset: Asset, progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) -> Asset {
         try await gate.ports().fetcher.fetch(asset, progress: progress)
+    }
+}
+
+/// On the Mac the shell can already listen before launch. That subscription continues to
+/// receive the same Darwin notification once the store opens.
+struct GatedProcessNotifier: ProcessNotifier {
+    let gate: StoreGate
+    let bootstrap: any ProcessNotifier
+
+    private var current: any ProcessNotifier { (try? gate.ports().notifier) ?? bootstrap }
+
+    var isUnavailable: Bool { current is UnavailableProcessNotifier }
+
+    func postStoreChanged() { current.postStoreChanged() }
+
+    func storeChanges() -> AsyncStream<Void> {
+        let notifier = current
+        if notifier is UnavailableProcessNotifier { return gate.relay { $0.notifier.storeChanges() } }
+        return notifier.storeChanges()
     }
 }
