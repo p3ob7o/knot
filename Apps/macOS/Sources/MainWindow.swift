@@ -132,6 +132,11 @@ struct MainWindow: View {
                 if !shell.stream.rows.isEmpty { restoredStream = true }
             }
         }
+        #if DEBUG
+            .task {
+                if TwoProcessGate.isEnabled { await TwoProcessGate.observeWindow(shell: shell) }
+            }
+        #endif
     }
 
     private func noteActions(for record: NoteRecord) -> some View {

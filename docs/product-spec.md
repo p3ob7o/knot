@@ -281,7 +281,7 @@ Rules:
 - **Is a note finished.** Each note says whether it is settled: its window has closed, and nothing is still being transcribed, cleaned or downloaded. A segment whose step failed waits for a person and not for work, so it does not keep its note unsettled. Neither does a segment that shows "Kept, no text", which is a final state on this device (section 5). A settled note can still gain a late capture, or text that another device makes, and then it appears in `knot changes` again. Settling by time alone writes nothing, so an unsettled note carries the time at which it will settle if nothing else happens, or no time while work still runs, and an agent reads it again then. Each segment carries its state, in the six names of section 5 or as made by a newer Knot, where its text came from and its revision.
 - **Is the store current.** Every result says whether Knot is running, whether sync is on, and when it last synced. Text output adds one line on standard error when the store may be behind. That is information, never an error.
 - **Export.** The command streams its payload to standard output and writes diagnostics to standard error. It downloads nothing. If a recording or drawing is still on another device, it writes no payload and reports what is missing. Pass `--skip-missing` to export the rest and list what was left out.
-- **Installing.** Command-line access in Settings puts an `exec` shell shim on your PATH under the name `knot`, or `knot-dev` in development. The shim runs the tool at its real path inside the app. WP-34 and the owner choose whether Settings writes the shim to a folder you pick or shows the command that creates it.
+- **Installing.** The owner chose to keep a copyable shell command in Command-line access in Settings. Paste it into your shell to put an `exec` shim on your PATH as `knot`, or `knot-dev` in development. The shim runs the tool at its real path inside the app.
 - **MCP clients.** Use an unsandboxed client. Settings gives the absolute path to the installed executable and the `mcp` argument. The default paths are `/Applications/Knot.app/Contents/MacOS/knot-cli` and `/Applications/Knot Dev.app/Contents/MacOS/knot-dev`.
 - **Errors.** Every error says what failed, the fix, whether a retry is safe and what was written, under a stable code. With `--json` it is one object on standard error. Exit codes: 0 done, 1 unexpected, 2 usage, 3 ID not found or ambiguous, 4 access off, 5 conflict, 6 store busy, 7 the store needs the owner, 8 incomplete.
 - **Compatibility.** JSON output carries a schema number that changes only on a breaking change. A renamed flag or tool keeps working for one release, with a warning. A code never changes its meaning.
@@ -298,7 +298,7 @@ This is the complete list.
 - Clean up transcripts, on or off. When cleanup is unavailable on the device, the row says why.
 - English variant used for transcription. It follows the device region by default and falls back to US English.
 - iCloud sync, on or off, with its status.
-- On Mac, the hotkey, launch at login, and command-line access. Command-line access offers the PATH shim for `knot` or `knot-dev` (§10).
+- On Mac, the hotkey, launch at login, and command-line access. Command-line access shows the copyable command that installs the PATH shim for `knot` or `knot-dev`, plus setup for MCP clients (§10).
 - Export all notes.
 - Recently deleted.
 - About: version, licence and source link. In test builds, a diagnostics export that holds no note text, an export of the store as it is, and a restore of a kept copy.

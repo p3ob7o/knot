@@ -25,7 +25,7 @@
 #
 # Steps: doctor, plan, links, fixtures, format, pins, lint, team-id, ownership, core-api,
 # named-tests, package-build, package-test, package-test-strict, contract-two-targets,
-# self-test, apps, packaging, launch, mac-ui, recorder-sim, soak, perf, tsan, model-report.
+# self-test, apps, packaging, launch, mac-ui, recorder-sim, two-process, soak, perf, tsan, model-report.
 #
 # Every run starts with scripts/doctor.sh and ends with one summary line: the counts, the
 # skips, the duration, the Xcode and the macOS build. A failed step names itself, its log
@@ -52,13 +52,17 @@ package-test-strict contract-two-targets self-test apps packaging ios-hosted lau
 perf tsan model-report"
 QUICK_STEPS="doctor plan fixtures format pins package-build package-test contract-two-targets self-test"
 FULL_STEPS="doctor plan links fixtures format pins lint team-id ownership core-api named-tests package-build package-test
-package-test-strict contract-two-targets self-test apps packaging ios-hosted launch mac-ui live-smoke"
+package-test-strict contract-two-targets self-test apps packaging ios-hosted launch two-process mac-ui live-smoke"
+# A step that cannot run on this Mac exits with this status, and counts as skipped.
+SKIPPED_CODE=3
 # Steps that wait for a build slot, and the slot options each one needs.
 slot_options() {
     case $1 in
         package-build | package-test | package-test-strict | contract-two-targets | apps | packaging | core-api | soak | tsan) echo "" ;;
         launch | ios-hosted | recorder-sim) echo "--simulators" ;;
         mac-ui) echo "--mac-ui" ;;
+        two-process)
+            if [[ -f ${KNOT_TEAM_CONFIG:-} ]]; then echo "--mac-ui"; else echo "none"; fi ;;
         perf) echo "--all" ;;
         *) echo "none" ;;
     esac
@@ -352,9 +356,8 @@ step_lint() {
 # Mac there is no ID to look for: the step then exits 3 and counts as skipped, never as
 # passed, and the gate fails on a skipped step.
 #
-# KNOT_TEAM_CONFIG names the configuration for this check alone. Unlike KNOT_LOCAL_CONFIG it
-# links nothing into the tree, so the run builds what every other run builds. The gate
-# takes the configuration this way.
+# KNOT_TEAM_CONFIG names the configuration for this check and the separately signed
+# two-process build. Unlike KNOT_LOCAL_CONFIG it links nothing into the tree.
 step_team_id() {
     local config="${KNOT_TEAM_CONFIG:-${KNOT_LOCAL_CONFIG:-}}"
     [[ -n $config ]] || config="$KNOT_CONFIG/Local.xcconfig"
@@ -1050,9 +1053,6 @@ step_mac_ui_hosted() {
     report_skips "The hosted Mac UI tests" "$log"
 }
 
-# The .live smoke tests (WP-22) and the two-process test (WP-34) are pending in
-# scripts/gate-steps.txt until their packages build them. Should a line turn to required
-# before the step is filled in, the gate fails here rather than pass a check it did not run.
 # The live smoke tests (docs/architecture.md §17), item 80 of the orchestrator's list. They
 # run inside launch and mac-ui; this step, after both, reads their results and fails unless
 # each platform's smoke test, found by its named comment in the sources, ran and passed in
@@ -1064,10 +1064,126 @@ step_live_smoke() {
     (cd "$KNOT_ROOT" && tool live-smoke --logs "$KNOT_LOGS" --since "$START" --mac-ui "$mac_ui" \
         ${PACKAGE:+--package "$PACKAGE"} ${BRANCH:+--branch "$BRANCH"})
 }
-step_two_process() {
-    echo "two-process: not built yet. WP-34 builds it after G1 and SP-3 (docs/architecture.md §18)."
-    return 1
-}
+# two-process-app-and-tool-share-a-store
+step_two_process() (
+    local config="${KNOT_TEAM_CONFIG:-}"
+    if [[ ! -f $config ]]; then
+        if [[ -z $config ]]; then
+            echo "KNOT_TEAM_CONFIG is unset. The two-process test needs development signing."
+        else
+            echo "KNOT_TEAM_CONFIG does not name a file. The two-process test needs development signing."
+        fi
+        return "$SKIPPED_CODE"
+    fi
+    # An override file can outrank command-line settings. Check the owner's file for the
+    # same two signing keys milestone-build allows and keep ambient overrides out.
+    if [[ -n ${XCODE_XCCONFIG_FILE+set} ]] || ! awk '
+        { sub(/\/\/.*$/, "") }
+        /^[[:space:]]*$/ { next }
+        /^[[:space:]]*KNOT_SIGNING[[:space:]]*=[[:space:]]*team[[:space:]]*$/ { next }
+        /^[[:space:]]*DEVELOPMENT_TEAM[[:space:]]*=[[:space:]]*[A-Z0-9]+[[:space:]]*$/ { team++; next }
+        { unexpected = 1 }
+        END { exit unexpected || team != 1 }
+    ' "$config"; then
+        echo "two-process: unset XCODE_XCCONFIG_FILE and use a KNOT_TEAM_CONFIG with only the development signing settings."
+        return 1
+    fi
+
+    local derived="$KNOT_BUILD/DerivedData-two-process" log="$KNOT_LOGS/verify-two-process-build.log"
+    local run app executable tool_path folder pid="" result
+    local fixture="Synthetic note from the two process gate"
+    local app_limit="${KNOT_APP_START_LIMIT:-60}" tool_limit="${KNOT_TOOL_START_LIMIT:-30}"
+    folder="two-process-$(uuidgen)"
+    run="$(mktemp -d "$KNOT_BUILD/two-process.XXXXXX")"
+    app="$run/Knot Dev.app"
+    executable="$app/Contents/MacOS/Knot"
+    tool_path="$app/Contents/MacOS/knot-dev"
+    export KNOT_AGENT=1 KNOT_TWO_PROCESS_GATE="$folder"
+
+    cleanup_two_process() {
+        local status=$? app_status=0 deadline
+        trap - EXIT
+        # The app handles TERM as an ordinary quit. Bound the wait if it is stuck before
+        # installing that handler, including in sandbox setup.
+        if [[ -n $pid ]]; then
+            kill -TERM "$pid" 2>/dev/null || true
+            deadline=$(($(knot_now) + 5))
+            while kill -0 "$pid" 2>/dev/null && (($(knot_now) < deadline)); do sleep 0.1; done
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" || app_status=$?
+            if ((status == 0 && app_status != 0)); then
+                echo "two-process: the app did not shut down cleanly."
+                status=1
+            fi
+            # Use the app's own sandbox to remove its isolated store and launch preferences.
+            if ! KNOT_TWO_PROCESS_CLEANUP=1 knot_start_tool "$app_limit" "$executable"; then
+                echo "two-process: could not remove the isolated store or launch preferences."
+                status=1
+            fi
+        fi
+        rm -r "$run" || status=1
+        exit "$status"
+    }
+    trap cleanup_two_process EXIT
+    trap 'exit 1' HUP INT TERM
+
+    knot_generate_project
+    : >"$log"
+    if ! knot_run_limited "The team-signed Debug Mac build" "$KNOT_BUILD_LIMIT" \
+        xcb "$log" -scheme Knot-macOS -configuration Debug -destination 'platform=macOS' \
+        -xcconfig "$config" -derivedDataPath "$derived" \
+        KNOT_FLAVOUR=dev KNOT_MILESTONE_LEVEL=none KNOT_SIGNING=team KNOT_WORKTREE_ID="$folder" build; then
+        echo "two-process: the development build failed. See ${log#"$KNOT_ROOT"/}."
+        return 1
+    fi
+    ditto "$derived/Build/Products/Debug/Knot.app" "$app"
+    if ! python3 -I "$KNOT_SCRIPTS/lib/two-process-signing.py" "$app" "$folder"; then
+        return 1
+    fi
+
+    wait_for_gate_marker() {
+        local marker=$1 deadline
+        deadline=$(($(knot_now) + app_limit))
+        while kill -0 "$pid" 2>/dev/null; do
+            grep -qxF "$marker" "$run/app.out" && return 0
+            if (($(knot_now) >= deadline)); then
+                [[ $marker != "two-process: app ready" ]] || knot_dialog_message "Knot Dev" "$app_limit"
+                echo "two-process: did not receive '$marker' within ${app_limit}s."
+                return 1
+            fi
+            sleep 0.2
+        done
+        echo "two-process: the app exited before '$marker'."
+        return 1
+    }
+
+    # Foundation reads these options in a process-local defaults domain. The app and
+    # tool still use the shared suite, with no changes to its persistent preferences.
+    : >"$run/app.out"
+    KNOT_TWO_PROCESS_NOTE="$fixture" KNOT_TWO_PROCESS_CLEANUP=0 \
+        "$executable" -ApplePersistenceIgnoreState YES -sync_enabled NO \
+        > >(knot_filter_team >"$run/app.out") 2> >(knot_filter_team >&2) &
+    pid=$!
+    wait_for_gate_marker "two-process: app ready" || return 1
+
+    unset KNOT_CLI_STORE_ROOT
+    result="$(knot_start_tool "$tool_limit" "$tool_path" -command_line_access YES add "$fixture" --new --json)" ||
+        return 1
+    if ! python3 -I -c '
+import json, sys
+try:
+    receipt = json.load(sys.stdin)
+    sys.exit(not (receipt["note_id"] and receipt["outcome"] == "stored"
+                  and receipt["joined_existing_note"] is False))
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+' <<<"$result"; then
+        echo "two-process: knot-dev did not acknowledge a new note while the app was running."
+        return 1
+    fi
+    wait_for_gate_marker "two-process: note visible" || return 1
+    echo "two-process: the running app showed the note written by knot-dev."
+)
 
 # ---- The soak step. It belongs to WP-06, which builds the harness in
 # ---- Packages/KnotKit/Tests/KnotSoak/ and fills this function in.
@@ -1264,6 +1380,7 @@ else
             gate_soak="$(printf '%s\n' "$depth_out" | sed -n 's/^soak=//p')"
             gate_mac_ui="$(printf '%s\n' "$depth_out" | sed -n 's/^mac_ui=//p')"
             gate_hosted="$(printf '%s\n' "$depth_out" | sed -n 's/^hosted=//p')"
+            gate_two_process="$(printf '%s\n' "$depth_out" | sed -n 's/^two_process=//p')"
             gate_recorder_sim="$(printf '%s\n' "$depth_out" | sed -n 's/^recorder_sim=//p')"
             reason="$(printf '%s\n' "$depth_out" | sed -n 's/^reason=//p')"
             common="doctor plan format ownership core-api package-build named-tests pins lint team-id links fixtures"
@@ -1277,11 +1394,9 @@ else
                     STEPS="$common package-test package-test-strict contract-two-targets self-test apps launch"
                     [[ $gate_hosted == 1 ]] && STEPS="$STEPS ios-hosted" ;;
                 everything)
-                    # docs/architecture.md §18: everything adds the two-process test and the
-                    # .live smoke tests. They are pending until their packages build them.
-                    STEPS="$common package-test package-test-strict contract-two-targets self-test apps packaging ios-hosted launch"
-                    STEPS="$STEPS two-process" ;;
+                    STEPS="$common package-test package-test-strict contract-two-targets self-test apps packaging ios-hosted launch" ;;
             esac
+            [[ $DEPTH == everything || $gate_two_process == 1 ]] && STEPS="$STEPS two-process"
             if [[ $DEPTH != documents && $gate_mac_ui == 1 ]]; then STEPS="$STEPS mac-ui"; RUN_MAC_UI=1; fi
             [[ $DEPTH != documents && $gate_recorder_sim == 1 ]] && STEPS="$STEPS recorder-sim"
             if ((MAC_UI_HOSTED)) && [[ $STEPS != *" mac-ui"* ]]; then
@@ -1355,9 +1470,7 @@ START=$(knot_now)
 PASSED=0
 SKIPPED_STEPS=0
 SKIPPED_NAMES=""
-# A step that cannot run on this Mac exits with this status, and counts as skipped.
-SKIPPED_CODE=3
-SKIPPABLE="team-id ownership"
+SKIPPABLE="team-id ownership two-process"
 FAILED_STEP=""
 # A step whose wait for a build slot ran out did not run: no failure of the code, named apart.
 NO_SLOT_STEP=""
@@ -1516,7 +1629,7 @@ fi
 if [[ $TIER == gate && -z $FAILED_STEP && -n $SKIPPED_NAMES ]]; then
     status=FAILED
     knot_report "verify-gate-skipped" "The gate could not run:$SKIPPED_NAMES. A gate with a skipped step has not passed." \
-        "For team-id, name the owner's configuration with KNOT_TEAM_CONFIG and run the gate again. A thread without it runs scripts/verify.sh --full, which reports the step as skipped." \
+        "For team-id and two-process, name the owner's configuration with KNOT_TEAM_CONFIG and run the gate again. A thread without it runs scripts/verify.sh --full, which reports those steps as skipped." \
         "safe" "build products in .build/ only" || true
 fi
 xcode="$( [[ -n ${KNOT_XCODE_VERSION:-} ]] && knot_xcode_label || echo 'Xcode not selected')"

@@ -2,6 +2,21 @@ import AppKit
 import SwiftUI
 
 @main
+enum KnotMacMain {
+    @MainActor
+    static func main() {
+        #if DEBUG
+            if TwoProcessGate.isEnabled {
+                if ProcessInfo.processInfo.environment["KNOT_TWO_PROCESS_CLEANUP"] == "1" {
+                    exit(TwoProcessGate.cleanUp() ? 0 : 1)
+                }
+                guard TwoProcessGate.syncIsOff else { exit(1) }
+            }
+        #endif
+        KnotMacApp.main()
+    }
+}
+
 struct KnotMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 

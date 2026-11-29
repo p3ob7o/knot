@@ -1753,7 +1753,7 @@ for old, new in (
      '    options=none\n    runner=record_step'),
     (base_check, 'true ||'),
     ('depth_out="$(cd "$KNOT_ROOT" && tool depth --base "$BASE")"',
-     'depth_out="$(printf \'depth=%s\\nmac_ui=0\\nsoak=0\\nhosted=0\\nreason=the self-test\\n\' "$KNOT_SELF_TEST_DEPTH")"'),
+     'depth_out="$(printf \'depth=%s\\nmac_ui=0\\nsoak=0\\nhosted=0\\ntwo_process=%s\\nreason=the self-test\\n\' "$KNOT_SELF_TEST_DEPTH" "${KNOT_SELF_TEST_TWO_PROCESS:-0}")"'),
 ):
     assert old in text, old
     text = text.replace(old, new)
@@ -1770,17 +1770,47 @@ step_list() { # step_list <name> <depth> <verify arguments…>: the steps the ti
 list_quick="$(step_list quick - --quick)"
 list_full="$(step_list full - --full --skip mac-ui)"
 list_leaf="$(step_list leaf leaf --gate --branch wp/01-self-test --package WP-01)"
+list_cli="$(KNOT_SELF_TEST_TWO_PROCESS=1 step_list cli leaf --gate --branch wp/34-self-test --package WP-34)"
 list_everything="$(step_list everything everything --gate --branch wp/01-self-test --package WP-01)"
 list_documents="$(step_list documents documents --gate --branch wp/01-self-test --package WP-01)"
 if [[ $list_quick == *"package-test "* && $list_quick != *"package-test-strict"* &&
     $list_full == *"package-test package-test-strict "* && $list_leaf == *"package-test package-test-strict "* &&
     $list_everything == *"package-test package-test-strict "* && -n $list_documents && $list_documents != *"package-test"* &&
-    $list_full == *" launch live-smoke " && $list_everything == *" launch live-smoke " &&
+    $list_full == *" launch two-process live-smoke " && $list_everything == *" launch two-process live-smoke " &&
     $list_quick != *"live-smoke"* && $list_leaf != *"live-smoke"* && $list_documents != *"live-smoke"* ]]; then
     pass "package-test-strict follows package-test in --full and the gate's leaf and everything depths, and is in neither --quick nor a gate of documents; live-smoke comes last in --full and the everything depth, after launch and mac-ui"
 else
     fail "the steps of each tier: quick '$list_quick'; full '$list_full'; gate leaf '$list_leaf'; everything '$list_everything'; documents '$list_documents'"
 fi
+if [[ $list_cli == *" launch two-process " && $list_quick != *"two-process"* &&
+    $list_leaf != *"two-process"* && $list_documents != *"two-process"* ]]; then
+    pass "two-process also runs for CLI changes at the leaf depth and stays out of quick, other leaves and documents"
+else
+    fail "two-process selection: quick '$list_quick'; CLI '$list_cli'; other leaf '$list_leaf'; documents '$list_documents'"
+fi
+
+# Run the real guard with no signing or build. A fallback Local.xcconfig must not turn
+# the two-process build on. Use the scratch tree so no real preferences or build logs move.
+two_process_skip() {
+    env KNOT_TREE="$pl/tree" "$pl/scripts/verify.sh" --in-step two-process >"$pl/two-process.out" 2>&1
+}
+for team_config in "" "$pl/missing.xcconfig"; do
+    code=0
+    (
+        unset KNOT_TEAM_CONFIG
+        if [[ -n $team_config ]]; then export KNOT_TEAM_CONFIG="$team_config"; fi
+        export KNOT_LOCAL_CONFIG="$pl/ignored.xcconfig"
+        : >"$KNOT_LOCAL_CONFIG"
+        two_process_skip
+    ) || code=$?
+    expected="KNOT_TEAM_CONFIG is unset."
+    [[ -z $team_config ]] || expected="KNOT_TEAM_CONFIG does not name a file."
+    if [[ $code == 3 ]] && grep -qF "$expected" "$pl/two-process.out"; then
+        pass "two-process skips before building when $expected"
+    else
+        fail "two-process should skip with status 3 when $expected"
+    fi
+done
 
 # The team's ID leaves the logs the scripts keep, by pattern: the lines Xcode writes on a
 # Mac that knows the team, with a made-up ID. The filter keeps everything else, and the

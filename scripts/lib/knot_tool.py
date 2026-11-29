@@ -439,6 +439,12 @@ def cmd_depth(base):
     print(f"recorder_sim={'1' if recorder_sim else '0'}")
     print(f"soak={'1' if soak else '0'}")
     print(f"mac_ui={'1' if mac_ui else '0'}")
+    # At the leaf depth the CLI and MCP modules need the live app/tool proof too.
+    two_process = depth == "everything" or any(
+        path.startswith(("Packages/KnotKit/Sources/KnotAgent/", "Packages/KnotKit/Sources/knot/"))
+        for path in files
+    )
+    print(f"two_process={'1' if two_process else '0'}")
     print(f"changed={len(files)}")
     print("reason=" + ", ".join(reasons))
     return 0

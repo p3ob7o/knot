@@ -221,6 +221,8 @@ private struct CommandLineInstructions: View {
                 commandLine(
                     "claude mcp add --scope local --transport stdio \(command) -- \(quoted(tool.path)) mcp",
                     label: "Copy MCP command")
+                Text("For other unsandboxed MCP clients, use this executable and the argument `mcp`.")
+                commandLine(tool.path, label: "Copy executable path")
             }
             .font(.callout)
         }

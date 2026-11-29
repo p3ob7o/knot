@@ -7,13 +7,13 @@ import KnotCore
 #endif
 
 let info = Bundle.main.infoDictionary ?? [:]
-let arguments = Array(CommandLine.arguments.dropFirst())
+let environment = ProcessInfo.processInfo.environment
+let arguments = commandArguments(info: info, environment: environment)
 let tool = ToolInfo(
     name: CommandLine.arguments.first.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "knot",
     version: info["CFBundleShortVersionString"] as? String ?? "unversioned",
     flavour: info["KnotFlavour"] as? String ?? "dev")
 let output = StandardOutput()
-let environment = ProcessInfo.processInfo.environment
 
 if let refusal = Agent.refusal(flavour: tool.flavour, environment: environment) {
     exit(Agent.refuse(refusal, arguments: arguments, tool: tool, output: output).rawValue)
@@ -37,3 +37,21 @@ if let refusal = Agent.refusal(flavour: tool.flavour, environment: environment) 
             throw KnotError.portUnavailable
         }.rawValue)
 #endif
+
+private func commandArguments(info: [String: Any], environment: [String: String]) -> [String] {
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    #if DEBUG
+        // Foundation reads this pair in the argument domain of the shared defaults suite.
+        // Only the dedicated gate build accepts it as a prefix to a CLI command.
+        let prefix = "two-process-"
+        if info["KnotFlavour"] as? String == "dev",
+            let folder = info["KnotDevStoreFolder"] as? String, folder.hasPrefix(prefix),
+            UUID(uuidString: String(folder.dropFirst(prefix.count))) != nil,
+            environment["KNOT_TWO_PROCESS_GATE"] == folder, ProcessSigns.isAgent(environment),
+            arguments.starts(with: ["-\(SettingKey.commandLineAccess.rawValue)", "YES"])
+        {
+            return Array(arguments.dropFirst(2))
+        }
+    #endif
+    return arguments
+}
