@@ -24,7 +24,8 @@ import Testing
         #expect(fetcher.fetchCount == 1)
     }
 
-    @Test func finishingAnAttachmentDownloadDoesNotInterruptLoadingAnotherNote() async throws {
+    @Test(arguments: [false, true])
+    func attachmentDownloadRefreshRespectsTheOutcomeOfANoteSwitch(typingStarts: Bool) async throws {
         let rig = StoreRig()
         let older = try await rig.recording(at: rig.clock.now(), availability: .remote)
         rig.clock.advance(by: 43)
@@ -59,6 +60,22 @@ import Testing
         var reads = reading.stream.makeAsyncIterator()
         try #require(await reads.next() != nil)
         #expect(model.noteID == older.noteID)
+
+        if typingStarts {
+            model.fieldChanged("Draft typed during the note switch")
+            await model.settle()
+            releaseRead.continuation.finish()
+            await refresh.value
+            #expect(model.noteID == older.noteID)
+
+            // The download's refresh is the only read that can show this edit.
+            _ = try await rig.notes.setTitle("Edited while downloading", of: older.noteID, ifRevision: nil)
+            fetcher.release.continuation.finish()
+            await download.value
+            #expect(model.noteID == older.noteID)
+            #expect(model.record?.note.title == "Edited while downloading")
+            return
+        }
 
         fetcher.release.continuation.finish()
         await download.value

@@ -302,6 +302,10 @@ public final class NoteViewModel {
         showGeneration += 1
         requestedNoteID = id
         let token = showGeneration
+        var applied = false
+        defer {
+            if !applied, showGeneration == token { requestedNoteID = record?.note.id }
+        }
         let read: NoteRecord?
         do { read = try await environment.notes.note(id) } catch { return }
         guard showGeneration == token, !followingWindow || canFollowWindow,
@@ -329,6 +333,7 @@ public final class NoteViewModel {
         for assetID in liveIDs where found[assetID] == nil { found[assetID] = remoteMetadata[assetID] }
         assets = found
         record = read
+        applied = true
         items = SegmentPresenter.items(
             for: read, assets: found, thisDevice: context.thisDevice, speech: speech,
             excluding: typedCapture.map(SegmentID.init))
