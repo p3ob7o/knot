@@ -11,7 +11,7 @@ enum KnotMacMain {
                     exit(TwoProcessGate.cleanUp() ? 0 : 1)
                 }
                 guard TwoProcessGate.syncIsOff else {
-                    let message = "two-process: refused because sync_enabled is on in the shared group\n"
+                    let message = "two-process: refused because sync could not be confirmed off in the shared group\n"
                     FileHandle.standardError.write(Data(message.utf8))
                     exit(1)
                 }

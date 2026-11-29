@@ -51,6 +51,10 @@ def check_signing(app, folder):
         if (
             entitlements.get("com.apple.security.app-sandbox") is not True
             or entitlements.get("com.apple.security.application-groups") != [info["KnotAppGroup"]]
+            or any(key.startswith(("com.apple.developer.icloud", "com.apple.developer.ubiquity"))
+                   for key in entitlements)
+            or "com.apple.developer.aps-environment" in entitlements
+            or "aps-environment" in entitlements
         ):
             return False
     return True
@@ -62,4 +66,4 @@ if __name__ == "__main__":
     except (OSError, ValueError, plistlib.InvalidFileException, subprocess.CalledProcessError):
         verified = False
     if not verified:
-        sys.exit("two-process: the app and tool must be development-signed for the same Team-ID sandbox group and store folder.")
+        sys.exit("two-process: the app and tool must be development-signed for the same Team-ID sandbox group and store folder, without iCloud or Push entitlements.")

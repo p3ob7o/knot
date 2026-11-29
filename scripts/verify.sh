@@ -1140,9 +1140,13 @@ step_two_process() (
 
     knot_generate_project
     : >"$log"
+    # The development certificate can sign both targets directly with the Team-ID
+    # app group. The gate has no iCloud or Push capability to provision.
     if ! knot_run_limited "The team-signed Debug Mac build" "$KNOT_BUILD_LIMIT" \
         xcb "$log" -derivedDataPath "$derived" -scheme Knot-macOS -configuration Debug -destination 'platform=macOS' \
         -xcconfig "$config" \
+        CODE_SIGN_ENTITLEMENTS=Apps/macOS/Tool/knot-team.entitlements \
+        CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Development" PROVISIONING_PROFILE_SPECIFIER= \
         KNOT_FLAVOUR=dev KNOT_MILESTONE_LEVEL=none KNOT_SIGNING=team KNOT_WORKTREE_ID="$folder" build; then
         echo "two-process: the development build failed. See ${log#"$KNOT_ROOT"/}."
         return 1
