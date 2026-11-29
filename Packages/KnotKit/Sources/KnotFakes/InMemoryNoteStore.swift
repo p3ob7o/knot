@@ -111,6 +111,7 @@
         private let inbox: URL
         private let secret: StoreSecret
         private let faults: Faults
+        private var metadata: StoreMetadata
         private var window: AppendWindow
         private var state = State()
         private let signals = Signals()
@@ -132,6 +133,7 @@
             self.clock = clock
             self.ids = ids
             self.deviceID = deviceID
+            self.metadata = StoreMetadata(schemaVersion: 1, deviceID: deviceID)
             self.window = window
             self.storeID = storeID ?? ids.make()
             self.generation = generation
@@ -153,6 +155,13 @@
         public func setWindow(_ window: AppendWindow) {
             self.window = window
         }
+
+        /// Configures the fake schema and most recent sync for this store.
+        public func setMetadata(schemaVersion: Int, lastSyncedAt: Date? = nil) {
+            metadata = StoreMetadata(schemaVersion: schemaVersion, deviceID: deviceID, lastSyncedAt: lastSyncedAt)
+        }
+
+        public func setLastSyncedAt(_ date: Date?) { metadata.lastSyncedAt = date }
 
         /// Holds the next write that records, saves, ends or ingests a capture until the hold
         /// is released, so that a test can let another call commit first, as when a store call
@@ -194,6 +203,28 @@
 
         public func cursor() throws(KnotError) -> StoreCursor { cursor(state.counter) }
 
+        public func storeMetadata() async throws(KnotError) -> StoreMetadata { metadata }
+
+        public func findNote(endingWith suffix: String) async throws(KnotError) -> IDMatch<NoteID> {
+            match(suffix, in: state.notes.keys)
+        }
+
+        public func findSegment(endingWith suffix: String) async throws(KnotError) -> IDMatch<SegmentID> {
+            match(suffix, in: state.segments.keys)
+        }
+
+        private func match<Tag>(
+            _ query: String, in ids: some Sequence<Identifier<Tag>>
+        ) -> IDMatch<Identifier<Tag>> {
+            guard let suffix = IDSuffix.normalize(query) else { return .notFound }
+            let matches = ids.filter { $0.description.hasSuffix(suffix) }
+            switch matches.count {
+            case 0: return .notFound
+            case 1: return .unique(matches[0])
+            default: return .ambiguous(matches.sorted())
+            }
+        }
+
         public nonisolated func changeSignals() -> AsyncStream<StoreCursor> { signals.subscribe() }
 
         // MARK: Captures
@@ -201,11 +232,23 @@
         public func predictPlacement(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
             throws(KnotError) -> AppendDecision
         {
+            forecastPlacement(request, kind: kind, surface: surface).decision
+        }
+
+        public func predictPlacementForecast(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+            async throws(KnotError) -> PlacementForecast
+        {
+            forecastPlacement(request, kind: kind, surface: surface)
+        }
+
+        private func forecastPlacement(
+            _ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface
+        ) -> PlacementForecast {
             var scratch = state
             do {
-                return try decide(request, kind: kind, surface: surface, in: &scratch, predicting: true)
+                return try placement(request, kind: kind, surface: surface, in: &scratch, predicting: true)
             } catch {
-                return .refused(error)
+                return PlacementForecast(decision: .refused(error))
             }
         }
 
@@ -998,9 +1041,10 @@
                 decision = asked
             } else {
                 // Rule 15 for a capture made now; an inbox item's moment has passed.
-                decision = try decide(
+                decision = try placement(
                     request, kind: capture.kind, surface: capture.origin.surface, in: &next,
-                    predicting: false, openRule: !ingesting && !lateStart, shown: shownNote(of: capture, in: next))
+                    predicting: false, openRule: !ingesting && !lateStart, shown: shownNote(of: capture, in: next)
+                ).decision
             }
             let noteID: NoteID
             let joined: Bool
@@ -1444,11 +1488,11 @@
         /// Applies rule 15 and then the append rule, as the record-a-capture transaction does.
         /// A capture of another kind or surface ends the open one in `next`; a prediction ends
         /// nothing.
-        private func decide(
+        private func placement(
             _ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface, in next: inout State,
             predicting: Bool,
             openRule: Bool = true, shown: NoteID? = nil
-        ) throws(KnotError) -> AppendDecision {
+        ) throws(KnotError) -> PlacementForecast {
             let ignoresOpen = predicting && faults.contains(.predictionIgnoresOpenCapture)
             if openRule, request.arrival == .live, !ignoresOpen, let open = openOnDevice(in: next),
                 let openNote = next.receipts[open.id]?.noteID
@@ -1464,7 +1508,7 @@
                     if !predicting {
                         _ = try save(ended, .asItStands, revision: 0, endingAt: nil, mode: .end, in: &next)
                     }
-                    return .join(note, .openCaptureOnDevice)
+                    return PlacementForecast(decision: .join(note, .openCaptureOnDevice), heldOpenByCapture: true)
                 case .continueOpen(let id), .recordingPress(let id):
                     throw KnotError.segmentCaptureOpen.about(capture: id)
                 case .refused(let error):
@@ -1472,10 +1516,10 @@
                 }
             }
             // The note the surface showed, when it can still take the capture.
-            if let shown { return .join(shown, .insideWindow) }
+            if let shown { return PlacementForecast(decision: .join(shown, .insideWindow)) }
             var context = appendContext(for: request, in: next)
             if ignoresOpen || !openRule { context.openCapture = nil }
-            return AppendRule.decide(request, in: context)
+            return AppendRule.forecast(request, in: context)
         }
 
         private func appendContext(for request: AppendRequest, in next: State) -> AppendContext {

@@ -3,6 +3,30 @@
     import KnotCore
     import Synchronization
 
+    public final class FakeAppPresence: AppPresence {
+        private let running: Mutex<Bool>
+
+        public init(isAppRunning: Bool = false) {
+            running = Mutex(isAppRunning)
+        }
+
+        public var isAppRunning: Bool { running.withLock { $0 } }
+
+        public func setAppRunning(_ isRunning: Bool) { running.withLock { $0 = isRunning } }
+    }
+
+    public final class FakeSpeechReadinessProbe: SpeechReadinessProbe {
+        private let current: Mutex<TranscriberReadiness>
+
+        public init(_ readiness: TranscriberReadiness = .unavailable) {
+            current = Mutex(readiness)
+        }
+
+        public func readiness() async -> TranscriberReadiness { current.withLock { $0 } }
+
+        public func setReadiness(_ readiness: TranscriberReadiness) { current.withLock { $0 = readiness } }
+    }
+
     /// A `SurfaceRouter` that records where each open landed.
     public final class RecordingSurfaceRouter: SurfaceRouter {
         private let opened = Mutex<[SurfaceDestination]>([])

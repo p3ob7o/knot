@@ -176,6 +176,21 @@ public enum AppendDecision: Hashable, Sendable {
     }
 }
 
+/// A placement decision and the lifetime of the window it would join.
+public struct PlacementForecast: Hashable, Sendable {
+    public var decision: AppendDecision
+    /// The end of an active append window with a finished capture as its anchor.
+    public var closesAt: Date?
+    /// Whether a capture holds the window open at the time being evaluated.
+    public var heldOpenByCapture: Bool
+
+    public init(decision: AppendDecision, closesAt: Date? = nil, heldOpenByCapture: Bool = false) {
+        self.decision = decision
+        self.closesAt = closesAt
+        self.heldOpenByCapture = heldOpenByCapture
+    }
+}
+
 /// The append rule of docs/product-spec.md §3, as a pure function.
 ///
 /// It is an ordered list of small rules, and the first that decides wins. The store's
@@ -188,17 +203,26 @@ public enum AppendRule {
         public let decide: @Sendable (AppendRequest, AppendContext) -> AppendDecision?
     }
 
-    /// The rules in order. The last one always decides.
-    public static let steps: [Step] = [
+    private static let beforeWindow: [Step] = [
         namedNote, newNoteAsked, openCaptureOnDevice, appendingOff, noEarlierCapture, latestNoteDeleted,
-        latestNoteClosed, window,
+        latestNoteClosed,
     ]
 
+    /// The rules in order. The last one always decides.
+    public static let steps: [Step] = beforeWindow + [window]
+
     public static func decide(_ request: AppendRequest, in context: AppendContext) -> AppendDecision {
-        for step in steps {
-            if let decision = step.decide(request, context) { return decision }
+        forecast(request, in: context).decision
+    }
+
+    public static func forecast(_ request: AppendRequest, in context: AppendContext) -> PlacementForecast {
+        for step in beforeWindow {
+            if let decision = step.decide(request, context) {
+                return PlacementForecast(
+                    decision: decision, heldOpenByCapture: decision.reason == .openCaptureOnDevice)
+            }
         }
-        preconditionFailure("The last append rule always decides.")
+        return windowForecast(request, in: context)
     }
 
     /// Rule 5: capturing from inside an open note always appends to that note, whatever the
@@ -270,9 +294,22 @@ public enum AppendRule {
     /// Rules 1 and 3: the gap runs from the end of the previous capture to the start of the
     /// new one. An open capture's gap is zero. Inside the window the capture joins the note.
     public static let window = Step(name: "window") { request, context in
-        guard let latest = latest(for: request, in: context) else { return .newNote(.noEarlierCapture) }
-        return context.window.contains(gap: gap(for: request, after: latest))
-            ? .join(latest.noteID, .insideWindow) : .newNote(.outsideWindow)
+        windowForecast(request, in: context).decision
+    }
+
+    private static func windowForecast(_ request: AppendRequest, in context: AppendContext) -> PlacementForecast {
+        guard let latest = latest(for: request, in: context) else {
+            return PlacementForecast(decision: .newNote(.noEarlierCapture))
+        }
+        guard context.window.contains(gap: gap(for: request, after: latest)) else {
+            return PlacementForecast(decision: .newNote(.outsideWindow))
+        }
+        if holdsWindowOpen(latest, for: request) {
+            return PlacementForecast(decision: .join(latest.noteID, .insideWindow), heldOpenByCapture: true)
+        }
+        return PlacementForecast(
+            decision: .join(latest.noteID, .insideWindow),
+            closesAt: latest.endedAt?.addingTimeInterval(context.window.length))
     }
 
     /// The gap from `latest` to the start of the request.
@@ -281,9 +318,13 @@ public enum AppendRule {
     /// zero; it comes out negative only when a clock moved back (rule 3). For a late capture,
     /// one that was still running when the late capture started gives zero.
     public static func gap(for request: AppendRequest, after latest: PriorCapture) -> TimeInterval {
-        guard let end = latest.endedAt else { return 0 }
-        if request.arrival == .late, end > request.startedAt { return 0 }
+        guard !holdsWindowOpen(latest, for: request), let end = latest.endedAt else { return 0 }
         return request.startedAt.timeIntervalSince(end)
+    }
+
+    private static func holdsWindowOpen(_ capture: PriorCapture, for request: AppendRequest) -> Bool {
+        guard let end = capture.endedAt else { return true }
+        return request.arrival == .late && end > request.startedAt
     }
 
     /// The capture the window looks at.
@@ -315,7 +356,7 @@ public enum AppendRule {
     private static func pick(for request: AppendRequest, from candidates: [PriorCapture]) -> PriorCapture? {
         guard request.arrival == .late else { return candidates.max(by: isOlder) }
         let earlier = candidates.filter { $0.startedAt < request.startedAt }
-        let running = earlier.filter { capture in capture.endedAt.map { $0 > request.startedAt } ?? true }
+        let running = earlier.filter { holdsWindowOpen($0, for: request) }
         if !running.isEmpty {
             return running.max { lhs, rhs in
                 lhs.startedAt != rhs.startedAt ? lhs.startedAt < rhs.startedAt : lhs.segmentID < rhs.segmentID
