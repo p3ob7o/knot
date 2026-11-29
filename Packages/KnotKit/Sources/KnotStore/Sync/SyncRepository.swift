@@ -192,22 +192,26 @@ public struct SyncRepository: Sendable {
             var fetched = false
             if case .largeDelete = question, let fetchID = control.fetchID, let zone = try control.activeZone() {
                 fetched = !SyncControl.requiresInventory(try control.state())
-                // An outstanding unknownItem recovery still needs the old evidence
-                // for its required inventory.
-                if fetched {
-                    try tx.db.execute(
-                        sql: """
-                            UPDATE sync_record SET system_fields = NULL, synced_digest = NULL, synced_text_digest = NULL,
-                                synced_deleted_at = NULL, synced_version = NULL, held_live_digest = NULL,
-                                server_modified_at = NULL, server_deleted_at = NULL,
-                                opaque_fields_floor = COALESCE(opaque_fields_floor,
-                                    CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
-                            WHERE account_digest = ? AND environment = ? AND zone_identity = ?
-                                AND remote_deleted = 0
-                                AND (record_type, record_id) IN (
-                                    SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
-                            """, arguments: zone + [fetchID])
-                }
+                // A hard deletion invalidates the change tag. A required inventory
+                // still needs the rest of the server evidence to establish absence.
+                let resetEvidence =
+                    fetched
+                    ? """
+                    , synced_digest = NULL, synced_text_digest = NULL, synced_deleted_at = NULL,
+                    synced_version = NULL, held_live_digest = NULL,
+                    server_modified_at = NULL, server_deleted_at = NULL,
+                    opaque_fields_floor = COALESCE(opaque_fields_floor,
+                        CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
+                    """
+                    : ""
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_record SET system_fields = NULL\(resetEvidence)
+                        WHERE account_digest = ? AND environment = ? AND zone_identity = ?
+                            AND remote_deleted = 0
+                            AND (record_type, record_id) IN (
+                                SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
+                        """, arguments: zone + [fetchID])
                 try tx.db.execute(
                     sql: """
                         INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,

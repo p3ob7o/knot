@@ -220,7 +220,10 @@ extension SyncStoreTests {
         expectConsistent(replica.db)
     }
 
-    @Test func unrelatedLargeDeleteConsentCannotReopenSendingDuringUnknownItemRecovery() async throws {
+    @Test(arguments: [false, true])
+    func unrelatedLargeDeleteConsentCannotReopenSendingDuringUnknownItemRecovery(includesDeletedSetting: Bool)
+        async throws
+    {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
@@ -228,6 +231,11 @@ extension SyncStoreTests {
         let second = try await replica.record(2)
         let third = try await replica.record(4)
         try await acknowledgeLocalRecords(replica)
+        let setting = SyncValue.setting(.appendWindow, value: "10")
+        if includesDeletedSetting {
+            let fetched = SyncFetchedRecord(value: setting, systemFields: Data([12]), serverDate: Captures.base)
+            try await fetchKnownRecords([fetched], sync: replica.sync, generation: replica.generation)
+        }
         _ = try await replica.notes.setTitle("Pending offline title", of: third.noteID, ifRevision: nil)
         let send = try await replica.sync.beginSend(generation: replica.generation)
         let record = try #require(await replica.pending(send).first)
@@ -236,9 +244,12 @@ extension SyncStoreTests {
             [SyncSentRecord(record, outcome: .unknownItem)], send: send, generation: replica.generation)
 
         let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
-        let deletions = [first, second].map {
+        var deletions = [first, second].map {
             SyncRemoteDeletion(
                 key: SyncRecordKey(.note, $0.noteID.description), serverDate: replica.captures.at(5))
+        }
+        if includesDeletedSetting {
+            deletions.append(SyncRemoteDeletion(key: setting.key, serverDate: replica.captures.at(5)))
         }
         _ = try await replica.sync.applyFetchedBatch(
             [], deletions: deletions, fetch: fetch, generation: replica.generation)
@@ -260,7 +271,16 @@ extension SyncStoreTests {
         _ = try await replica.sync.settleFetch(
             inventory, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
         try await expectPurged(record.key, on: replica)
-        #expect(try await replica.sync.diagnostics().pending == 0)
+        if includesDeletedSetting {
+            let send = try await replica.sync.beginSend(generation: replica.generation)
+            let pending = try await replica.pending(send)
+            let offered = try #require(pending.first { $0.key == setting.key })
+            #expect(offered.value == setting)
+            #expect(offered.systemFields == nil)
+            #expect(pending.count == 1)
+        } else {
+            #expect(try await replica.sync.diagnostics().pending == 0)
+        }
     }
 
     @Test(arguments: [false, true])
