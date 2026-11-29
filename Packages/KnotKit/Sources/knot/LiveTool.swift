@@ -67,8 +67,12 @@
 
             // The opt-in is device-local. Check it before even resolving the store's folder.
             let consent = CommandLineConsent(suite: suite)
-            let gateAccess: (@Sendable () -> Bool)? =
-                if override == nil, !refreshAccess, usesTwoProcessGateConsent { { true } } else { nil }
+            #if DEBUG
+                let gateAccess: (@Sendable () -> Bool)? =
+                    if override == nil, !refreshAccess, usesTwoProcessGateConsent { { true } } else { nil }
+            #else
+                let gateAccess: (@Sendable () -> Bool)? = nil
+            #endif
             let hasAccess =
                 gateAccess?()
                 ?? (refreshAccess
