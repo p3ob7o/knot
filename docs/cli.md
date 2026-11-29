@@ -593,7 +593,7 @@ $ knot delete d17c83f7 --json
   "outcome": "deleted",
   "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
   "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
-  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "revision": null,
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.11",
   "sync": "off",
   "app_running": false,
@@ -619,7 +619,7 @@ $ knot restore d17c83f7 --json
   "outcome": "restored",
   "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
   "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
-  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "revision": null,
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.12",
   "sync": "off",
   "app_running": false,
@@ -634,7 +634,7 @@ $ knot restore d17c83f7 --json
   "outcome": "text_restored",
   "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
   "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
-  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.3",
+  "revision": null,
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.13",
   "sync": "off",
   "app_running": false,
@@ -719,6 +719,8 @@ Start with `knot changes --json`. Pass its cursor to `knot changes --after <curs
 
 Pass the revision from a read to `edit --if-revision` or `title --if-revision` to refuse a write when the revision has changed. After a conflict, read the current revision before retrying.
 
+The `delete` and `restore` receipts give a cursor. Their JSON `revision` is null. Read the note again for its current revision.
+
 ## Development stores
 
 For an isolated development run, set `KNOT_CLI_STORE_ROOT` to a folder below the system temporary directory. The folder must hold `KnotStore/knot.sqlite`. The tool reads the `command_line_access` setting from the `cli-settings` defaults suite in that folder.
@@ -755,6 +757,8 @@ For a development install use `"/Applications/Knot Dev.app/Contents/MacOS/knot-d
 ## Errors
 
 Every error says what failed, the fix, whether a retry is safe and what was written, under a stable code. With `--json` it is one object on standard error. `knot help <code>` prints a code's entry, and [errors.md](errors.md) has every entry.
+
+The CLI reports `written: nothing` for `store_not_open`. CLI captures go directly to the store and have no Inbox fallback.
 
 | Code | Exit code | Next |
 |---|---|---|

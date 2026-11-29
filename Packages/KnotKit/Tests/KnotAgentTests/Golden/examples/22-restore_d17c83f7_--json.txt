@@ -4,7 +4,7 @@ $ knot restore d17c83f7 --json
   "outcome": "text_restored",
   "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
   "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
-  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.3",
+  "revision": null,
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.13",
   "sync": "off",
   "app_running": false,

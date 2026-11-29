@@ -105,15 +105,6 @@ extension Session {
             && cursor.counter - before.counter == 1
     }
 
-    private func committedNote(
-        _ id: NoteID, at commit: StoreCursor, after before: StoreCursor
-    ) async throws(Failure) -> NoteRecord? {
-        guard isNextCommit(commit, after: before) else { return nil }
-        let record = try await afterWrite { () async throws(KnotError) in try await notes.note(id) }
-        let expected = StampedRevision(storeID: commit.storeID, generation: commit.generation, value: commit.counter)
-        return record?.revision == expected ? record : nil
-    }
-
     func move(_ arguments: Arguments) async throws(Failure) -> String {
         let id = try await segmentID(arguments.id)
         let moved: MoveOutcome
@@ -151,22 +142,17 @@ extension Session {
         let note = try await store { () async throws(KnotError) in try await notes.findNote(endingWith: suffix) }
         let segment = try await store { () async throws(KnotError) in try await notes.findSegment(endingWith: suffix) }
         let restore = command == CommandTable.restore
-        let startingCursor = try await cursor()
+        // These mutations return a cursor without an atomic revision.
         switch (note, segment) {
         case (.unique(let id), .notFound):
-            let before = try await store { () async throws(KnotError) in try await notes.note(id) }
             let cursor = try await store { () async throws(KnotError) in
                 if restore { return try await notes.restore(.note(id)) }
                 return try await notes.delete(.note(id))
             }
             context.notifier.postStoreChanged()
-            let updated = try await committedNote(id, at: cursor, after: startingCursor)
-            let expectedChange =
-                (before.map { ($0.note.deletedAt != nil) == restore } ?? false)
-                && (updated.map { ($0.note.deletedAt == nil) == restore } ?? false)
             return render.mutation(
                 restore ? "restored" : "deleted", note: id, segment: nil,
-                revision: expectedChange ? updated?.revision : nil, cursor: cursor, freshness: freshness)
+                revision: nil, cursor: cursor, freshness: freshness)
         case (.notFound, .unique(let id)):
             let before = try await self.segment(id)
             let restoreTarget: RestoreTarget = before.segment.deletedAt == nil ? .replacedText(id) : .segment(id)
@@ -177,17 +163,8 @@ extension Session {
             context.notifier.postStoreChanged()
             let textRestored = restore && restoreTarget == .replacedText(id)
             let outcome = restore ? (textRestored ? "text_restored" : "restored") : "deleted"
-            let updated = try await committedNote(before.segment.noteID, at: cursor, after: startingCursor)
-            // Soft deletion and its undo leave the segment's text revision alone.
-            var expectedRevision = before.revision
-            if textRestored { expectedRevision.value += 1 }
-            let revision = updated?.revision(of: id)
-            let expectedChange =
-                (restore || before.segment.deletedAt == nil)
-                && (updated?.segments.first { $0.id == id }.map { ($0.deletedAt == nil) == restore } ?? false)
             return render.mutation(
-                outcome, note: before.segment.noteID, segment: id,
-                revision: expectedChange && revision == expectedRevision ? revision : nil, cursor: cursor,
+                outcome, note: before.segment.noteID, segment: id, revision: nil, cursor: cursor,
                 freshness: freshness)
         case (.notFound, .notFound): throw Failure(.notFound)
         default: throw Failure(.idAmbiguous)

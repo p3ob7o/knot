@@ -80,6 +80,8 @@ public enum CLIDocs {
 
             Pass the revision from a read to `edit --if-revision` or `title --if-revision` to refuse a write when the revision has changed. After a conflict, read the current revision before retrying.
 
+            The `delete` and `restore` receipts give a cursor. Their JSON `revision` is null. Read the note again for its current revision.
+
             ## Development stores
 
             For an isolated development run, set `KNOT_CLI_STORE_ROOT` to a folder below the system temporary directory. The folder must hold `KnotStore/knot.sqlite`. The tool reads the `command_line_access` setting from the `cli-settings` defaults suite in that folder.
@@ -118,6 +120,8 @@ public enum CLIDocs {
             ## Errors
 
             Every error says what failed, the fix, whether a retry is safe and what was written, under a stable code. With `--json` it is one object on standard error. `\(tool) help <code>` prints a code's entry, and [errors.md](errors.md) has every entry.
+
+            The CLI reports `written: \(CommandIssue(KnotError.storeNotOpen).written.rawValue)` for `store_not_open`. CLI captures go directly to the store and have no Inbox fallback.
 
             | Code | Exit code | Next |
             |---|---|---|

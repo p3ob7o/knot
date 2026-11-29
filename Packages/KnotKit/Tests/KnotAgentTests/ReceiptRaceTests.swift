@@ -34,21 +34,30 @@ import Testing
     }
 
     @Test(
-        arguments: [("delete", false), ("delete", true), ("restore", false), ("restore", true)], StoreBackend.allCases)
-    func deleteAndRestoreOmitAConcurrentRevision(scenario: (String, Bool), backend: StoreBackend)
+        arguments: [
+            ("delete", false, false), ("delete", true, false), ("restore", false, false), ("restore", true, false),
+            ("delete", false, true), ("delete", true, true), ("restore", false, true), ("restore", true, true),
+        ], StoreBackend.allCases)
+    func deleteAndRestoreOmitAConcurrentRevision(scenario: (String, Bool, Bool), backend: StoreBackend)
         async throws
     {
-        let (command, useSegment) = scenario
+        let (command, useSegment, sameOperationFirst) = scenario
         try await TestSession.withStore(backend) { session in
             await session.run(["add", "Synthetic note"])
             let record = try #require(try await session.notes.stream(after: nil, limit: 1).notes.first)
             let segment = try #require(record.segments.first)
-            if command == "restore" {
-                _ = try await session.notes.delete(useSegment ? .segment(segment.id) : .note(record.note.id))
-            }
+            let deleteTarget: StoreTarget = useSegment ? .segment(segment.id) : .note(record.note.id)
+            let restoreTarget: RestoreTarget = useSegment ? .segment(segment.id) : .note(record.note.id)
+            if command == "restore" { _ = try await session.notes.delete(deleteTarget) }
             let before = try await session.notes.cursor()
             let hook: ReceiptStore.Write = { () async throws(KnotError) in
-                if useSegment {
+                if sameOperationFirst {
+                    if command == "restore" {
+                        _ = try await session.notes.restore(restoreTarget)
+                    } else {
+                        _ = try await session.notes.delete(deleteTarget)
+                    }
+                } else if useSegment {
                     _ = try await session.notes.replaceText(
                         TextReplacement(segment: segment.id, text: "Concurrent edit", origin: .edited, writer: .app))
                 } else {
@@ -56,7 +65,7 @@ import Testing
                 }
             }
             var context = session.context()
-            context.notes = ReceiptStore(base: session.notes, competingWriteFirst: false, write: hook)
+            context.notes = ReceiptStore(base: session.notes, competingWriteFirst: sameOperationFirst, write: hook)
             let id = useSegment ? segment.id.description : record.note.id.description
             let result = await session.run([command, id, "--json"], in: context)
             #expect(result.status == .done)
@@ -64,7 +73,7 @@ import Testing
             #expect(receipt["revision"] is NSNull)
             let cursor = try #require((receipt["cursor"] as? String).flatMap(StoreCursor.init(token:)))
             #expect(cursor.counter == before.counter + 1)
-            #expect(try await session.notes.cursor().counter == cursor.counter + 1)
+            #expect(try await session.notes.cursor().counter == cursor.counter + (sameOperationFirst ? 0 : 1))
         }
     }
 
@@ -106,13 +115,15 @@ private struct ReceiptStore: NoteStore {
         return result
     }
     func delete(_ target: StoreTarget) async throws(KnotError) -> StoreCursor {
+        if competingWriteFirst { try await write() }
         let cursor = try await base.delete(target)
-        try await write()
+        if !competingWriteFirst { try await write() }
         return cursor
     }
     func restore(_ target: RestoreTarget) async throws(KnotError) -> StoreCursor {
+        if competingWriteFirst { try await write() }
         let cursor = try await base.restore(target)
-        try await write()
+        if !competingWriteFirst { try await write() }
         return cursor
     }
 
