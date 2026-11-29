@@ -49,9 +49,18 @@ public struct MCPServer: Sendable {
         if let requested, !Self.versions.contains(requested) {
             return Self.unsupported(requested, id: id, supported: Self.versions)
         }
-        if let requested, method != "server/discover", method != "initialize" {
+        switch method {
+        case "server/discover":
+            guard requested == nil || requested == Self.modern else {
+                return Self.error(-32600, "Invalid Request", id: id)
+            }
+        case "ping", "tools/list", "tools/call":
             let active = legacyVersion ?? Self.modern
-            guard requested == active else { return Self.error(-32600, "Invalid Request", id: id) }
+            guard (requested ?? legacyVersion) == active else {
+                return Self.error(-32600, "Invalid Request", id: id)
+            }
+        default:
+            break
         }
         let info = ["name": tool.name, "version": tool.version]
         let capabilities = ["tools": [String: String]()]

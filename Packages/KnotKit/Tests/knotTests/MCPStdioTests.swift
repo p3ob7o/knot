@@ -120,7 +120,12 @@
 
     private let revision2026 = "2026-07-28"
     private let completeResult = "complete"
-    private let modernMeta = ["io.modelcontextprotocol/protocolVersion": revision2026]
+    private var modernMeta: Object {
+        [
+            "io.modelcontextprotocol/protocolVersion": revision2026,
+            "io.modelcontextprotocol/clientCapabilities": Object(),
+        ]
+    }
     private let legacyVersions = ["2025-11-25", "2025-06-18"]
 
     @Test("mcp-conformance-both-kinds-of-client", .tags(.named))
@@ -167,6 +172,14 @@
         try store.turnOnAccess()
         let client = try StdioClient(root: store.root)
         let key = "io.modelcontextprotocol/protocolVersion"
+        for method in ["ping", "tools/list", "tools/call"] {
+            let unmarked = try client.request(method)
+            #expect((unmarked["error"] as? Object)?["code"] as? Int == -32600)
+        }
+        for version in legacyVersions {
+            let discover = try client.request("server/discover", ["_meta": [key: version]])
+            #expect((discover["error"] as? Object)?["code"] as? Int == -32600)
+        }
         let oldMeta = [key: legacyVersions[0]]
         let early = try client.request("tools/call", ["_meta": oldMeta, "name": "list_notes"])
         #expect((early["error"] as? Object)?["code"] as? Int == -32600)
@@ -177,7 +190,7 @@
         let mismatched = try client.request(
             "initialize", ["_meta": oldMeta, "protocolVersion": legacyVersions[1]])
         #expect((mismatched["error"] as? Object)?["code"] as? Int == -32602)
-        #expect(try client.result("ping")["resultType"] as? String == "complete")
+        #expect(try client.result("ping", ["_meta": modernMeta])["resultType"] as? String == "complete")
 
         _ = try client.result("initialize", ["_meta": oldMeta, "protocolVersion": legacyVersions[0]])
         #expect(try client.result("ping", ["_meta": oldMeta]).isEmpty)
@@ -230,7 +243,7 @@
             let reply = try client.request(method, params)
             #expect((reply["error"] as? Object)?["code"] as? Int == -32022)
         }
-        #expect(try client.result("ping")["resultType"] as? String == "complete")
+        #expect(try client.result("ping", ["_meta": modernMeta])["resultType"] as? String == "complete")
         try client.finish()
     }
 
@@ -249,8 +262,12 @@
         let rejected = try client.receive()
         #expect((rejected["error"] as? Object)?["message"] as? String == "MCP frame exceeds the size limit")
         try client.send(["jsonrpc": "2.0", "method": "unknown/notification"])
-        try client.send(["jsonrpc": "2.0", "method": "ping", "id": "string-id"])
-        #expect(try client.receive()["id"] as? String == "string-id")
+        try client.send([
+            "jsonrpc": "2.0", "method": "ping", "id": "string-id", "params": ["_meta": modernMeta],
+        ])
+        let ping = try client.receive()
+        #expect(ping["id"] as? String == "string-id")
+        #expect((ping["result"] as? Object)?["resultType"] as? String == "complete")
         try client.finish()
     }
 
@@ -268,7 +285,7 @@
         _ = try client.call("get_status")
         try store.setAccess(false)
         _ = try client.result("server/discover")
-        _ = try client.result("tools/list")
+        _ = try client.result("tools/list", ["_meta": modernMeta])
         _ = try client.call("add_note", ["placement": "new_note", "text": "Never saved"], error: "access_off")
         try store.turnOnAccess()
         let list = try client.call("list_notes")
@@ -302,7 +319,7 @@
         connection.waitUntilExit()
         try #require(connection.terminationStatus == 0)
         _ = try client.call("get_status", error: "store_newer_than_build")
-        _ = try client.result("tools/list")
+        _ = try client.result("tools/list", ["_meta": modernMeta])
         _ = try client.call("get_status", error: "store_newer_than_build")
         try client.finish()
     }
@@ -315,7 +332,7 @@
         try store.database.close()
         try FileManager.default.removeItem(at: StoreLocations.testing(root: store.root).database)
         _ = try client.call("get_status", error: "store_not_open")
-        _ = try client.result("ping")
+        _ = try client.result("ping", ["_meta": modernMeta])
         try client.finish()
     }
 
@@ -323,14 +340,14 @@
         let store = try ToolStore()
         try store.turnOnAccess()
         let client = try StdioClient(root: store.root)
-        let listed = try client.result("tools/list")
+        let listed = try client.result("tools/list", ["_meta": modernMeta])
         let tools = try #require(listed["tools"] as? [Object])
         #expect(
             Set(tools.compactMap { $0["name"] as? String }) == [
                 "get_status", "add_note", "append_note", "list_notes", "list_changes", "show_note", "search_notes",
                 "edit_segment", "set_note_title", "move_segment", "delete_item", "restore_item",
             ])
-        let unknown = try client.request("tools/call", ["name": "export"])
+        let unknown = try client.request("tools/call", ["name": "export", "_meta": modernMeta])
         #expect((unknown["error"] as? Object)?["code"] as? Int == -32602)
         _ = try client.call("get_status")
         _ = try client.call("add_note", ["text": "Missing placement"], error: "usage_invalid_argument")

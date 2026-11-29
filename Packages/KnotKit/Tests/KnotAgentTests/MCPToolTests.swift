@@ -1,5 +1,6 @@
 import Foundation
 import KnotCore
+import KnotFakes
 import KnotStore
 import Testing
 
@@ -13,7 +14,14 @@ private struct ToolSession {
 
     mutating func call(_ name: String, _ args: Object = [:], error: String? = nil) async throws -> Object {
         let request: Object = [
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": name, "arguments": args],
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": [
+                "name": name, "arguments": args,
+                "_meta": [
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": Object(),
+                ],
+            ],
         ]
         let data = try JSONSerialization.data(withJSONObject: request)
         let context = store.context()
@@ -109,9 +117,61 @@ func everyMCPToolWorksWithBothStores(_ backend: StoreBackend) async throws {
     var closed = context
     closed.gates = MilestoneGates(level: .m3)
     var server = MCPServer(tool: TestSession.tool, schemaVersion: StoreSchema.currentVersion)
-    let request = Data(#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status"}}"#.utf8)
+    let request = Data(
+        #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            .utf8)
     let response = await server.reply(to: request) { closed }
     let result = try #require(response?["result"] as? Object)
     #expect(result["isError"] as? Bool == true)
     #expect(((result["structuredContent"] as? Object)?["error"] as? Object)?["code"] as? String == "access_off")
+}
+
+@Test func mcpSearchContinuesPastOneThousandMatches() async throws {
+    let fixture = TestSession()
+    let storeID: StoreID = fixture.ids.make()
+    let seed = try (0...1_000).map { index in
+        let date = fixture.clock.now().addingTimeInterval(Double(index - 2_000))
+        let note = Build.note(fixture.ids.make(), at: date)
+        let segment = try Build.typed(
+            fixture.ids.make(), in: note.id, from: date, to: date, text: "Synthetic match \(index)", origin: .mcp)
+        return NoteRecord(note: note, segments: [segment], storeID: storeID, generation: 0)
+    }
+    let store = TestSession(seed: seed)
+    let memory = try #require(store.notes as? InMemoryNoteStore)
+    await memory.setMetadata(schemaVersion: StoreSchema.currentVersion)
+    var client = ToolSession(store: store)
+    let query = "synthetic"
+    let start = NoteSearchCursor(
+        store: try await store.notes.cursor(), queryDigest: NoteSearchCursor.digest(query), offset: 999)
+    let page = try await client.call("search_notes", ["query": query, "limit": 1, "after": start.token])
+    let notes = try #require(page["notes"] as? [Object])
+    #expect(notes.count == 1)
+    #expect(notes.first?["note_id"] as? String == seed[1].note.id.description)
+    #expect(page["more"] as? Bool == true)
+    let next = try #require(page["next_cursor"] as? String)
+
+    let last = try await client.call("search_notes", ["query": query, "limit": 1, "after": next])
+    let tail = try #require(last["notes"] as? [Object])
+    #expect(tail.count == 1)
+    #expect(tail.first?["note_id"] as? String == seed[0].note.id.description)
+    #expect(last["more"] as? Bool == false)
+    #expect(last["next_cursor"] is NSNull)
+}
+
+@Test(arguments: [98_302, 98_303, 98_304, 98_305])
+func mcpNoteBudgetIncludesTheArrayBrackets(_ noteBytes: Int) throws {
+    var note: Object = ["note_id": "synthetic", "segments": [["text": ""]]]
+    let overhead = try JSONSerialization.data(withJSONObject: note).count
+    note["segments"] = [["text": String(repeating: "a", count: noteBytes - overhead)]]
+    #expect(try JSONSerialization.data(withJSONObject: note).count == noteBytes)
+
+    let result = try MCPResultBudget.apply(
+        to: ["notes": [note], "more": false, "page_cursors": ["synthetic"]], command: CommandTable.list)
+    let notes = try #require(result["notes"] as? [Object])
+    try #require(notes.count == 1)
+    #expect(try JSONSerialization.data(withJSONObject: notes).count <= 98_304)
+    #expect(notes[0]["note_id"] as? String == "synthetic")
+    #expect((notes[0]["truncated"] as? Bool == true) == (noteBytes > 98_302))
+    #expect(result["more"] as? Bool == false)
+    #expect(result["next_cursor"] is NSNull)
 }

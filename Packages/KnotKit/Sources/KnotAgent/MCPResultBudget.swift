@@ -18,7 +18,6 @@ enum MCPResultBudget {
             result["more"] = more
             if more, let pageCursors, !page.isEmpty {
                 result["next_cursor"] = pageCursors[page.count - 1]
-                result.removeValue(forKey: "search_window_exhausted")
             } else {
                 result["next_cursor"] = NSNull()
             }
@@ -78,7 +77,7 @@ enum MCPResultBudget {
                 remaining -= bytes
             } else if page.isEmpty {
                 // The first entry must make progress. Changes sharing a counter stay together.
-                let allowance = dataBytes / group.count
+                let allowance = (dataBytes - 2 - (group.count - 1)) / group.count
                 page = group.map { entry in
                     guard nestedNotes else { return compact(entry, budget: allowance) }
                     var entry = entry

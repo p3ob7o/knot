@@ -79,11 +79,15 @@ struct TestSession {
     let channel = FakeProcessChannel()
     let output = CapturedOutput()
 
-    init(access: Bool = true, window: AppendWindow = .default, generation: StoreGeneration = 0) {
+    init(
+        access: Bool = true, window: AppendWindow = .default, generation: StoreGeneration = 0,
+        seed: [NoteRecord] = []
+    ) {
         ids = SeededIDGenerator(seed: 34, clock: clock)
         device = ids.make()
         launch = ids.make()
-        notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: device, window: window, generation: generation)
+        notes = InMemoryNoteStore(
+            clock: clock, ids: ids, deviceID: device, window: window, generation: generation, seed: seed)
         settings = InMemorySettingsStore(Settings(appendWindow: window, syncEnabled: false, commandLineAccess: access))
     }
 

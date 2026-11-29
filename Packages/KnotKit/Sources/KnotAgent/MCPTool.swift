@@ -171,9 +171,8 @@ struct NoteListCursor: Equatable {
     }
 }
 
-/// An offset in a bounded window, tied to the query and a single store counter.
+/// A search offset, tied to the query and a single store counter.
 struct NoteSearchCursor: Equatable {
-    static let window = 1_000
     let store: StoreCursor
     let queryDigest: String
     let offset: Int
@@ -194,7 +193,7 @@ struct NoteSearchCursor: Equatable {
     init?(token: String) {
         let parts = token.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 3, let store = StoreCursor(token: String(parts[0])),
-            parts[1].utf8.count == 44, let offset = Int(parts[2]), (1..<Self.window).contains(offset)
+            parts[1].utf8.count == 44, let offset = Int(parts[2]), offset > 0
         else { return nil }
         self.init(store: store, queryDigest: String(parts[1]), offset: offset)
     }

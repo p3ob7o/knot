@@ -275,14 +275,12 @@ struct Render {
     }
 
     func list(
-        _ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness, pageCursors: [String]? = nil,
-        windowExhausted: Bool = false
+        _ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness, pageCursors: [String]? = nil
     ) -> String {
         if json {
             var pagination: [(String, JSON)] = []
             if let pageCursors {
                 pagination.append(("page_cursors", .array(pageCursors.map { .string($0) })))
-                if windowExhausted { pagination.append(("search_window_exhausted", .bool(true))) }
             }
             return JSON.object(
                 [

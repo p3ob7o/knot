@@ -56,7 +56,8 @@ extension Session {
         }
         if let after, after.store != position { throw Failure(.cursorForeign) }
         let offset = after?.offset ?? 0
-        let end = min(offset + limit, NoteSearchCursor.window)
+        guard offset < Int.max - limit else { throw Failure(.usageInvalidArgument, command: CommandTable.search) }
+        let end = offset + limit
         let ids = try await store { () async throws(KnotError) in try await notes.search(query, limit: end + 1) }
         if after != nil, ids.count <= offset { throw Failure(.usageInvalidArgument, command: CommandTable.search) }
 
@@ -73,9 +74,7 @@ extension Session {
             NoteSearchCursor(store: position, queryDigest: digest, offset: offset + $0 + 1).token
         }
         return render.list(
-            listed, more: ids.count > end && end < NoteSearchCursor.window, cursor: position,
-            freshness: freshness, pageCursors: pageCursors,
-            windowExhausted: end == NoteSearchCursor.window && ids.count > end)
+            listed, more: ids.count > end, cursor: position, freshness: freshness, pageCursors: pageCursors)
     }
 
     func changes(_ arguments: Arguments) async throws(Failure) -> String {
