@@ -14,11 +14,10 @@ public struct AgentContext: Sendable {
     public var notifier: any ProcessNotifier
     /// This process's launch, which owns a capture while it is open.
     public var launchID: LaunchID
-    /// The store's device ID, which tells whose work a recording waits for; `nil` when the
-    /// caller opened no store.
-    public var thisDevice: DeviceID?
-    /// The transcriber's readiness on this device.
-    public var speech: TranscriberReadiness
+    public var app: any AppPresence
+    public var speech: any SpeechReadinessProbe
+    public var assets: any AssetStore
+    public var timeZone: TimeZone
     /// Where the store the tool opened lives, as `knot status` prints it; `nil` for none.
     public var store: String?
     public var input: any TextInput
@@ -27,7 +26,8 @@ public struct AgentContext: Sendable {
     public init(
         tool: ToolInfo, notes: any NoteStore, settings: any SettingsStore, gates: any FeatureGates,
         clock: any WallClock, ids: any IDGenerator, notifier: any ProcessNotifier, launchID: LaunchID,
-        thisDevice: DeviceID?, speech: TranscriberReadiness, store: String?, input: any TextInput,
+        app: any AppPresence, speech: any SpeechReadinessProbe, assets: any AssetStore,
+        timeZone: TimeZone = .current, store: String?, input: any TextInput,
         output: any TextOutput
     ) {
         self.tool = tool
@@ -38,7 +38,9 @@ public struct AgentContext: Sendable {
         self.ids = ids
         self.notifier = notifier
         self.launchID = launchID
-        self.thisDevice = thisDevice
+        self.app = app
+        self.assets = assets
+        self.timeZone = timeZone
         self.speech = speech
         self.store = store
         self.input = input
@@ -63,6 +65,11 @@ public struct ToolInfo: Sendable, Hashable {
 public protocol TextOutput: Sendable {
     func result(_ text: String)
     func message(_ text: String)
+    func payload(_ text: String) throws(KnotError)
+}
+
+extension TextOutput {
+    public func payload(_ text: String) throws(KnotError) { result(text) }
 }
 
 /// The process's own streams.
@@ -71,6 +78,14 @@ public struct StandardOutput: TextOutput {
 
     public func result(_ text: String) { FileHandle.standardOutput.write(Data(text.utf8)) }
     public func message(_ text: String) { FileHandle.standardError.write(Data(text.utf8)) }
+
+    public func payload(_ text: String) throws(KnotError) {
+        do {
+            try FileHandle.standardOutput.write(contentsOf: Data(text.utf8))
+        } catch {
+            throw KnotError.writeFailed
+        }
+    }
 }
 
 /// The `knot` command: one run of one command line.
@@ -78,38 +93,56 @@ public enum Agent {
     /// Runs `arguments`, the words after the tool's name, and returns the exit status.
     /// Nothing is asked of a person, and no error carries note text.
     public static func run(_ arguments: [String], in context: AgentContext) async -> ExitStatus {
-        let render = Render(tool: context.tool, json: Parser.wantsJSON(arguments))
+        await run(arguments, tool: context.tool, output: context.output) { context }
+    }
+
+    /// The executable opens the store only after help, version and usage have been handled.
+    public static func run(
+        _ arguments: [String], tool: ToolInfo, output: any TextOutput,
+        open: () throws(KnotError) -> AgentContext
+    ) async -> ExitStatus {
+        let render = Render(tool: tool, json: Parser.wantsJSON(arguments))
         do {
-            let text = try await answer(Parser.parse(arguments), in: context, render: render)
-            context.output.result(text)
+            let text = try await answer(Parser.parse(arguments), open: open, render: render)
+            if !text.isEmpty { output.result(text) }
             return .done
         } catch {
-            context.output.message(render.failure(error))
-            return error.error.exitStatus
+            output.message(render.failure(error))
+            return error.issue.exitStatus
         }
     }
 
-    private static func answer(_ invocation: Invocation, in context: AgentContext, render: Render)
+    private static func answer(
+        _ invocation: Invocation, open: () throws(KnotError) -> AgentContext, render: Render
+    )
         async throws(Failure) -> String
     {
         switch invocation {
         case .overview: return render.overview()
-        case .version: return "\(context.tool.name) \(context.tool.version) (\(context.tool.flavour))\n"
-        case .help(nil): return render.overview()
+        case .version: return "\(render.tool.name) \(render.tool.version) (\(render.tool.flavour))\n"
+        case .help(nil): return render.overview(all: true)
         case .help(let topic?):
             if let command = CommandTable.command(named: topic) { return render.usage(command) }
-            if let error = KnotError.known(ErrorCode(rawValue: topic)) { return render.entry(error) }
+            if let error = ErrorSentences.entries.first(where: { $0.code.rawValue == topic }) {
+                return render.entry(error)
+            }
             throw Failure(.usageInvalidArgument, command: CommandTable.help)
         case .commandHelp(let command): return render.usage(command)
         case .run(let command, let arguments):
-            let settings = try await checkAccess(context)
-            let session = Session(context: context, settings: settings, render: render)
-            switch command.name {
-            case CommandTable.status.name: return try await session.status()
-            case CommandTable.add.name: return try await session.add(arguments)
-            case CommandTable.list.name: return try await session.list(arguments)
-            default: throw Failure(.usageUnknownCommand)
+            let context: AgentContext
+            do {
+                context = try open()
+            } catch {
+                throw Failure(error)
             }
+            let settings = try await checkAccess(context)
+            let metadata = try await store { () async throws(KnotError) in try await context.notes.storeMetadata() }
+            let session = Session(context: context, settings: settings, render: render, metadata: metadata)
+            let result = try await session.run(command, arguments)
+            if !render.json, session.freshness.mayBeBehind {
+                context.output.message("The store may be behind. Open Knot to sync.\n")
+            }
+            return result
         }
     }
 
@@ -135,45 +168,68 @@ struct Session {
     let settings: Settings
     let render: Render
 
-    private var notes: any NoteStore { context.notes }
+    let metadata: StoreMetadata
 
-    /// Whether sync is on, as far as the settings and the gate say. `nil` when the person has
-    /// not chosen, and sync follows the device's iCloud sign-in, which the tool cannot read.
-    var sync: Bool? {
-        guard context.gates.isOpen(.sync) else { return false }
-        return settings.syncEnabled
+    var notes: any NoteStore { context.notes }
+
+    var freshness: Freshness {
+        Freshness(
+            running: context.app.isAppRunning,
+            sync: context.gates.isOpen(.sync) ? settings.syncEnabled : false,
+            lastSyncedAt: metadata.lastSyncedAt)
+    }
+
+    func run(_ command: Command, _ arguments: Arguments) async throws(Failure) -> String {
+        switch command.name {
+        case CommandTable.status.name: return try await status()
+        case CommandTable.add.name, CommandTable.append.name: return try await capture(command, arguments)
+        case CommandTable.list.name: return try await list(arguments)
+        case CommandTable.changes.name: return try await changes(arguments)
+        case CommandTable.show.name: return try await show(arguments)
+        case CommandTable.search.name: return try await search(arguments)
+        case CommandTable.edit.name: return try await edit(arguments)
+        case CommandTable.title.name: return try await title(arguments)
+        case CommandTable.move.name: return try await move(arguments)
+        case CommandTable.delete.name, CommandTable.restore.name: return try await deleteOrRestore(command, arguments)
+        case CommandTable.export.name:
+            try await export(arguments)
+            return ""
+        default: throw Failure(.usageUnknownCommand)
+        }
     }
 
     func status() async throws(Failure) -> String {
         let cursor = try await store { () async throws(KnotError) in try await notes.cursor() }
-        let now = context.clock.now()
-        let request = AppendRequest(startedAt: now, placement: .window, source: .cli)
-        let decision = try await store { () async throws(KnotError) in
-            try await notes.predictPlacement(request, kind: .typed, surface: .commandLine)
+        let request = AppendRequest(startedAt: context.clock.now(), placement: .window, source: .cli)
+        let forecast = try await store { () async throws(KnotError) in
+            try await notes.predictPlacementForecast(request, kind: .typed, surface: .commandLine)
         }
-        // No time at which the window closes: a capture still open holds it open, and the
-        // decision does not say whether one does (docs/architecture.md §6, rule 1). The append
-        // rule stays in KnotCore and is not written again here.
         return render.status(
-            store: context.store, cursor: cursor, window: settings.appendWindow, decision: decision, sync: sync)
+            store: context.store, cursor: cursor, window: settings.appendWindow, forecast: forecast,
+            metadata: metadata, speech: await context.speech.readiness(), freshness: freshness)
     }
 
-    func add(_ arguments: Arguments) async throws(Failure) -> String {
-        let command = CommandTable.add
-        guard let given = arguments.text else { throw Failure(.usageMissingText, command: command) }
-        let text: String
-        if given == "-" {
-            text = try readInput(for: command)
+    func capture(_ command: Command, _ arguments: Arguments) async throws(Failure) -> String {
+        let text = try requiredText(arguments, command: command)
+        let placement: CapturePlacement
+        if command == CommandTable.append {
+            guard let suffix = arguments.id, IDSuffix.normalize(suffix) != nil else { throw Failure(.notFound) }
+            // An existing capture's receipt does not depend on whether its original note still exists.
+            if let id = arguments.captureID,
+                try await store({ () async throws(KnotError) in try await notes.capture(id) }) != nil
+            {
+                placement = .window
+            } else {
+                placement = .named(try await noteID(suffix))
+            }
         } else {
-            guard given.utf8.count <= CommandTable.pipedTextBytes else { throw Failure(.textTooLong, command: command) }
-            text = given
+            placement = arguments.flags.contains("--new") ? .newNote : .window
         }
-        guard !CaptureText.isEmpty(text) else { throw Failure(.usageMissingText, command: command) }
         let now = context.clock.now()
         let id = arguments.captureID ?? context.ids.make()
         let capture = NewCapture(
             id: id, kind: .typed, origin: CaptureOrigin(source: .cli, surface: .commandLine),
-            launchID: context.launchID, placement: arguments.flags.contains("--new") ? .newNote : .window,
+            launchID: context.launchID, placement: placement,
             startedAt: now, endedAt: now, body: .text(text))
         let receipt: CaptureReceipt
         do {
@@ -182,7 +238,15 @@ struct Session {
             throw Failure(error.about(capture: id))
         }
         context.notifier.postStoreChanged()
-        return render.receipt(receipt, sync: sync)
+        return render.receipt(receipt, freshness: freshness)
+    }
+
+    func requiredText(_ arguments: Arguments, command: Command) throws(Failure) -> String {
+        guard let given = arguments.text else { throw Failure(.usageMissingText, command: command) }
+        let text = given == "-" ? try readInput(for: command) : given
+        guard text.utf8.count <= CommandTable.pipedTextBytes else { throw Failure(.textTooLong, command: command) }
+        guard !CaptureText.isEmpty(text) else { throw Failure(.usageMissingText, command: command) }
+        return text
     }
 
     /// Reads `-`: at most the bound, and never more of it into memory.
@@ -202,7 +266,6 @@ struct Session {
     }
 
     func list(_ arguments: Arguments) async throws(Failure) -> String {
-        guard let thisDevice = context.thisDevice else { throw Failure(.portUnavailable) }
         let limit = arguments.integers["--limit"] ?? 10
         let since = arguments.times["--since"]
         let cursor = try await store { () async throws(KnotError) in try await notes.cursor() }
@@ -225,9 +288,20 @@ struct Session {
             guard let next = page.next else { break }
             position = next
         }
+        return render.list(try await describe(shown), more: more, cursor: cursor, freshness: freshness)
+    }
+
+    func cursor() async throws(Failure) -> StoreCursor {
+        try await store { () async throws(KnotError) in try await notes.cursor() }
+    }
+
+    func describe(_ records: [NoteRecord]) async throws(Failure) -> [ListedNote] {
+        guard !records.isEmpty else { return [] }
         let now = context.clock.now()
+        let speech = await context.speech.readiness()
+        let device = metadata.deviceID
         var listed: [ListedNote] = []
-        for record in shown {
+        for record in records {
             var downloading: Set<AssetID> = []
             for segment in record.liveSegments {
                 guard let assetID = segment.assetID,
@@ -237,26 +311,31 @@ struct Session {
             }
             let settled = SettledRule.evaluate(
                 note: record.note, segments: record.segments, downloadingAssets: downloading,
-                window: settings.appendWindow, now: now, thisDevice: thisDevice, speech: context.speech)
+                window: settings.appendWindow, now: now, thisDevice: device, speech: speech)
             let segments = record.liveSegments.compactMap { segment -> ListedSegment? in
-                guard let state = VisibleState.of(segment, thisDevice: thisDevice, speech: context.speech) else {
-                    return nil
-                }
+                guard let state = VisibleState.of(segment, thisDevice: device, speech: speech) else { return nil }
                 return ListedSegment(segment: segment, state: state, revision: record.revision(of: segment.id))
             }
             listed.append(ListedNote(record: record, settled: settled, segments: segments))
         }
-        return render.list(listed, more: more, cursor: cursor, sync: sync)
+        return listed
     }
+}
 
-    /// Runs one call of the store, and turns its error into a failure of the command.
-    private func store<Value>(_ call: () async throws(KnotError) -> Value) async throws(Failure) -> Value {
-        do {
-            return try await call()
-        } catch {
-            throw Failure(error)
-        }
+func store<Value>(_ call: () async throws(KnotError) -> Value) async throws(Failure) -> Value {
+    do {
+        return try await call()
+    } catch {
+        throw Failure(error)
     }
+}
+
+struct Freshness {
+    let running: Bool
+    let sync: Bool?
+    let lastSyncedAt: Date?
+
+    var mayBeBehind: Bool { !running && sync != false }
 }
 
 struct ListedNote {
@@ -276,7 +355,7 @@ extension Agent {
     /// run: the milestone tool refuses while `KNOT_AGENT` is set, so that an agent cannot open
     /// the owner's notes by accident (docs/architecture.md §7).
     public static func refusal(flavour: String, environment: [String: String]) -> KnotError? {
-        flavour == "milestone" && environment["KNOT_AGENT"] == "1" ? .agentRefusedMilestoneStore : nil
+        flavour == "milestone" && ProcessSigns.isAgent(environment) ? .agentRefusedMilestoneStore : nil
     }
 
     /// Writes `error` on standard error, as text or as JSON as `arguments` ask, and returns its

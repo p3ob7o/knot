@@ -5,12 +5,13 @@ Everyday commands:
   knot status  Shows the store, how current it is, the open window and the versions in use.
   knot add     Captures text, following the append window. `--new` forces a new note.
   knot list    Lists recent notes, newest first. Takes `--limit` and `--since`.
+  knot show    Prints a note as Markdown.
 
 knot help <command> prints a command's usage, and knot help <code> an error's entry.
 [exit 0]
 
 $ knot help add
-usage: knot add [--new] [--capture-id <id>] [--json] <text> | -
+usage: knot add [--new] [--capture-id <id>] [--json] (<text> | -)
 
 Captures text, following the append window. `--new` forces a new note.
 
@@ -53,33 +54,33 @@ knot: error[usage_invalid_argument]: A flag or an argument the command does not 
 $ knot add
 knot: error[usage_missing_text]: A command that takes text got none, or got text that is empty. Nothing was written.
   fix: Read the usage, which knot help prints, and run the command again as it says. (see_usage)
-  usage: knot add [--new] [--capture-id <id>] [--json] <text> | -
+  usage: knot add [--new] [--capture-id <id>] [--json] (<text> | -)
   retry: not safe
   written: nothing
   more: knot help usage_missing_text
 [exit 2]
 
 $ knot add --json  
-{"schema":1,"error":{"code":"usage_missing_text","message":"A command that takes text got none, or got text that is empty. Nothing was written.","class":"failure","next":"see_usage","fix":"Read the usage, which knot help prints, and run the command again as it says.","retry":{"safe":false,"limit":0},"written":"nothing","exit_code":2,"usage":"knot add [--new] [--capture-id <id>] [--json] <text> | -","context":{}}}
+{"schema":1,"error":{"code":"usage_missing_text","message":"A command that takes text got none, or got text that is empty. Nothing was written.","class":"failure","next":"see_usage","fix":"Read the usage, which knot help prints, and run the command again as it says.","retry":{"safe":false,"limit":0},"written":"nothing","exit_code":2,"usage":"knot add [--new] [--capture-id <id>] [--json] (<text> | -)","context":{}}}
 [exit 2]
 
 $ knot status
-knot: error[port_unavailable]: A port of `AppEnvironment.unavailable`: its package has not filled it in yet.
-  fix: Report the problem with its code. (report_problem)
-  retry: not safe
+knot: error[access_off]: Command-line access is off on this Mac.
+  fix: The owner turns on command-line access in Knot's Settings on this Mac. The tool cannot turn it on. (turn_on_command_line_access)
+  retry: safe, as often as needed
   written: nothing
-  more: knot help port_unavailable
-[exit 1]
+  more: knot help access_off
+[exit 4]
 
 $ knot add -
-knot: error[port_unavailable]: A port of `AppEnvironment.unavailable`: its package has not filled it in yet.
-  fix: Report the problem with its code. (report_problem)
-  retry: not safe
+knot: error[access_off]: Command-line access is off on this Mac.
+  fix: The owner turns on command-line access in Knot's Settings on this Mac. The tool cannot turn it on. (turn_on_command_line_access)
+  retry: safe, as often as needed
   written: nothing
-  more: knot help port_unavailable
-[exit 1]
+  more: knot help access_off
+[exit 4]
 
 $ knot list --json
-{"schema":1,"error":{"code":"port_unavailable","message":"A port of `AppEnvironment.unavailable`: its package has not filled it in yet.","class":"failure","next":"report_problem","fix":"Report the problem with its code.","retry":{"safe":false,"limit":0},"written":"nothing","exit_code":1,"context":{}}}
-[exit 1]
+{"schema":1,"error":{"code":"access_off","message":"Command-line access is off on this Mac.","class":"failure","next":"turn_on_command_line_access","fix":"The owner turns on command-line access in Knot's Settings on this Mac. The tool cannot turn it on.","retry":{"safe":true,"limit":null},"written":"nothing","exit_code":4,"context":{}}}
+[exit 4]
 

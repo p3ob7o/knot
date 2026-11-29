@@ -1,9 +1,10 @@
 import Foundation
-import KnotAgent
 import KnotCore
 import KnotFakes
 import KnotTestSupport
 import Testing
+
+@testable import KnotAgent
 
 @Suite struct AccessTests {
     /// What the store holds, to show that a refused command wrote nothing.
@@ -287,22 +288,32 @@ import Testing
 @Suite struct ErrorRenderingTests {
     /// Every error of the catalog, as `knot list` renders it, run with no terminal and with
     /// standard input closed, as text and as JSON.
-    @Test("golden-every-error-no-terminal-stdin-closed", .tags(.named))
-    func everyErrorMatchesItsGoldenFile() async throws {
-        let session = TestSession()
-        var text = ""
-        var json = ""
-        for error in KnotError.catalog {
-            let context = session.context(input: GivenInput(nil), settings: FailingSettings(error: error))
-            let plain = await session.run(["list"], in: context)
-            let structured = await session.run(["list", "--json"], in: context)
-            #expect(plain.status == error.exitStatus && structured.status == error.exitStatus, "\(error.code)")
-            #expect(plain.output.isEmpty && structured.output.isEmpty, "\(error.code): an error on standard output.")
-            text += "[exit \(plain.status.rawValue)]\n" + plain.errors + "\n"
-            json += structured.errors
+    @Test("golden-every-error-no-terminal-stdin-closed", .tags(.named), arguments: StoreBackend.allCases)
+    func everyErrorMatchesItsGoldenFile(_ backend: StoreBackend) async throws {
+        try await TestSession.withStore(backend) { session in
+            var text = ""
+            var json = ""
+            for error in KnotError.catalog {
+                let context = session.context(
+                    input: StandardInput(descriptor: -1), settings: FailingSettings(error: error))
+                let plain = await session.run(["list"], in: context)
+                let structured = await session.run(["list", "--json"], in: context)
+                #expect(plain.status == error.exitStatus && structured.status == error.exitStatus, "\(error.code)")
+                #expect(
+                    plain.output.isEmpty && structured.output.isEmpty, "\(error.code): an error on standard output.")
+                text += "[exit \(plain.status.rawValue)]\n" + plain.errors + "\n"
+                json += structured.errors
+            }
+            for outcome in IncompleteExport.allCases {
+                let issue = outcome.issue
+                let plain = Render(tool: TestSession.tool, json: false).failure(Failure(issue))
+                let structured = Render(tool: TestSession.tool, json: true).failure(Failure(issue))
+                text += "[exit \(issue.exitStatus.rawValue)]\n" + plain + "\n"
+                json += structured
+            }
+            try Golden.check(text, against: Golden.folder.appending(path: "errors/every-error.txt"), on: backend)
+            try Golden.check(json, against: Golden.folder.appending(path: "errors/every-error.jsonl"), on: backend)
         }
-        try Golden.check(text, against: Golden.folder.appending(path: "errors/every-error.txt"))
-        try Golden.check(json, against: Golden.folder.appending(path: "errors/every-error.jsonl"))
     }
 
     @Test func everySentenceIsTheEntryOfDocsErrors() async throws {
@@ -319,6 +330,49 @@ import Testing
             let entry = await session.run(["help", error.code.rawValue])
             #expect(entry.output.hasPrefix("\(error.code)\n\n\(sentence)\n\n"), "\(error.code): the sentence differs.")
             #expect(entry.output.contains("  exit code: \(error.exitStatus.rawValue)\n"))
+        }
+    }
+}
+
+@Suite struct StoreIDsAndRetries {
+    @Test(arguments: StoreBackend.allCases)
+    func mixedIDLookupIncludesSoftDeletedMatches(_ backend: StoreBackend) async throws {
+        try await TestSession.withStore(backend) { session in
+            await session.run(["add", "Synthetic capture"])
+            let note = try #require(try await session.notes.stream(after: nil, limit: 1).notes.first?.note.id)
+            let exact = note.description
+            let suffix = String(exact.suffix(8))
+            #expect(await session.run(["add", "--capture-id", exact, "Synthetic collision"]).status == .done)
+            _ = try await session.notes.delete(.segment(try #require(SegmentID(exact))))
+            let before = try await session.notes.cursor()
+            for command in ["delete", "restore"] {
+                for id in [exact, suffix] {
+                    let result = await session.run([command, id, "--json"])
+                    #expect(result.status == .notFound)
+                    #expect(result.output.isEmpty && result.errors.contains(#""code":"id_ambiguous""#))
+                }
+            }
+            #expect(try await session.notes.cursor() == before)
+        }
+    }
+
+    @Test(arguments: StoreBackend.allCases)
+    func appendRetryUsesTheLedgerEvenAfterTheOriginalNoteIsPurged(_ backend: StoreBackend) async throws {
+        try await TestSession.withStore(backend) { session in
+            await session.run(["add", "Synthetic capture"])
+            let note = try #require(try await session.notes.stream(after: nil, limit: 1).notes.first?.note.id)
+            let id: CaptureID = session.ids.make()
+            let args = ["append", note.description, "--capture-id", id.description, "Synthetic addition"]
+            #expect(await session.run(args).status == .done)
+            _ = try await session.notes.delete(.note(note))
+            session.clock.advance(by: 31 * 86_400)
+            _ = try await session.notes.purge(before: session.clock.now())
+            let before = try await session.notes.cursor()
+            #expect(await session.run(args).status == .done)
+            var conflict = args
+            conflict[conflict.count - 1] = "Different text"
+            #expect(await session.run(conflict).status == .conflict)
+            #expect(try await session.notes.cursor() == before)
         }
     }
 }

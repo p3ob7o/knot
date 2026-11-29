@@ -1,4 +1,6 @@
 import Foundation
+import KnotCore
+import KnotStore
 import KnotTestSupport
 import Testing
 
@@ -16,7 +18,7 @@ import Testing
 
         /// Runs the tool through `/bin/sh`, which closes standard input with `<&-` before it
         /// starts it. The wait rests on the process's end, which the termination handler reports.
-        static func run(_ arguments: [String]) async throws -> ToolRun {
+        static func run(_ arguments: [String], storeRoot: URL? = nil) async throws -> ToolRun {
             let folder = FileManager.default.temporaryDirectory.appending(path: "knot-tool-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: folder) }
@@ -27,8 +29,18 @@ import Testing
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
             process.arguments = ["-c", #"exec "$0" "$@" <&-"#, try url().path] + arguments
-            process.standardOutput = try FileHandle(forWritingTo: out)
-            process.standardError = try FileHandle(forWritingTo: err)
+            let stdout = try FileHandle(forWritingTo: out)
+            let stderr = try FileHandle(forWritingTo: err)
+            defer {
+                try? stdout.close()
+                try? stderr.close()
+            }
+            process.standardOutput = stdout
+            process.standardError = stderr
+            var environment = ProcessInfo.processInfo.environment
+            environment["KNOT_CLI_STORE_ROOT"] = (storeRoot ?? folder).path
+            environment[ProcessSigns.agentVariable] = ProcessSigns.agentValue
+            process.environment = environment
             let status = try await withCheckedThrowingContinuation { (done: CheckedContinuation<Int32, any Error>) in
                 process.terminationHandler = { done.resume(returning: $0.terminationStatus) }
                 do { try process.run() } catch { done.resume(throwing: error) }
@@ -47,9 +59,8 @@ import Testing
         #expect(run.errors.isEmpty)
     }
 
-    /// The built tool answers what it can answer truly, with standard input closed and no
-    /// terminal: the bare command, help and usage errors. Until the real store is wired in, a
-    /// command that needs it fails with what the unfilled ports answer, and never with a result.
+    /// The built tool answers help and usage with standard input closed and no terminal.
+    /// An isolated fixture starts with command-line access off.
     @Test func theBuiltToolAnswersWithNoTerminalAndStandardInputClosed() async throws {
         let lines: [[String]] = [
             [], ["help", "add"], ["help", "usage_missing_text"], ["frobnicate"], ["list", "--limit", "0"],
@@ -72,5 +83,81 @@ import Testing
         } else {
             #expect(try String(contentsOf: golden, encoding: .utf8) == transcript)
         }
+    }
+
+    private final class ToolStore {
+        let root: URL
+        let database: StoreDatabase
+        private let suite: String
+
+        init(migrations: [StoreSchema.Migration] = StoreSchema.migrations) throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "knot-cli-fixture-\(UUID())")
+            let suite = root.appending(path: "cli-settings", directoryHint: .notDirectory).path
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            do {
+                database = try StoreDatabase.open(locations: .testing(root: root), role: .app, migrations: migrations)
+            } catch {
+                try? FileManager.default.removeItem(at: root)
+                throw error
+            }
+            self.root = root
+            self.suite = suite
+        }
+
+        func turnOnAccess() throws {
+            let defaults = try #require(UserDefaults(suiteName: suite))
+            defaults.set(true, forKey: SettingKey.commandLineAccess.rawValue)
+            #expect(defaults.synchronize())
+        }
+
+        deinit {
+            try? database.close()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    @Test func aRealToolWriteIsVisibleInTheAlreadyOpenStore() async throws {
+        let fixture = try ToolStore()
+        let notes = NoteRepository(database: fixture.database)
+        let denied = try await Tool.run(["add", "Synthetic capture", "--json"], storeRoot: fixture.root)
+        #expect(denied.status == 4 && denied.output.isEmpty)
+        #expect(try await notes.stream(after: nil, limit: 1).notes.isEmpty)
+
+        try fixture.turnOnAccess()
+        let status = try await Tool.run(["status", "--json"], storeRoot: fixture.root)
+        #expect(status.status == 0, "\(status.errors)")
+        #expect(status.output.contains(fixture.database.deviceID.description))
+        #expect(status.output.contains("\"schema_version\": \(StoreSchema.currentVersion)"))
+        let closed = try await Tool.run(["add", "-", "--json"], storeRoot: fixture.root)
+        #expect(closed.status == 2 && closed.output.isEmpty)
+        #expect(closed.errors.contains(#""code":"usage_missing_text""#))
+
+        let added = try await Tool.run(["add", "Synthetic capture", "--json"], storeRoot: fixture.root)
+        #expect(added.status == 0, "\(added.errors)")
+        let stored = try #require(try await notes.stream(after: nil, limit: 1).notes.first)
+        #expect(stored.segments.first?.text == "Synthetic capture")
+        #expect(stored.segments.first?.origin == .cli)
+        let shown = try await Tool.run(["show", stored.note.id.description, "--json"], storeRoot: fixture.root)
+        #expect(shown.status == 0, "\(shown.errors)")
+        #expect(shown.output.contains("Synthetic capture"))
+    }
+
+    @Test(arguments: [false, true])
+    func theToolRefusesOtherSchemaVersionsWithoutChangingTheDatabase(newer: Bool) async throws {
+        let latest = StoreSchema.migrations
+        let migrations =
+            newer
+            ? latest + [StoreSchema.Migration(version: StoreSchema.currentVersion + 1) { _ in }]
+            : Array(latest.dropLast())
+        let fixture = try ToolStore(migrations: migrations)
+        try fixture.turnOnAccess()
+        try fixture.database.close()
+        let database = StoreLocations.testing(root: fixture.root).database
+        let before = try Data(contentsOf: database)
+        let run = try await Tool.run(["status", "--json"], storeRoot: fixture.root)
+        #expect(run.status == 7 && run.output.isEmpty)
+        let code = newer ? "store_newer_than_build" : "store_older_than_tool"
+        #expect(run.errors.contains("\"code\":\"\(code)\""), "\(run.errors)")
+        #expect(try Data(contentsOf: database) == before)
     }
 #endif

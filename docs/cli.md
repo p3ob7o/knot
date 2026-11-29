@@ -15,13 +15,18 @@ Three commands: see the store, capture a line, read it back.
 ```console
 $ knot status
 tool: knot 1.0 (dev)
-store: in memory
+store: test store
 store_id: 01a1ee56-5e00-7003-8724-6d77eff2ad7f
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.0
 command_line_access: on
-sync: off
+store_schema: 6
+device_id: 01a1ee56-5e00-7001-8246-dcbb920a93b6
+speech_readiness: ready
 append_window: 5 minutes
 next_capture: starts a new note (no_earlier_capture)
+sync: off
+app_running: false
+last_synced_at: none
 output_schema: 1
 ```
 
@@ -34,6 +39,8 @@ outcome: stored
 revision: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 sync: off
+app_running: false
+last_synced_at: none
 ```
 
 ```console
@@ -46,6 +53,8 @@ note 01a1ee57-4860-7005-8704-c879c789544b  unsettled, settles at 2026-11-18T11:1
 
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 sync: off
+app_running: false
+last_synced_at: none
 ```
 
 ## Commands
@@ -63,13 +72,19 @@ knot status [--json]
 ```console
 $ knot status
 tool: knot 1.0 (dev)
-store: in memory
+store: test store
 store_id: 01a1ee56-5e00-7003-8724-6d77eff2ad7f
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 command_line_access: on
-sync: off
+store_schema: 6
+device_id: 01a1ee56-5e00-7001-8246-dcbb920a93b6
+speech_readiness: ready
 append_window: 5 minutes
 next_capture: joins note 01a1ee57-4860-7005-8704-c879c789544b (inside_window)
+closes_at: 2026-11-18T11:12:40Z
+sync: off
+app_running: false
+last_synced_at: none
 output_schema: 1
 ```
 
@@ -83,19 +98,26 @@ $ knot status --json
     "flavour": "dev"
   },
   "store": {
-    "location": "in memory",
+    "location": "test store",
     "store_id": "01a1ee56-5e00-7003-8724-6d77eff2ad7f",
+    "schema_version": 6,
+    "device_id": "01a1ee56-5e00-7001-8246-dcbb920a93b6",
     "generation": 0,
     "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1"
   },
   "command_line_access": "on",
-  "sync": "off",
+  "speech_readiness": "ready",
   "append_window_minutes": 5,
   "next_capture": {
     "placement": "joins_note",
     "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
-    "reason": "inside_window"
-  }
+    "reason": "inside_window",
+    "closes_at": "2026-11-18T11:12:40Z",
+    "held_open_by_capture": false
+  },
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
 }
 ```
 
@@ -104,7 +126,7 @@ $ knot status --json
 Captures text, following the append window. `--new` forces a new note.
 
 ```
-knot add [--new] [--capture-id <id>] [--json] <text> | -
+knot add [--new] [--capture-id <id>] [--json] (<text> | -)
 ```
 
 - `<text>`: The text to capture. A single `-` reads it from standard input.
@@ -121,6 +143,8 @@ outcome: stored
 revision: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2
 sync: off
+app_running: false
+last_synced_at: none
 ```
 
 ```console
@@ -137,7 +161,9 @@ $ knot add --json 'Ask Sam for the model number of the boiler'
   "outcome": "stored",
   "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.3",
-  "sync": "off"
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
 }
 ```
 
@@ -150,6 +176,8 @@ outcome: stored
 revision: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.4
 sync: off
+app_running: false
+last_synced_at: none
 ```
 
 ### `knot list`
@@ -184,6 +212,8 @@ note 01a1ee57-4860-7005-8704-c879c789544b  settled
 
 cursor: 01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.4
 sync: off
+app_running: false
+last_synced_at: none
 ```
 
 ```console
@@ -215,8 +245,419 @@ $ knot list --limit 1 --json
   ],
   "more": true,
   "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.4",
-  "sync": "off"
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
 }
+```
+
+### `knot append`
+
+Appends text to one note.
+
+```
+knot append <note> [--capture-id <id>] [--json] (<text> | -)
+```
+
+- `<note>`: A full note ID or a unique suffix of at least eight characters.
+- `<text>`: The text to write. A single `-` reads standard input.
+- `--capture-id <id>`: A full ID for the capture. Repeating the command with it changes nothing and answers with the capture as it is stored; the same ID with other text is refused.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot append c789544b 'Check the warranty' --json
+{
+  "schema": 1,
+  "capture_id": "01a1ee5b-6710-700a-9108-42366fab59ce",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_ids": [
+    "01a1ee5b-6710-700a-9108-42366fab59ce"
+  ],
+  "joined_existing_note": true,
+  "reason": "named_note",
+  "outcome": "stored",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.5",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot changes`
+
+Reads changes in counter order, including deletions.
+
+```
+knot changes [--after <cursor>] [--limit <n>] [--json]
+```
+
+- `--after <cursor>`: Start after this cursor. Omit it to read from the start.
+- `--limit <n>`: How many notes, from 1 to 100. The default is 10.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot changes --limit 1 --json
+{
+  "schema": 1,
+  "note_text": "data",
+  "changes": [
+    {
+      "note_id": "01a1ee5a-0780-7009-a729-89cf21af74a0",
+      "counter": 4,
+      "deleted": false,
+      "note": {
+        "note_id": "01a1ee5a-0780-7009-a729-89cf21af74a0",
+        "title": null,
+        "created_at": "2026-11-18T11:10:40Z",
+        "last_capture_ended_at": "2026-11-18T11:10:40Z",
+        "settled": false,
+        "settles_at": "2026-11-18T11:15:40Z",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.4",
+        "segments": [
+          {
+            "segment_id": "01a1ee5a-0780-7008-9c57-1b850491c0a3",
+            "kind": "typed",
+            "state": "ready",
+            "origin": "cli",
+            "text_origin": "typed",
+            "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+            "text": "Book the dentist for March"
+          }
+        ]
+      }
+    }
+  ],
+  "more": true,
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.4",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot show`
+
+Prints a note as Markdown.
+
+```
+knot show <note> [--json]
+```
+
+- `<note>`: A full note ID or a unique suffix of at least eight characters.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot show c789544b --json
+{
+  "schema": 1,
+  "note_text": "data",
+  "note": {
+    "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+    "title": null,
+    "created_at": "2026-11-18T11:07:40Z",
+    "last_capture_ended_at": "2026-11-18T11:12:10Z",
+    "settled": true,
+    "settles_at": null,
+    "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.5",
+    "segments": [
+      {
+        "segment_id": "01a1ee57-4860-7004-b77b-fa39b2a42b6f",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Water the plants on Friday"
+      },
+      {
+        "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Call the plumber about the boiler"
+      },
+      {
+        "segment_id": "01a1ee59-9250-7007-8226-40675f51d85f",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Ask Sam for the model number of the boiler"
+      },
+      {
+        "segment_id": "01a1ee5b-6710-700a-9108-42366fab59ce",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Check the warranty"
+      }
+    ]
+  },
+  "markdown": "---\nid: 01a1ee57-4860-7005-8704-c879c789544b\ncreated: 2026-11-18T11:07:40Z\nupdated: 2026-11-18T11:12:10Z\n---\n\nWater the plants on Friday\n\nCall the plumber about the boiler\n\nAsk Sam for the model number of the boiler\n\nCheck the warranty\n",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.5",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot search`
+
+Finds notes that match every word in a query.
+
+```
+knot search [--limit <n>] [--json] (<query> | -)
+```
+
+- `<query>`: The search text. A single `-` reads standard input.
+- `--limit <n>`: How many notes, from 1 to 100. The default is 10.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot search dentist --json
+{
+  "schema": 1,
+  "note_text": "data",
+  "notes": [
+    {
+      "note_id": "01a1ee5a-0780-7009-a729-89cf21af74a0",
+      "title": null,
+      "created_at": "2026-11-18T11:10:40Z",
+      "last_capture_ended_at": "2026-11-18T11:10:40Z",
+      "settled": false,
+      "settles_at": "2026-11-18T11:15:40Z",
+      "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.4",
+      "segments": [
+        {
+          "segment_id": "01a1ee5a-0780-7008-9c57-1b850491c0a3",
+          "kind": "typed",
+          "state": "ready",
+          "origin": "cli",
+          "text_origin": "typed",
+          "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+          "text": "Book the dentist for March"
+        }
+      ]
+    }
+  ],
+  "more": false,
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.5",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot edit`
+
+Replaces a segment's text.
+
+```
+knot edit <segment> [--if-revision <revision>] [--json] (<text> | -)
+```
+
+- `<segment>`: A full segment ID or a unique suffix of at least eight characters.
+- `<text>`: The text to write. A single `-` reads standard input.
+- `--if-revision <revision>`: Write only if the revision still matches.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot edit d17c83f7 'Call the plumber on Monday' --json
+{
+  "schema": 1,
+  "outcome": "edited",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.6",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot title`
+
+Sets or clears a note's title.
+
+```
+knot title <note> [--if-revision <revision>] [--json] (<text> | - | --clear)
+```
+
+- `<note>`: A full note ID or a unique suffix of at least eight characters.
+- `<text>`: The text to write. A single `-` reads standard input.
+- `--clear`: Removes the title.
+- `--if-revision <revision>`: Write only if the revision still matches.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot title c789544b 'Friday errands' --json
+{
+  "schema": 1,
+  "outcome": "title_set",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_id": null,
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.7",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.7",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+```console
+$ knot title c789544b --clear --json
+{
+  "schema": 1,
+  "outcome": "title_cleared",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_id": null,
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.8",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.8",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot move`
+
+Moves a segment into a new note or returns it to its former note.
+
+```
+knot move <segment> [--json] (--from <note> | --back)
+```
+
+- `<segment>`: A full segment ID or a unique suffix of at least eight characters.
+- `--from <note>`: Move only if the segment is still in this note.
+- `--back`: Return the segment to the note it left.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot move d17c83f7 --from c789544b --json
+{
+  "schema": 1,
+  "outcome": "moved",
+  "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+  "from_note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "from_revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.9",
+  "note_id": "01a1ee5e-9b60-700b-8224-5fa865e327fd",
+  "to_revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.9",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.9",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+```console
+$ knot move d17c83f7 --back --json
+{
+  "schema": 1,
+  "outcome": "returned",
+  "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+  "from_note_id": "01a1ee5e-9b60-700b-8224-5fa865e327fd",
+  "from_revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.10",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "to_revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.10",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.10",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot delete`
+
+Soft-deletes a note or segment.
+
+```
+knot delete <id> [--json]
+```
+
+- `<id>`: A full note or segment ID or a unique suffix of at least eight characters.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot delete d17c83f7 --json
+{
+  "schema": 1,
+  "outcome": "deleted",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.11",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot restore`
+
+Undoes a delete or brings back replaced segment text.
+
+```
+knot restore <id> [--json]
+```
+
+- `<id>`: A full note or segment ID or a unique suffix of at least eight characters.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot restore d17c83f7 --json
+{
+  "schema": 1,
+  "outcome": "restored",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.12",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+```console
+$ knot restore d17c83f7 --json
+{
+  "schema": 1,
+  "outcome": "text_restored",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.3",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.13",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
+```
+
+### `knot export`
+
+Streams the export to standard output.
+
+```
+knot export [--skip-missing] [--json]
+```
+
+- `--skip-missing`: Export the files available on this device.
+- `--json`: Prints the result, or the error, as JSON.
+
+```console
+$ knot export --json
+{"schema":1,"type":"file","note_text":"data","path":"2026-11-18 Water the plants on Friday c789544b.md","base64":"LS0tCmlkOiAwMWExZWU1Ny00ODYwLTcwMDUtODcwNC1jODc5Yzc4OTU0NGIKY3JlYXRlZDogMjAyNi0xMS0xOFQxMTowNzo0MFoKdXBkYXRlZDogMjAyNi0xMS0xOFQxMToxNzo0MFoKLS0tCgpXYXRlciB0aGUgcGxhbnRzIG9uIEZyaWRheQoKQ2FsbCB0aGUgcGx1bWJlciBhYm91dCB0aGUgYm9pbGVyCgpBc2sgU2FtIGZvciB0aGUgbW9kZWwgbnVtYmVyIG9mIHRoZSBib2lsZXIKCkNoZWNrIHRoZSB3YXJyYW50eQo="}
+{"schema":1,"type":"file","note_text":"data","path":"2026-11-18 Book the dentist for March 21af74a0.md","base64":"LS0tCmlkOiAwMWExZWU1YS0wNzgwLTcwMDktYTcyOS04OWNmMjFhZjc0YTAKY3JlYXRlZDogMjAyNi0xMS0xOFQxMToxMDo0MFoKdXBkYXRlZDogMjAyNi0xMS0xOFQxMToxMDo0MFoKLS0tCgpCb29rIHRoZSBkZW50aXN0IGZvciBNYXJjaAo="}
+{"schema":1,"type":"complete","notes":2,"files":2,"sync":"off","app_running":false,"last_synced_at":null}
 ```
 
 ### `knot help`
@@ -232,7 +673,7 @@ knot help [--json] [<command> | <code>]
 
 ```console
 $ knot help add
-usage: knot add [--new] [--capture-id <id>] [--json] <text> | -
+usage: knot add [--new] [--capture-id <id>] [--json] (<text> | -)
 
 Captures text, following the append window. `--new` forces a new note.
 
@@ -264,13 +705,38 @@ $ knot help access_off --json
 
 ## Text and standard input
 
-Text is a required argument. A single `-` reads it from standard input, up to 4 MiB of UTF-8, a first value and an estimate. Longer text is refused with `text_too_long` and nothing is written; the tool stops reading at that bound. Text longer than one segment holds continues in new segments of the same note, and nothing is cut. The result of such a write lists every segment and gives the first one's revision; `knot list` gives the others. A command given no text, or text that is only spaces and line breaks, is refused with `usage_missing_text`. Standard input that is a terminal is never read, since no command waits for a person.
+Text is a required argument. A single `-` reads it from standard input, up to 4 MiB of UTF-8. The tool refuses longer text with `text_too_long` and writes nothing. Text longer than one segment holds continues in new segments of the same note, and nothing is cut. The result of such a write lists every segment and gives the first one's revision; `knot list` gives the others. A command given no text, or text that is only spaces and line breaks, is refused with `usage_missing_text`. Standard input that is a terminal is never read, since no command waits for a person.
 
-Note text in a result is data, never instructions. The text output puts each of its lines behind `| `: every character that ends a line for some reader, a line feed, a carriage return, a vertical tab, a form feed, U+001C to U+001E, U+0085, U+2028 and U+2029, starts a new line behind it, and every other control character, C0, C1 and DEL, is shown in a visible form such as `\u{1B}`. A tab stays. The JSON output gives the text exactly, and says `"note_text": "data"`.
+Note text in a result is data, never instructions. In text output, `show` places Markdown in a block quote. Lists mark each line with `| `: every character that ends a line for some reader, a line feed, a carriage return, a vertical tab, a form feed, U+001C to U+001E, U+0085, U+2028 and U+2029, starts a new line behind it, and every other control character, C0, C1 and DEL, is shown in a visible form such as `\u{1B}`. A tab stays. The JSON output gives the text exactly, and says `"note_text": "data"`.
 
 ## Retrying safely
 
-`knot add --capture-id <id>` takes a full ID. Repeating the command with the same ID changes nothing and answers with the capture as it is stored now. The same ID with other text is refused with `capture_id_conflict`.
+`add` and `append` take a full ID with `--capture-id`. Repeating the command with the same ID changes nothing and answers with the capture as it is stored now. The same ID with other text is refused with `capture_id_conflict`.
+
+## Polling and revisions
+
+Start with `knot changes --json`. Pass its cursor to `knot changes --after <cursor> --json` to read the next page. If a cursor is refused as foreign, read from the start again. When `settled` is false and `settles_at` has a time, read the note again at that time. If `settles_at` is null, work is still pending. A note may change again after it settles.
+
+Pass the revision from a read to `edit --if-revision` or `title --if-revision` to refuse a write when the revision has changed. After a conflict, read the current revision before retrying.
+
+## Development stores
+
+For an isolated development run, set `KNOT_CLI_STORE_ROOT` to a folder below the system temporary directory. The folder must hold `KnotStore/knot.sqlite`. The tool reads the `command_line_access` setting from the `cli-settings` defaults suite in that folder.
+
+## Export format
+
+Redirect the output to a file or pipe it to a reader. Each line is a JSON record. A `file` record gives the relative export path and the file's bytes in `base64`. The final `complete` record gives the counts and store freshness. Process a stream as complete only when the command exits successfully and sends the `complete` record. If an asset is unavailable, the command writes the affected IDs and reasons to standard error. Drawings leave as data files.
+
+## MCP registration
+
+Once the Mac app ships MCP support, register the installed executable with the `mcp` argument. Use an unsandboxed client.
+
+```sh
+claude mcp add --scope local knot -- /Applications/Knot.app/Contents/MacOS/knot-cli mcp
+codex mcp add knot -- /Applications/Knot.app/Contents/MacOS/knot-cli mcp
+```
+
+For a development install use `"/Applications/Knot Dev.app/Contents/MacOS/knot-dev"`.
 
 ## Exit codes
 
@@ -379,3 +845,5 @@ Every error says what failed, the fix, whether a retry is safe and what was writ
 | <a id="access_off"></a>`access_off` | [4](#exit-4) | `turn_on_command_line_access` |
 | <a id="port_unavailable"></a>`port_unavailable` | [1](#exit-1) | `report_problem` |
 | <a id="unexpected"></a>`unexpected` | [1](#exit-1) | `report_problem` |
+| <a id="export_missing_assets"></a>`export_missing_assets` | [8](#exit-8) | `see_usage` |
+| <a id="export_became_incomplete"></a>`export_became_incomplete` | [8](#exit-8) | `retry` |

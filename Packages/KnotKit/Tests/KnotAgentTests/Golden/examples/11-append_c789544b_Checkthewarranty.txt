@@ -1,0 +1,17 @@
+$ knot append c789544b 'Check the warranty' --json
+{
+  "schema": 1,
+  "capture_id": "01a1ee5b-6710-700a-9108-42366fab59ce",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "segment_ids": [
+    "01a1ee5b-6710-700a-9108-42366fab59ce"
+  ],
+  "joined_existing_note": true,
+  "reason": "named_note",
+  "outcome": "stored",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.5",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
