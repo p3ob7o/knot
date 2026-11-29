@@ -192,6 +192,49 @@ struct EngineCoordinatorTests {
         #expect(accounts.withLock { $0 } == [.accountChanged])
     }
 
+    @Test func partialLimitIgnoresCascadeAndReachesUnrequestedStreamChanges() async throws {
+        let partial = CKError(
+            .partialFailure,
+            userInfo: [
+                CKPartialErrorsByItemIDKey: ["limit": CKError(.limitExceeded), "cascade": CKError(.batchRequestFailed)]
+            ])
+        let failure = CloudFailure.translate(partial)
+        #expect(failure.code == KnotError.syncLimitExceeded.code)
+        let first = WireAddress(.note, UUID().uuidString)
+        let second = WireAddress(.note, UUID().uuidString)
+        let coordinator = makeCoordinator()
+        try await coordinator.startSend([.delete(first, systemFields: nil), .delete(second, systemFields: nil)])
+        await coordinator.beganSend(scheduled: false)
+        _ = await coordinator.nextBatch(scope: .recordIDs([first.cloudID]), scheduled: false)
+        await coordinator.receivedSendResults([
+            first.cloudID: .rejected(CloudFailure.translate(CKError(.batchRequestFailed)))
+        ])
+        let results = try await coordinator.endSend(operationError: failure)
+        guard case .rejected(let reported) = results[second] else {
+            Issue.record("Missing failure for the unrequested record")
+            return
+        }
+        #expect(reported.code == failure.code)
+        if case .rejected(let cascade) = results[first] {
+            #expect(cascade.code == failure.code)
+        } else {
+            Issue.record("Missing failure for the cascaded record")
+        }
+    }
+
+    @Test func onlySyncedSettingEditsWakeAnAlreadyEnabledEngine() {
+        var before = KnotCore.Settings.defaults
+        before.syncEnabled = true
+        var next = before
+        next.cleanupEnabled.toggle()
+        #expect(LiveSyncEngine.syncedSettingsChanged(before, next))
+        next = before
+        next.englishVariant = .locale("en_GB")
+        if next.englishVariant == before.englishVariant { next.englishVariant = .followRegion }
+        #expect(LiveSyncEngine.syncedSettingsChanged(before, next))
+        #expect(!LiveSyncEngine.syncedSettingsChanged(before, before))
+    }
+
     @Test func aSeparateSQLiteWriterReachesTheNextQueueReadAndClearsAfterAcknowledgement() async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }

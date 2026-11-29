@@ -42,6 +42,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     private var transfers: [UUID: Transfer] = [:]
     private var fetchingAssets: Set<AssetID> = []
     private var requested = false
+    private var lastSettings: Settings?
     private var lastSwitch: Bool?
     private var closed = false
 
@@ -75,7 +76,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         let storeChanges = notes.changeSignals()
         settingsWatch = Task { [weak self] in
             for await value in settingsChanges {
-                await self?.settingChanged(value.syncEnabled)
+                await self?.settingChanged(value)
             }
         }
         changeWatch = Task { [weak self] in
@@ -88,10 +89,22 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         }
     }
 
-    private func settingChanged(_ enabled: Bool?) async {
-        guard !closed, enabled != lastSwitch else { return }
-        lastSwitch = enabled
-        if enabled == false { await stopRun() } else { await start() }
+    static func syncedSettingsChanged(_ previous: Settings, _ current: Settings) -> Bool {
+        previous.cleanupEnabled != current.cleanupEnabled || previous.appendWindow != current.appendWindow
+            || previous.englishVariant != current.englishVariant
+    }
+
+    private func settingChanged(_ value: Settings) async {
+        guard !closed else { return }
+        let previous = lastSettings
+        lastSettings = value
+        let enabled = value.syncEnabled
+        if enabled != lastSwitch {
+            lastSwitch = enabled
+            if enabled == false { await stopRun() } else { await start() }
+        } else if enabled != false, let previous, Self.syncedSettingsChanged(previous, value) {
+            wake()
+        }
     }
 
     func start() async {
@@ -265,6 +278,11 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             authorize: { () throws(KnotError) in
                 try await source.authorize()
                 try await run.core.checkFence(generation)
+            },
+            prepareMissing: { (value) throws(KnotError) in
+                // The file is absent. A stale local flag must not protect a
+                // subsequent uncommitted placement from cancellation cleanup.
+                try await run.repository.markAttachmentMissing(value, generation: generation)
             },
             discard: { value in try? await run.repository.discardUnpublishedAttachment(value) },
             record: { (value) throws(KnotError) in

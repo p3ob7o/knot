@@ -35,7 +35,7 @@ extension SyncRepository {
         generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
         let settingsPublication = Mutex<(settings: StoreSettings.Synced, order: Int)?>(nil)
-        let changed = try await write { tx, control in
+        let result: (Set<SyncRecordKey>, [Asset]) = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.fetchID == fetch.uuidString, control.question == nil,
                 let zone = try control.activeZone(), let partition = control.partition
@@ -68,13 +68,14 @@ extension SyncRepository {
                         settingsPublication.withLock { $0 = (synced, order) }
                     }
                 }
-                return try merge.finish()
+                return (try merge.finish(), merge.retiredAttachments)
             }
         }
         if let publication = settingsPublication.withLock({ $0 }) {
             notes.database.syncSettings.publish(publication.settings, order: publication.order)
         }
-        return changed
+        await removeRetiredAttachments(result.1)
+        return result.0
     }
 
     /// A CloudKit hard deletion has no timestamp. The completed inventory supplies
@@ -118,12 +119,12 @@ extension SyncRepository {
         _ fetch: UUID, everyZoneSucceeded: Bool, largeDeleteShare: Double = 0.1,
         opaqueInventoryZones: Set<String> = [], generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
-        try await write { tx, control in
+        let result: (Set<SyncRecordKey>, [Asset]) = try await write { tx, control in
             _ = try control.checked(generation)
             guard control.fetchID == fetch.uuidString, control.question == nil,
                 let zone = try control.activeZone(), let partition = control.partition
             else { throw KnotError.cancelled }
-            guard everyZoneSucceeded else { return [] }
+            guard everyZoneSucceeded else { return ([], []) }
             guard (0...1).contains(largeDeleteShare) else { throw KnotError.unexpected }
             return try tx.store.syncTriggers.duringApply {
                 var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
@@ -143,7 +144,7 @@ extension SyncRepository {
                                 """, arguments: partition)
                     }
                     try control.setQuestion(.largeDelete(notes: counts.deleted, ofTotal: counts.total))
-                    return []
+                    return ([], [])
                 }
 
                 try merge.applyHeldDeletions()
@@ -158,9 +159,22 @@ extension SyncRepository {
                             inventory_zone_identity = CASE WHEN ? THEN zone_identity END
                             WHERE account_digest = ? AND environment = ?;
                         """, arguments: [!requiresInventory, tx.now().stored, requiresInventory] + partition)
-                return try merge.finish()
+                return (try merge.finish(), merge.retiredAttachments)
             }
         }
+        await removeRetiredAttachments(result.1)
+        return result.0
+    }
+
+    private func removeRetiredAttachments(_ assets: [Asset]) async {
+        guard !assets.isEmpty else { return }
+        let database = notes.database
+        let repository = AssetRepository(locations: database.locations, database: database)
+        // The database transaction already retired the IDs. Even if this fetch is
+        // cancelled after committing, finish removing the now-unreferenced files.
+        await Task.detached {
+            for asset in assets { try? await repository.remove(asset.id, kind: asset.kind) }
+        }.value
     }
 }
 
@@ -171,6 +185,7 @@ struct SyncMerge {
     var queued: Set<SyncRecordKey> = []
     var touched: Set<NoteID> = []
     var settingsChanged = false
+    var retiredAttachments: [Asset] = []
 
     var db: Database { tx.db }
 

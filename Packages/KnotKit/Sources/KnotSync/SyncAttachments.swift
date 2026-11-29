@@ -16,6 +16,7 @@ struct SyncingAssetFetcher: AssetFetcher {
     let local: any AssetFetcher
     let source: any AttachmentSource
     var authorize: @Sendable () async throws(KnotError) -> Void = {}
+    var prepareMissing: @Sendable (Asset) async throws(KnotError) -> Void = { _ in }
     var discard: (@Sendable (Asset) async -> Void)? = nil
     let record: @Sendable (Asset) async throws(KnotError) -> Asset
 
@@ -31,6 +32,7 @@ struct SyncingAssetFetcher: AssetFetcher {
             else { throw .checksumMismatch }
             progress(0)
             guard !Task.isCancelled else { throw .cancelled }
+            try await prepareMissing(asset)
             let file = try await source.download(metadata) { url throws(KnotError) in
                 // Check before moving an immutable file under its permanent ID.
                 try Self.verifyStagedFile(url, against: metadata)

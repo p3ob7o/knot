@@ -53,6 +53,7 @@ actor EngineCoordinator {
 
     func invalidate() {
         valid = false
+        checkpoint = nil
         fetch = nil
         send = nil
     }
@@ -230,7 +231,15 @@ actor EngineCoordinator {
         if let operationError, send.results.isEmpty { throw operationError }
         guard send.finished || operationError != nil else { throw .syncFinal }
         var results = send.results
-        for address in send.offered where results[address] == nil {
+        if let operationError, operationError.code == KnotError.syncLimitExceeded.code {
+            for (address, result) in send.results {
+                if case .rejected(let error) = result, error.context.engineCode == CKError.batchRequestFailed.rawValue {
+                    results[address] = .rejected(operationError)
+                }
+            }
+        }
+        let candidates = operationError == nil ? send.offered : send.offered + send.changes.map(\.address)
+        for address in candidates where address.zone == .stream && results[address] == nil {
             results[address] = .rejected(operationError ?? .syncFinal)
         }
         return results

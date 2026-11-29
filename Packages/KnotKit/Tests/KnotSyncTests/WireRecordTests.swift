@@ -187,10 +187,21 @@ import Testing
         record["futureAsset"] = CKAsset(fileURL: URL(filePath: "/synthetic-staging-never-opened"))
         let mapped = try WireRecord(cloud: record)
         #expect(mapped.fields == wire.fields)
-        let saved = try mapped.cloudRecord()
+        record["futureEmptyList"] = NSArray()
+        var rebuilt = try WireRecord(cloud: record)
+        let saved = try rebuilt.cloudRecord()
+        #expect((saved["futureEmptyList"] as? NSArray)?.count == 0)
         #expect(saved.encryptedValues["title"] as? String == "Synthetic title")
         #expect(!saved.changedKeys().contains("futureAsset"))
         #expect(saved["futureData"] as? Data == Data([1, 2]))
+
+        // A replacement zone gets a fresh record without the old system fields.
+        // An unknown file cannot be reconstructed from its temporary CloudKit URL.
+        rebuilt.systemFields = nil
+        let replacement = try rebuilt.cloudRecord()
+        #expect(replacement["futureAsset"] == nil)
+        #expect((replacement["futureEmptyList"] as? NSArray)?.count == 0)
+        #expect(replacement["futureData"] as? Data == Data([1, 2]))
     }
 
     @Test func metadataAndExactDurationRoundTrip() async throws {

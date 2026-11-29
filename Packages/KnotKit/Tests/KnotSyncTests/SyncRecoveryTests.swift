@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 import KnotCore
 import KnotFakes
@@ -566,6 +567,33 @@ import Testing
         #expect(try await replica.store.sync.diagnostics().pending == 0)
     }
 
+    @Test func rebuildingADeletedZoneRecreatesKnownFieldsOfOpaqueCloudRecords() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let destination = ReplicaSimulation.development
+        let address = WireAddress(zone: .stream, kind: "Future", name: "opaque-with-file")
+        let staged = sim.root.appending(path: "opaque-staging")
+        try Data([1, 2, 3]).write(to: staged)
+        let cloud = CKRecord(recordType: address.kind, recordID: address.cloudID)
+        cloud["futureAsset"] = CKAsset(fileURL: staged)
+        cloud["futureEmptyList"] = NSArray()
+        cloud["futureData"] = Data([7])
+        await sim.cloud.insert(try WireRecord(cloud: cloud), in: destination)
+        try await replica.sync()
+        await sim.cloud.removeStream(destination, reason: .deleted)
+        _ = await sim.cloud.create(destination)
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.zoneRemoved(.deleted)))
+        await replica.core.answer(.zoneRemoved(.deleted), .upload)
+        try await replica.sync()
+        let sent = try #require(await sim.cloud.records(in: destination)[address]?.record)
+        #expect(sent.fields["futureData"] == .data(Data([7])))
+        #expect(sent.fields["futureEmptyList"] != nil)
+        // Archive values are rebuilt without portable handles to unknown file fields.
+        #expect(sent.fields["futureAsset"] == nil)
+    }
+
     @Test func oversizedOpaqueRecordDoesNotBlockItsSibling() async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
@@ -594,6 +622,7 @@ import Testing
         #expect(records[legal.address]?.record.fields == legal.fields)
         #expect(await replica.status() == .paused(.recordTooLarge(count: 1)))
         #expect(try await replica.store.sync.diagnostics().pending == 1)
+        #expect(try await replica.store.sync.sendableWorkCount() == 0)
         let after = await replica.transport.operations().count
         try await replica.sync()
         #expect(Array(await replica.transport.operations().dropFirst(after)) == [.fetch(inventory: false)])

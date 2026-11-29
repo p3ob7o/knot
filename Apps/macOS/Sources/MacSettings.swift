@@ -80,7 +80,7 @@ struct MacSettings: View {
             case .hotkey:
                 HotkeyPicker(recording: shell.recording)
             case .exportAll:
-                MacNotesExport(environment: shell.environment)
+                MacNotesExport(environment: shell.environment, attachmentMetadata: shell.composition.attachmentMetadata)
             case .recentlyDeleted:
                 MacRecentlyDeleted(model: shell.recentlyDeleted)
             case .about:

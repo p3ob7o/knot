@@ -85,7 +85,15 @@ final class NotesExport {
     private(set) var report: ExportReport?
     private(set) var missingFiles: [ExportResultRows.MissingFile] = []
 
-    init(environment: AppEnvironment) { self.environment = environment }
+    private let attachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)?
+
+    init(
+        environment: AppEnvironment,
+        attachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)? = nil
+    ) {
+        self.environment = environment
+        self.attachmentMetadata = attachmentMetadata
+    }
 
     func export(to parent: URL, timeZone: TimeZone) async {
         guard !isExporting else { return }
@@ -143,9 +151,10 @@ final class NotesExport {
             for record in page.notes {
                 for segment in record.liveSegments {
                     try Task.checkCancellation()
-                    guard let id = segment.assetID, let asset = try await environment.notes.asset(id),
-                        asset.availability != .local
-                    else { continue }
+                    guard let id = segment.assetID else { continue }
+                    let asset = try await ExportAttachmentLookup.resolve(
+                        id, notes: environment.notes, metadata: attachmentMetadata)
+                    guard let asset, asset.availability != .local else { continue }
                     // A failed fetch is listed in KnotExport's report.
                     _ = try? await environment.fetcher.fetch(asset) { _ in }
                 }

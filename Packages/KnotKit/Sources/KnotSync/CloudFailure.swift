@@ -8,10 +8,11 @@ enum CloudFailure {
         if error is CancellationError { return .cancelled }
         guard let error = error as? CKError else { return .syncFinal }
         if error.code == .partialFailure, let items = error.partialErrorsByItemID {
-            let failures = items.values.map { translate($0, now: now) }
+            let causes = items.values.filter { ($0 as? CKError)?.code != .batchRequestFailed }
+            let failures = (causes.isEmpty ? Array(items.values) : causes).map { translate($0, now: now) }
             let priority: [KnotError] = [
                 .syncZoneMissing, .syncQuotaExceeded, .cancelled, .syncTransient,
-                .syncServerRecordChanged, .syncUnknownItem, .syncFinal, .syncLimitExceeded,
+                .syncServerRecordChanged, .syncUnknownItem, .syncLimitExceeded, .syncFinal,
             ]
             for condition in priority {
                 if let failure = failures.filter({ $0.code == condition.code }).max(by: {

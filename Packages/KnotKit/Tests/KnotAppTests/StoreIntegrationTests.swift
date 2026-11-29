@@ -10,6 +10,28 @@ import Testing
 @testable import KnotApp
 
 @Suite struct StoreIntegrationTests {
+    @Test func exportLooksUpUnopenedAttachmentMetadataAndToleratesOffline() async throws {
+        let id = AssetID(uuid: UUID())
+        let asset = Asset(
+            id: id, segmentID: SegmentID(uuid: UUID()), kind: .audio, byteCount: 4,
+            sha256: String(repeating: "a", count: 64), availability: .remote)
+        let clock = FakeClock()
+        let ids = SeededIDGenerator(seed: 1, clock: clock)
+        let notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: ids.make())
+        let found = try await ExportAttachmentLookup.resolve(
+            id, notes: notes,
+            metadata: { requested in
+                requested == id ? asset : nil
+            })
+        #expect(found == asset)
+        let offline = try await ExportAttachmentLookup.resolve(
+            id, notes: notes,
+            metadata: { (_) throws(KnotError) in
+                throw .syncTransient
+            })
+        #expect(offline == nil)
+    }
+
     @Test func appGroupSettingsKeepLaunchStateLocal() throws {
         let fixture = Fixture()
         let group = fixture.suite

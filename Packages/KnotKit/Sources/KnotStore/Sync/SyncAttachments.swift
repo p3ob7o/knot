@@ -36,7 +36,9 @@ extension SyncRepository {
     public func markAttachmentMissing(_ asset: Asset, generation: SyncGeneration) async throws(KnotError) {
         try await write { tx, control in
             _ = try control.attachmentZone(generation)
-            guard var current = try tx.asset(asset.id), current == asset else { return }
+            guard var current = try tx.asset(asset.id), current.availability == .local,
+                current.segmentID == asset.segmentID, current.kind == asset.kind, current.sha256 == asset.sha256
+            else { return }
             current.availability = .remote
             try tx.put(current)
         }

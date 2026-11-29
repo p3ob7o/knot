@@ -475,7 +475,9 @@ struct SettingsScreen: View {
             .navigationDestination(item: $detail) { row in
                 switch row {
                 case .about: AboutScreen(actions: AboutActions(live: app.live))
-                case .exportAll: ExportScreen(model: NotesExport(environment: app.environment))
+                case .exportAll:
+                    ExportScreen(
+                        model: NotesExport(environment: app.environment, attachmentMetadata: app.attachmentMetadata))
                 default: EmptyView()
                 }
             }

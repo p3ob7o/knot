@@ -101,6 +101,23 @@ extension SyncRepository {
         }
     }
 
+    public func isolateOversizeOpaque(
+        _ record: SyncOpaqueRecord, generation: SyncGeneration
+    ) async throws(KnotError) {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard let zone = try control.activeZone(), let version = record.pendingVersion else { return }
+            try tx.db.execute(
+                sql: """
+                    INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id, oversize_version)
+                    SELECT ?, ?, ?, 'opaque', ?, ?
+                    WHERE EXISTS (SELECT 1 FROM change_log WHERE record_type = 'opaque' AND record_id = ? AND version = ?)
+                    ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
+                    DO UPDATE SET oversize_version = excluded.oversize_version
+                    """, arguments: zone + [record.queueID, version, record.queueID, version])
+        }
+    }
+
     public func acknowledgeOpaqueSave(
         _ record: SyncOpaqueRecord, systemFields: Data, serverDate: Date, send: UUID, generation: SyncGeneration
     ) async throws(KnotError) {

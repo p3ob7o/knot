@@ -223,6 +223,8 @@ struct AttachmentTests {
         try await receiver.sync()
         try await owner.sync()
         #expect(try await owner.notes.segment(asset.segmentID)?.segment.assetID == nil)
+        #expect(try await owner.notes.asset(id) == nil)
+        #expect(try await owner.store.assets.find(id, kind: .audio) == nil)
         #expect(try await owner.store.sync.pendingAttachmentRemovals(generation: ownerGeneration) == [id])
     }
 
@@ -294,6 +296,54 @@ struct AttachmentTests {
         await stop.value
         waiter.continuation.finish()
         progress.continuation.finish()
+    }
+
+    @Test func cancelledReplacementDiscardsBytesEvenWhenTheOldRowSaidLocal() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let capture: CaptureID = replica.ids.make()
+        let id: AssetID = replica.ids.make()
+        let data = Data([8, 1])
+        let file = try await replica.store.assets.place(data, as: id, kind: .audio)
+        let asset = Asset(
+            id: id, segmentID: SegmentID(capture), kind: .audio, byteCount: file.byteCount, sha256: file.sha256)
+        _ = try await replica.notes.record(
+            NewCapture(
+                id: capture, kind: .voice,
+                origin: .init(source: .device(replica.store.database.deviceID), surface: .app),
+                launchID: replica.ids.make(), placement: .newNote, startedAt: replica.clock.now(),
+                endedAt: replica.clock.now(), body: .file(asset, duration: .seconds(1)), revision: 1))
+        try await replica.sync()
+        try FileManager.default.removeItem(at: file.url)
+        #expect(try await replica.notes.asset(id)?.availability == .local)
+        let staged = sim.root.appending(path: "replacement")
+        try data.write(to: staged)
+        let source = AttachmentRecords(
+            read: { (_, keys) throws(KnotError) in
+                let record = try WireRecord(.asset(asset)).cloudRecord()
+                if keys.contains("file") { record["file"] = CKAsset(fileURL: staged) }
+                return record
+            }, authorize: {})
+        let repository = replica.store.sync
+        let generation = try await replica.fence()
+        let fetcher = SyncingAssetFetcher(
+            files: replica.store.assets, local: replica.store.fetcher, source: source,
+            prepareMissing: { (value) throws(KnotError) in
+                try await repository.markAttachmentMissing(value, generation: generation)
+            },
+            discard: { value in try? await repository.discardUnpublishedAttachment(value) },
+            record: { (value) throws(KnotError) in
+                try await repository.recordAttachment(value, generation: generation)
+            })
+        let download = Task { () async throws -> Void in
+            _ = try await fetcher.fetch(asset) { fraction in
+                if fraction == 1 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        await expectSyncError(.cancelled) { try await download.value }
+        #expect(try await replica.store.assets.find(id, kind: .audio) == nil)
+        #expect(try await replica.notes.asset(id)?.availability == .remote)
     }
 
     private func makeAsset(_ bytes: Data) -> Asset {

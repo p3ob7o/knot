@@ -204,6 +204,7 @@ extension SyncCore {
             case .known(let record):
                 try await isolate(record, generation: generation)
             case .opaque(let record):
+                try await repository.isolateOversizeOpaque(record, generation: generation)
                 oversizedOpaque[record.key] = record.pendingVersion
             }
             return

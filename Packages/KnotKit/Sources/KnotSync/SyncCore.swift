@@ -540,7 +540,7 @@ actor SyncCore: SyncEngine {
             } else if let failure, failure.code != KnotError.cancelled.code {
                 updates.publish(.failed(failure.code))
             } else if !oversizedOpaque.isEmpty {
-                updates.publish(.paused(.recordTooLarge(count: oversizedOpaque.count + diagnostics.recordTooLarge)))
+                updates.publish(.paused(.recordTooLarge(count: diagnostics.recordTooLarge)))
             } else if diagnostics.recordTooLarge > 0 {
                 updates.publish(.failed(KnotError.syncLimitExceeded.code))
             } else {

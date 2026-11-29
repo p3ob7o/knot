@@ -476,3 +476,13 @@ extension AppComposition {
         KnotSyncLive.assetMetadataLookup(environment.sync)
     }
 }
+
+public enum ExportAttachmentLookup {
+    public static func resolve(
+        _ id: AssetID, notes: any NoteStore,
+        metadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)?
+    ) async throws(KnotError) -> Asset? {
+        if let local = try await notes.asset(id) { return local }
+        return try? await metadata?(id)
+    }
+}
