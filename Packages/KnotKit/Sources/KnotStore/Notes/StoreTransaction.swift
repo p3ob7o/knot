@@ -20,6 +20,7 @@ final class StoreTransaction {
     /// - Parameter loadsCounter: false for a read that needs no counter, such as a stream
     ///   page, which is then one query.
     init(_ db: Database, store: StoreDatabase, loadsCounter: Bool = true) throws {
+        try store.checkToolTransaction(db)
         self.db = db
         self.store = store
         let counter =

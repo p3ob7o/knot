@@ -1,5 +1,6 @@
 #if os(macOS)
     import AppKit
+    import CoreFoundation
     import Darwin
     import Foundation
     import KnotAgent
@@ -15,12 +16,16 @@
         private let appID: String
         private let flavour: StoreLocations.Flavour
         private let gates: MilestoneGates
+        private let clock = SystemWallClock()
+        private let ids = SystemIDGenerator()
+        private let launchID: LaunchID
 
         init(info: [String: Any], tool: ToolInfo, environment: [String: String]) {
             func value(_ key: String) -> String? {
                 guard let text = info[key] as? String, !text.isEmpty, !text.hasPrefix("$(") else { return nil }
                 return text
             }
+            launchID = ids.make()
             self.tool = tool
             self.environment = environment
             group = value("KnotSyncAvailable") == "YES" ? value("KnotAppGroup") : nil
@@ -46,14 +51,17 @@
             return (nil, group)
         }
 
-        func open(output: any TextOutput) throws(KnotError) -> AgentContext {
+        func open(output: any TextOutput, refreshAccess: Bool = false) throws(KnotError) -> AgentContext {
             guard gates.isOpen(.commandLine) else { throw KnotError.accessOff }
             let (override, suite) = try settingsSelection()
 
             // The opt-in is device-local. Check it before even resolving the store's folder.
-            guard UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true else {
-                throw KnotError.accessOff
-            }
+            let consent = CommandLineConsent(suite: suite)
+            let hasAccess =
+                refreshAccess
+                ? consent.isOn()
+                : UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true
+            guard hasAccess else { throw KnotError.accessOff }
             let locations: StoreLocations
             if let override {
                 locations = .testing(root: override)
@@ -70,13 +78,13 @@
                     devStoreFolder: worktree, environment: environment)
             }
 
-            let clock = SystemWallClock()
-            let ids = SystemIDGenerator()
             let store = try OpenedStore.open(
                 locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids)
+            let settings: any SettingsStore =
+                refreshAccess ? MCPSettings(store: store.settings, consent: consent) : store.settings
             return AgentContext(
-                tool: tool, notes: store.notes, settings: store.settings, gates: gates,
-                clock: clock, ids: ids, notifier: store.notifier, launchID: ids.make(),
+                tool: tool, notes: store.notes, settings: settings, gates: gates,
+                clock: clock, ids: ids, notifier: store.notifier, launchID: launchID,
                 app: MacAppPresence(bundleID: appID),
                 speech: LocalSpeechReadiness(settings: store.settings),
                 assets: ExportAssets(store: store.assets, notes: store.notes, locations: locations),
@@ -104,6 +112,37 @@
                 return url.pathComponents.count > parts.count && url.pathComponents.starts(with: parts)
             }
         }
+    }
+
+    /// Read the exact defaults domain so another process's edits are visible immediately.
+    /// UserDefaults' suite search list can retain a stale value even after synchronize().
+    private struct CommandLineConsent {
+        let suite: String
+
+        func isOn() -> Bool {
+            let domain = suite as CFString
+            guard CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) else {
+                return false
+            }
+            let key = SettingKey.commandLineAccess.rawValue as CFString
+            let enabled = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            guard let enabled, CFGetTypeID(enabled) == CFBooleanGetTypeID() else { return false }
+            return (enabled as? Bool) == true
+        }
+    }
+
+    private struct MCPSettings: SettingsStore {
+        let store: StoreSettings
+        let consent: CommandLineConsent
+
+        func load() async throws(KnotError) -> Settings {
+            var settings = try await store.load()
+            settings.commandLineAccess = consent.isOn()
+            return settings
+        }
+
+        func save(_ settings: Settings) async throws(KnotError) { try await store.save(settings) }
+        func changes() -> AsyncStream<Settings> { store.changes() }
     }
 
     private struct MacAppPresence: AppPresence {
