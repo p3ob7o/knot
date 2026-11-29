@@ -104,6 +104,7 @@ import Testing
                 sql: """
                     DROP TABLE sync_handed_out; DROP TABLE sync_seen; DROP TABLE sync_held;
                     DROP TABLE sync_delete_clock; DROP TABLE sync_orphan; DROP TABLE sync_record;
+                    DROP TABLE sync_opaque_record; DROP TABLE sync_opaque_tombstone;
                     DROP TABLE sync_control; DROP TABLE sync_state;
                     """)
             for (table, columns) in made.columns {

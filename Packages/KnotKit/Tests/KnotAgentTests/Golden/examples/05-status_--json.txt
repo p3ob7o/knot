@@ -9,7 +9,7 @@ $ knot status --json
   "store": {
     "location": "test store",
     "store_id": "01a1ee56-5e00-7003-8724-6d77eff2ad7f",
-    "schema_version": 6,
+    "schema_version": 7,
     "device_id": "01a1ee56-5e00-7001-8246-dcbb920a93b6",
     "generation": 0,
     "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1"
