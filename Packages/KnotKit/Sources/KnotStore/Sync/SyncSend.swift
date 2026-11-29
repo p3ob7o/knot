@@ -71,7 +71,8 @@ extension SyncRepository {
                     let candidate = try SyncPendingRecord(
                         key: key, value: remoteDeleted && value?.deletedAt != nil ? nil : value?.wireValue,
                         systemFields: tx.store.syncPrivacy.open(row["system_fields"]),
-                        opaqueFields: tx.store.syncPrivacy.open(row["opaque_fields"]), version: version, ticket: UUID())
+                        opaqueFields: tx.store.syncPrivacy.openOpaqueFields(row["opaque_fields"]),
+                        version: version, ticket: UUID())
                     switch select(candidate) {
                     case .skip: continue
                     case .recordTooLarge:
@@ -282,7 +283,8 @@ extension StoreTransaction {
             arguments: zone + [
                 key.kind.rawValue, key.id, try store.syncPrivacy.seal(fields), digest, text,
                 softDeletedAt?.stored, version, digest == nil,
-                serverDate.stored, digest == nil ? serverDate.stored : nil, try store.syncPrivacy.seal(opaque),
+                serverDate.stored, digest == nil ? serverDate.stored : nil,
+                try store.syncPrivacy.sealOpaqueFields(opaque),
             ])
     }
 

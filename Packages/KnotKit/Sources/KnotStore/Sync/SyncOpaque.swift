@@ -180,9 +180,10 @@ extension StoreTransaction {
             sql: "DELETE FROM change_log WHERE record_type = 'opaque' AND record_id = ?", arguments: [queueID])
     }
 
-    /// A single authorized destination owns the retained records. Moving the rows avoids
-    /// resurrecting a deleted record if the device later returns to an earlier destination.
-    func requeueOpaqueRecords(in zone: StatementArguments, includeCurrent: Bool) throws {
+    /// A single authorized destination owns the retained payloads. Moving them avoids
+    /// resurrecting a deleted field or record when a device returns to an earlier destination.
+    func requeueOpaquePayloads(in zone: StatementArguments, includeCurrent: Bool) throws {
+        try rehomeKnownOpaqueFields(in: zone)
         let filter =
             includeCurrent ? "" : "AND NOT (r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?)"
         let arguments: StatementArguments = includeCurrent ? [] : zone
@@ -200,6 +201,42 @@ extension StoreTransaction {
                     system_fields = NULL, server_date = NULL, seen_fetch = NULL
                 WHERE NOT (\(Self.opaqueZonePredicate))
                 """, arguments: zone + zone)
+    }
+
+    private func rehomeKnownOpaqueFields(in zone: StatementArguments) throws {
+        let outsideDestination = """
+            opaque_fields IS NOT NULL AND record_type IN ('note', 'segment', 'setting')
+                AND NOT (\(Self.opaqueZonePredicate))
+            """
+        let sources = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT record_type, record_id, opaque_fields FROM sync_record AS r
+                WHERE \(outsideDestination) AND remote_deleted = 0
+                    AND EXISTS (SELECT 1 FROM change_log AS c
+                        WHERE c.record_type = r.record_type AND c.record_id = r.record_id)
+                    AND CASE record_type
+                        WHEN 'note' THEN EXISTS (SELECT 1 FROM note WHERE id = r.record_id AND sendable = 1)
+                        WHEN 'segment' THEN EXISTS (SELECT 1 FROM segment WHERE id = r.record_id
+                            AND state NOT IN ('typed.draft', 'voice.recording', 'ink.drawing'))
+                        WHEN 'setting' THEN EXISTS (SELECT 1 FROM setting WHERE key = r.record_id)
+                    END
+                ORDER BY server_modified_at DESC, account_digest, environment, zone_identity
+                """, arguments: zone)
+        for source in sources {
+            guard let fields = try store.syncPrivacy.upgradeOpaqueFields(source["opaque_fields"]) else { continue }
+            // Only the payload moves. An existing destination row keeps its own server
+            // evidence, and a new row has neither an archive nor an acknowledged digest.
+            try db.execute(
+                sql: """
+                    INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id, opaque_fields)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
+                    DO UPDATE SET opaque_fields = excluded.opaque_fields
+                    WHERE sync_record.opaque_fields IS NULL AND sync_record.remote_deleted = 0
+                    """, arguments: zone + [source["record_type"] as String, source["record_id"] as String, fields])
+        }
+        try db.execute(sql: "UPDATE sync_record SET opaque_fields = NULL WHERE \(outsideDestination)", arguments: zone)
     }
 
     static func resetOpaqueArchives(in db: Database) throws {

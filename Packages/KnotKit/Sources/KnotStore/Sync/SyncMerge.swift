@@ -22,7 +22,7 @@ extension SyncMerge {
         let digest = try value.digest()
         let baseDigest: Data? = base?["synced_digest"]
         let baseFields = try tx.store.syncPrivacy.open(base?["system_fields"])
-        let baseOpaque = try tx.store.syncPrivacy.open(base?["opaque_fields"])
+        let baseOpaque = try tx.store.syncPrivacy.openOpaqueFields(base?["opaque_fields"])
         let syncedDeletedAt = Stored.date(base?["synced_deleted_at"])
         if value.deletedAt == nil {
             try supersedeHeld(key, with: record.serverDate)
@@ -57,7 +57,7 @@ extension SyncMerge {
                     arguments: zone + [
                         key.kind.rawValue, key.id,
                         try tx.store.syncPrivacy.seal(record.systemFields),
-                        try tx.store.syncPrivacy.seal(record.opaqueFields), record.serverDate.stored,
+                        try tx.store.syncPrivacy.sealOpaqueFields(record.opaqueFields), record.serverDate.stored,
                         liveDigest,
                     ])
                 return

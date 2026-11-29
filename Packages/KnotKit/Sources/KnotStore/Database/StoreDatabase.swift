@@ -248,7 +248,7 @@ public final class StoreDatabase: Sendable {
                 try db.execute(
                     sql: """
                         UPDATE sync_control SET account_digest = NULL, environment = NULL, signed_in = 0 WHERE singleton = 1;
-                        UPDATE sync_record SET system_fields = NULL, opaque_fields = NULL;
+                        UPDATE sync_record SET system_fields = NULL;
                         DELETE FROM sync_delete_clock;
                         """)
                 if try db.tableExists("sync_opaque_record") {

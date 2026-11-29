@@ -135,7 +135,7 @@ public struct SyncRepository: Sendable {
                     """, arguments: [observed, observed != nil, observed, observed] + partition)
             // Consent can precede creation of the replacement zone.
             if let observed, !ask, control.question == nil {
-                try tx.requeueOpaqueRecords(in: partition + [observed], includeCurrent: false)
+                try tx.requeueOpaquePayloads(in: partition + [observed], includeCurrent: false)
             }
             try tx.db.execute(
                 sql: """
@@ -207,7 +207,7 @@ public struct SyncRepository: Sendable {
                 sql: "UPDATE sync_control SET fetch_ready = ? WHERE singleton = 1", arguments: [fetched])
             try tx.requeueRetainedRecords()
             if let zone = try control.activeZone() {
-                try tx.requeueOpaqueRecords(in: zone, includeCurrent: true)
+                try tx.requeueOpaquePayloads(in: zone, includeCurrent: true)
             }
         }
     }
