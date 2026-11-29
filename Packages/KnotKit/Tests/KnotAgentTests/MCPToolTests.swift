@@ -58,6 +58,17 @@ func everyMCPToolWorksWithBothStores(_ backend: StoreBackend) async throws {
         let search = try await client.call("search_notes", ["query": "synthetic", "limit": 1])
         #expect((search["notes"] as? [Object])?.count == 1 && search["more"] as? Bool == true)
         #expect(search["cursor"] is String)
+        let match = try #require((search["notes"] as? [Object])?.first)
+        #expect(match["note_id"] as? String == second["note_id"] as? String)
+        let searchCursor = try #require(search["next_cursor"] as? String)
+        let nextSearch = try await client.call(
+            "search_notes", ["query": "synthetic", "limit": 1, "after": searchCursor])
+        #expect((nextSearch["notes"] as? [Object])?.first?["note_id"] as? String == note)
+        #expect(nextSearch["next_cursor"] is NSNull)
+        _ = try await client.call(
+            "search_notes", ["query": "different", "after": searchCursor], error: "usage_invalid_argument")
+        _ = try await client.call(
+            "search_notes", ["query": "synthetic", "after": "bad"], error: "usage_invalid_argument")
 
         let changes = try await client.call("list_changes", ["limit": 1])
         let after = try #require(changes["next_cursor"] as? String)
@@ -70,6 +81,8 @@ func everyMCPToolWorksWithBothStores(_ backend: StoreBackend) async throws {
         #expect(md.contains("Synthetic append"))
         let edited = try await client.call("edit_segment", ["segment": segment, "text": "Synthetic edit"])
         #expect(edited["outcome"] as? String == "edited")
+        _ = try await client.call(
+            "search_notes", ["query": "synthetic", "after": searchCursor], error: "cursor_foreign")
         let nextChanges = try await client.call("list_changes", ["limit": 1, "after": after])
         let nextNotes = try #require(nextChanges["changes"] as? [Object])
         #expect(nextNotes.first?["note_id"] as? String == note)

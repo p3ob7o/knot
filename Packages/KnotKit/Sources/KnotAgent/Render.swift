@@ -275,16 +275,22 @@ struct Render {
     }
 
     func list(
-        _ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness, pagination: JSON? = nil
+        _ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness, pageCursors: [String]? = nil,
+        windowExhausted: Bool = false
     ) -> String {
         if json {
+            var pagination: [(String, JSON)] = []
+            if let pageCursors {
+                pagination.append(("page_cursors", .array(pageCursors.map { .string($0) })))
+                if windowExhausted { pagination.append(("search_window_exhausted", .bool(true))) }
+            }
             return JSON.object(
                 [
                     ("schema", .int(CommandTable.schema)),
                     ("note_text", .string("data")),
                     ("notes", .array(notes.map(Self.note))),
                     ("more", .bool(more)), ("cursor", .string(cursor.token)),
-                ] + (pagination.map { [("next_cursor", $0)] } ?? []) + Self.freshness(freshness)
+                ] + pagination + Self.freshness(freshness)
             ).pretty + "\n"
         }
         var lines = notes.flatMap(Self.noteLines)

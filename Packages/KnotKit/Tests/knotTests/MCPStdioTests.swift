@@ -55,6 +55,7 @@
 
         func receive() throws -> Object {
             let line = try #require(try readLine(), "Expected a JSON-RPC response before EOF.")
+            #expect(line.count + 1 <= 512 * 1024)
             let message = try #require(try JSONSerialization.jsonObject(with: line) as? Object)
             try #require(message["jsonrpc"] as? String == "2.0")
             try #require(message["id"] != nil)
@@ -137,7 +138,7 @@
         let info = try #require(meta["io.modelcontextprotocol/serverInfo"] as? [String: String])
         #expect(info["name"] == "knot" && info["version"]?.isEmpty == false)
         #expect((discovered["instructions"] as? String)?.isEmpty == false)
-        #expect(try modern.result("ping")["resultType"] as? String == "complete")
+        #expect(try modern.result("ping", ["_meta": modernMeta])["resultType"] as? String == "complete")
         _ = try modern.call("get_status")
         try modern.finish()
 
@@ -159,6 +160,54 @@
             _ = try client.call("get_status", modern: false)
             try client.finish()
         }
+    }
+
+    @Test func mcpRejectsConflictingProtocolVersions() throws {
+        let store = try ToolStore()
+        try store.turnOnAccess()
+        let client = try StdioClient(root: store.root)
+        let key = "io.modelcontextprotocol/protocolVersion"
+        let oldMeta = [key: legacyVersions[0]]
+        let early = try client.request("tools/call", ["_meta": oldMeta, "name": "list_notes"])
+        #expect((early["error"] as? Object)?["code"] as? Int == -32600)
+        for version in [legacyVersions[1], revision2026, "1900-01-01"] {
+            let conflict = try client.request("initialize", ["_meta": modernMeta, "protocolVersion": version])
+            #expect((conflict["error"] as? Object)?["code"] as? Int == -32602)
+        }
+        let mismatched = try client.request(
+            "initialize", ["_meta": oldMeta, "protocolVersion": legacyVersions[1]])
+        #expect((mismatched["error"] as? Object)?["code"] as? Int == -32602)
+        #expect(try client.result("ping")["resultType"] as? String == "complete")
+
+        _ = try client.result("initialize", ["_meta": oldMeta, "protocolVersion": legacyVersions[0]])
+        #expect(try client.result("ping", ["_meta": oldMeta]).isEmpty)
+        let switched = try client.request("ping", ["_meta": modernMeta])
+        #expect((switched["error"] as? Object)?["code"] as? Int == -32600)
+        let switchedLegacy = try client.request("tools/list", ["_meta": [key: legacyVersions[1]]])
+        #expect((switchedLegacy["error"] as? Object)?["code"] as? Int == -32600)
+        #expect(try client.result("server/discover", ["_meta": modernMeta])["resultType"] as? String == "complete")
+        try client.finish()
+    }
+
+    @Test func mcpRejectsInvalidFramesAndPreservesValidIDs() throws {
+        let client = try StdioClient()
+        let invalid: [(String, Int, Any)] = [
+            (#"{"jsonrpc":"2.0","id":1,"method":"ping",}"#, -32700, NSNull()),
+            (#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#, -32600, NSNull()),
+            (#"{"jsonrpc":"2.0","id":1.00000000000000001,"method":"ping"}"#, -32600, NSNull()),
+            (#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#, -32600, NSNull()),
+            (#"{"jsonrpc":"2.0","id":"array","method":"ping","params":[]}"#, -32600, "array"),
+            (#"{"jsonrpc":"2.0","id":9223372036854775807,"method":"ping","params":42}"#, -32600, Int64.max),
+            (#"{"jsonrpc":"1.0","id":3,"method":"ping"}"#, -32600, 3),
+        ]
+        for (frame, code, id) in invalid {
+            try client.write(Data((frame + "\n").utf8))
+            let reply = try client.receive()
+            #expect((reply["error"] as? Object)?["code"] as? Int == code)
+            #expect(reply["id"] as? NSObject == id as? NSObject)
+        }
+        _ = try client.result("ping", ["_meta": modernMeta])
+        try client.finish()
     }
 
     @Test("mcp-conformance-unknown-method", .tags(.named))
@@ -318,6 +367,60 @@
         #expect(deleted["outcome"] as? String == "deleted")
         let restored = try client.call("restore_item", ["id": segment])
         #expect(restored["outcome"] as? String == "restored")
+        try client.finish()
+    }
+
+    @Test func mcpSearchPaginatesAndBoundsLargeNoteOutput() throws {
+        let store = try ToolStore()
+        try store.turnOnAccess()
+        let client = try StdioClient(root: store.root)
+        let small = try client.call("add_note", ["text": "seeded fixture", "placement": "new_note"])
+        let large = try client.call(
+            "add_note", ["text": "seeded " + String(repeating: "🪴", count: 80_000), "placement": "new_note"])
+        let note = try #require(large["note_id"] as? String)
+        #expect((large["segment_ids"] as? [String])?.count == 2)
+
+        let list = try client.call("list_notes", ["limit": 1])
+        let preview = try #require((list["notes"] as? [Object])?.first)
+        let previewSegments = try #require(preview["segments"] as? [Object])
+        #expect(preview["note_id"] as? String == note)
+        #expect(preview["truncated"] as? Bool == true)
+        let clipped = try #require(previewSegments.first)
+        #expect(clipped["truncated"] as? Bool == true)
+        let prefix = try #require(clipped["text"] as? String)
+        #expect(prefix.hasPrefix("seeded "))
+        #expect(!prefix.unicodeScalars.contains("�"))
+        let shown = try client.call("show_note", ["note": note])
+        #expect(shown["truncated"] as? Bool == true)
+        #expect((shown["note"] as? Object)?["truncated"] as? Bool == true)
+
+        // With a two-note limit the byte budget still leaves the small note for the next page.
+        for (tool, args): (String, Object) in [
+            ("list_notes", ["limit": 2]), ("search_notes", ["query": "seeded", "limit": 2]),
+        ] {
+            let first = try client.call(tool, args)
+            #expect(first["more"] as? Bool == true)
+            let firstNotes = try #require(first["notes"] as? [Object])
+            #expect(firstNotes.count == 1 && firstNotes.first?["note_id"] as? String == note)
+            var after = args
+            after["after"] = try #require(first["next_cursor"] as? String)
+            let second = try client.call(tool, after)
+            let secondNotes = try #require(second["notes"] as? [Object])
+            #expect(secondNotes.count == 1 && secondNotes.first?["note_id"] as? String == small["note_id"] as? String)
+            #expect(second["next_cursor"] is NSNull)
+        }
+
+        let largeTitle = try client.call("set_note_title", ["note": note, "text": "Large note"])
+        let smallNote = try #require(small["note_id"] as? String)
+        _ = try client.call("set_note_title", ["note": smallNote, "text": "Small note"])
+        let changes = try client.call("list_changes", ["limit": 2])
+        let returned = try #require(changes["changes"] as? [Object])
+        #expect(returned.count == 1 && returned.first?["note_id"] as? String == note)
+        #expect(changes["more"] as? Bool == true)
+        let cursor = try #require(changes["next_cursor"] as? String)
+        #expect(cursor == largeTitle["cursor"] as? String)
+        let nextChanges = try client.call("list_changes", ["after": cursor, "limit": 2])
+        #expect((nextChanges["changes"] as? [Object])?.first?["note_id"] as? String == smallNote)
         try client.finish()
     }
 #endif

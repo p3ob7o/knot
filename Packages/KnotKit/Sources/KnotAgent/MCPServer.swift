@@ -20,20 +20,24 @@ public struct MCPServer: Sendable {
     mutating func reply(
         to frame: Data, open: () throws(KnotError) -> AgentContext
     ) async -> [String: Any]? {
-        guard String(validating: frame, as: UTF8.self) != nil,
-            let value = try? JSONSerialization.jsonObject(with: frame, options: [.fragmentsAllowed])
-        else { return Self.error(-32700, "Parse error") }
-        guard let request = value as? [String: Any], request["jsonrpc"] as? String == "2.0",
-            let method = request["method"] as? String, request["result"] == nil, request["error"] == nil
-        else { return Self.error(-32600, "Invalid Request") }
+        let value: Any
+        do {
+            var decoder = try MCPRequestJSON(frame)
+            value = try decoder.decode()
+        } catch {
+            return Self.error(-32700, "Parse error")
+        }
+        guard let request = value as? [String: Any] else { return Self.error(-32600, "Invalid Request") }
+        let id = request["id"]
+        let validID = id is String || id is Int64
         let params = request["params"] as? [String: Any]
-        if let value = request["params"], !(value is [String: Any] || value is [Any]) {
-            return Self.error(-32600, "Invalid Request")
+        guard request["jsonrpc"] as? String == "2.0", let method = request["method"] as? String,
+            request["result"] == nil, request["error"] == nil,
+            id == nil || validID, request["params"] == nil || params != nil
+        else {
+            return Self.error(-32600, "Invalid Request", id: validID ? id ?? NSNull() : NSNull())
         }
-        guard let id = request["id"] else { return nil }  // Notifications never run tools or get replies.
-        guard id is String || ((id as? NSNumber).map { !MCPTool.isBoolean($0) } == true) else {
-            return Self.error(-32600, "Invalid Request")
-        }
+        guard let id else { return nil }  // Notifications never run tools or get replies.
         let meta = params?["_meta"] as? [String: Any]
         if let rawMeta = params?["_meta"], !(rawMeta is [String: Any]) {
             return Self.error(-32602, "Invalid params", id: id)
@@ -45,9 +49,10 @@ public struct MCPServer: Sendable {
         if let requested, !Self.versions.contains(requested) {
             return Self.unsupported(requested, id: id, supported: Self.versions)
         }
-        let modern =
-            (requested ?? (method == "server/discover" ? Self.modern : legacyVersion ?? Self.modern))
-            == Self.modern
+        if let requested, method != "server/discover", method != "initialize" {
+            let active = legacyVersion ?? Self.modern
+            guard requested == active else { return Self.error(-32600, "Invalid Request", id: id) }
+        }
         let info = ["name": tool.name, "version": tool.version]
         let capabilities = ["tools": [String: String]()]
         var result: [String: Any]
@@ -56,9 +61,13 @@ public struct MCPServer: Sendable {
             guard let version = params?["protocolVersion"] as? String else {
                 return Self.error(-32602, "Invalid params", id: id)
             }
+            guard requested != Self.modern, requested == nil || requested == version else {
+                return Self.error(-32602, "Invalid params", id: id)
+            }
             guard Self.legacy.contains(version) else {
                 return Self.unsupported(version, id: id, supported: Self.legacy)
             }
+            guard legacyVersion == nil else { return Self.error(-32600, "Invalid Request", id: id) }
             legacyVersion = version
             return Self.response(
                 [
@@ -72,7 +81,7 @@ public struct MCPServer: Sendable {
         case "ping":
             result = [:]
         case "tools/list":
-            if request["params"] != nil, params == nil || params?["cursor"] != nil {
+            if params?["cursor"] != nil {
                 return Self.error(-32602, "Invalid params", id: id)
             }
             result = ["tools": MCPTool.all.map(\.definition)]
@@ -84,7 +93,7 @@ public struct MCPServer: Sendable {
         default:
             return Self.error(-32601, "Method not found", id: id)
         }
-        if modern || method == "server/discover" {
+        if legacyVersion == nil || method == "server/discover" {
             result["resultType"] = "complete"
             result["_meta"] = ["io.modelcontextprotocol/serverInfo": info]
         }
@@ -124,12 +133,9 @@ public struct MCPServer: Sendable {
             let session = Session(
                 context: context, settings: settings, render: render, metadata: metadata, viaMCP: true)
             let rendered = try await session.run(tool.command, arguments)
-            var content = Self.object(rendered)
+            var content = try MCPResultBudget.apply(to: Self.object(rendered), command: tool.command)
             if tool.command == CommandTable.add, let joined = content["joined_existing_note"] as? Bool {
                 content["placement"] = joined ? "joined" : "new_note"
-            }
-            if tool.command == CommandTable.changes {
-                content["next_cursor"] = content["cursor"]
             }
             return .result(Self.toolResult(content, isError: false))
         } catch {
@@ -143,7 +149,8 @@ public struct MCPServer: Sendable {
     }
 
     private static func toolResult(_ value: [String: Any], isError: Bool) -> [String: Any] {
-        let encoded = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+        let encoded = try? JSONSerialization.data(
+            withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
         let text = encoded.map { String(decoding: $0, as: UTF8.self) } ?? "{}"
         return ["content": [["type": "text", "text": text]], "structuredContent": value, "isError": isError]
     }

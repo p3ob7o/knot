@@ -298,14 +298,13 @@ struct Session {
             guard let next = page.next else { break }
             position = next
         }
-        let next =
-            viaMCP && more
-            ? shown.last.map {
+        let pageCursors =
+            viaMCP
+            ? shown.map {
                 NoteListCursor(store: cursor, position: StreamPosition($0.note)).token
             } : nil
         return render.list(
-            try await describe(shown), more: more, cursor: cursor, freshness: freshness,
-            pagination: viaMCP ? .string(next) : nil)
+            try await describe(shown), more: more, cursor: cursor, freshness: freshness, pageCursors: pageCursors)
     }
 
     func cursor() async throws(Failure) -> StoreCursor {

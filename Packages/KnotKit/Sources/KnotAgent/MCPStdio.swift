@@ -19,7 +19,15 @@ extension MCPServer {
             }
             if let reply {
                 do {
-                    var bytes = try JSONSerialization.data(withJSONObject: reply)
+                    var bytes = try JSONSerialization.data(withJSONObject: reply, options: [.withoutEscapingSlashes])
+                    if bytes.count >= MCPResultBudget.frameBytes {
+                        let bounded = error(-32603, "Response exceeds the size limit", id: reply["id"] ?? NSNull())
+                        bytes = try JSONSerialization.data(withJSONObject: bounded, options: [.withoutEscapingSlashes])
+                        if bytes.count >= MCPResultBudget.frameBytes {
+                            bytes = try JSONSerialization.data(
+                                withJSONObject: error(-32603, "Response exceeds the size limit"))
+                        }
+                    }
                     bytes.append(0x0A)
                     try output.write(contentsOf: bytes)
                 } catch {

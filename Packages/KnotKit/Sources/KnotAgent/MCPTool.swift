@@ -1,4 +1,5 @@
 import CoreFoundation
+import CryptoKit
 import Foundation
 import KnotCore
 
@@ -60,8 +61,8 @@ struct MCPTool {
             schema["oneOf"] = Self.exclusive("text", orTrue: "clear")
         case CommandTable.move:
             schema["oneOf"] = Self.exclusive("from", orTrue: "back")
-        case CommandTable.list:
-            properties["after"] = ["type": "string", "description": "Use next_cursor from an earlier list_notes page."]
+        case CommandTable.list, CommandTable.search:
+            properties["after"] = ["type": "string", "description": "Use next_cursor from an earlier \(name) page."]
         default:
             break
         }
@@ -121,6 +122,11 @@ struct MCPTool {
                 guard let token = value as? String, let page = NoteListCursor(token: token) else { throw invalid }
                 args.noteListCursor = page
             }
+        case CommandTable.search:
+            if let value = remaining.removeValue(forKey: "after") {
+                guard let token = value as? String, let page = NoteSearchCursor(token: token) else { throw invalid }
+                args.noteSearchCursor = page
+            }
         default:
             break
         }
@@ -162,5 +168,34 @@ struct NoteListCursor: Equatable {
         self.init(
             store: store,
             position: StreamPosition(lastCaptureEndedAt: Date(timeIntervalSinceReferenceDate: time), noteID: note))
+    }
+}
+
+/// An offset in a bounded window, tied to the query and a single store counter.
+struct NoteSearchCursor: Equatable {
+    static let window = 1_000
+    let store: StoreCursor
+    let queryDigest: String
+    let offset: Int
+
+    var token: String { "\(store.token)/\(queryDigest)/\(offset)" }
+
+    static func digest(_ query: String) -> String {
+        Data(SHA256.hash(data: Data(query.utf8))).base64EncodedString(
+            options: []).replacingOccurrences(of: "/", with: "_")
+    }
+
+    init(store: StoreCursor, queryDigest: String, offset: Int) {
+        self.store = store
+        self.queryDigest = queryDigest
+        self.offset = offset
+    }
+
+    init?(token: String) {
+        let parts = token.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 3, let store = StoreCursor(token: String(parts[0])),
+            parts[1].utf8.count == 44, let offset = Int(parts[2]), (1..<Self.window).contains(offset)
+        else { return nil }
+        self.init(store: store, queryDigest: String(parts[1]), offset: offset)
     }
 }

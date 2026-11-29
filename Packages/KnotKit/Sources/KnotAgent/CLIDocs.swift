@@ -103,10 +103,12 @@ public enum CLIDocs {
 
             Start Claude Code in that folder, check that Knot is connected with `/mcp`, then ask it to list your most recent Knot note and read it. Approve the tool call if Claude Code asks.
 
-            Codex also accepts an executable path and arguments.
+            For Codex, add this entry to `.codex/config.toml` in the personal folder. Start Codex there and trust that folder so Codex loads its configuration.
 
-            ```sh
-            codex mcp add knot -- /Applications/Knot.app/Contents/MacOS/knot-cli mcp
+            ```toml
+            [mcp_servers.knot]
+            command = "/Applications/Knot.app/Contents/MacOS/knot-cli"
+            args = ["mcp"]
             ```
 
             The server checks command-line access and the store version on each call. Turning access off returns `access_off` on calls until you turn it back on. Discovery and the tool list remain available.
@@ -124,7 +126,9 @@ public enum CLIDocs {
 
             Export is available through the CLI only. `add_note` requires `placement` to be `window` or `new_note`. The receipt reports `joined` or `new_note`.
 
-            `list_notes`, `list_changes` and `search_notes` accept a `limit` from 1 to 100, default 10. Pass `next_cursor` to `after` for the next list or change page. A null list cursor marks the end of the list. A search returns a store `cursor` for polling with `list_changes`.
+            `list_notes`, `list_changes` and `search_notes` accept a `limit` from 1 to 100, default 10. Pass `next_cursor` to `after` to continue. A null list or search cursor marks the end of the page sequence. Keep the query unchanged between search pages. If the store changes, start the search again. A search returns up to 1,000 matches and sets `search_window_exhausted` when a narrower query would help. Use the store `cursor` to start polling with `list_changes`.
+
+            Responses fit within 512 KiB. A page can contain fewer results than requested. A note or segment marked `truncated` contains a preview. In `show_note`, `truncated` also applies to the Markdown.
 
             To move a segment, pass `segment` and `from`. To return it, pass `segment` and `back: true`.
 
