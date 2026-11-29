@@ -263,6 +263,7 @@ actor SyncCore: SyncEngine {
                     try checkOwnership(id, fence)
                     fence = try await bindAccount(destination, for: id, generation: fence)
                 }
+                questionRevision += 1
             }
             try checkOwnership(id, fence)
             try await publishIdleOrPause(for: id, repeatQuestion: true)
