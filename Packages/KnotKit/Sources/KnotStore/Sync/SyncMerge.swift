@@ -33,15 +33,12 @@ extension SyncMerge {
             } else if case .note(var live) = value {
                 let archived = try tx.store.syncPrivacy.seal(SyncCoding.encode(record))
                 try hold(key, at: deleted, serverDate: record.serverDate, hard: false, softRecord: archived)
-                // Preserve the server's change tag for an explicit keep-local answer. The
-                // digest and soft-delete evidence still describe the last settled record.
-                // With no settled digest, inventory can compare against the live form.
+                // Preserve the server's change tag for an explicit keep-local answer.
+                // Record the live form separately for inventory reconciliation.
                 // A local note with no changes that would survive a merge is also a baseline.
                 live.deletedAt = nil
-                let liveDigest: Data?
-                if baseDigest != nil {
-                    liveDigest = nil
-                } else if case .note(let note)? = local, note.deletedAt == nil,
+                let liveDigest: Data
+                if case .note(let note)? = local, note.deletedAt == nil,
                     !Self.prefersTitle(note, over: live), earliest(note.closedAt, live.closedAt) == live.closedAt
                 {
                     liveDigest = try SyncValue.note(note).digest()

@@ -138,11 +138,11 @@ struct SyncMerge {
         let missing = try Row.fetchAll(
             db,
             sql: """
-                SELECT r.record_type, r.record_id, COALESCE(r.synced_digest, r.held_live_digest) AS prior_digest
+                SELECT r.record_type, r.record_id, COALESCE(r.held_live_digest, r.synced_digest) AS prior_digest
                 FROM sync_record AS r
                 WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
-                    AND r.record_type IN ('note', 'segment') AND r.remote_deleted = 0
-                    AND (r.synced_digest IS NOT NULL OR r.held_live_digest IS NOT NULL)
+                    AND r.record_type IN ('note', 'segment')
+                    AND (r.held_live_digest IS NOT NULL OR (r.remote_deleted = 0 AND r.synced_digest IS NOT NULL))
                     AND NOT EXISTS (SELECT 1 FROM sync_seen AS s WHERE s.fetch_id = ?
                         AND s.record_type = r.record_type AND s.record_id = r.record_id)
                 """, arguments: zone + [fetchID])

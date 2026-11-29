@@ -238,7 +238,7 @@ extension SyncStoreTests {
 }
 
 extension SyncStoreTests {
-    @Test(arguments: [(false, false), (true, false), (false, true)])
+    @Test(arguments: [(false, false), (true, false), (false, true), (true, true)])
     func interruptedSoftDeleteOnlyOffersALiveUploadForALocalEdit(acknowledged: Bool, edited: Bool) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
@@ -260,6 +260,65 @@ extension SyncStoreTests {
             _ = try await replica.notes.setTitle("Genuine unsent title", of: receipt.noteID, ifRevision: nil)
         }
 
+        let pending = try await pendingAfterInterruptedFetch(replica)
+        #expect((try await replica.notes.note(receipt.noteID)?.note.deletedAt == nil) == edited)
+        #expect(pending.contains { $0.key.id == receipt.noteID.description && $0.value != nil } == edited)
+    }
+
+    @Test func heldSoftDeleteReconcilesATitleNewerThanTheAcknowledgement() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        let id = receipt.noteID
+        let key = SyncRecordKey(.note, id.description)
+        _ = try await replica.notes.setTitle("Acknowledged title", of: id, ifRevision: nil)
+        try await replica.fetchReady()
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        try await replica.acknowledge(replica.pending(send), send: send)
+
+        replica.captures.clock.advance(by: 60)
+        _ = try await replica.notes.setTitle("Revised title", of: id, ifRevision: nil)
+        var deleted = try #require(await replica.notes.note(id)?.note)
+        deleted.deletedAt = replica.captures.at(2)
+        let interrupted = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 3)], fetch: interrupted, generation: replica.generation)
+        #expect(try await replica.notes.note(id)?.note.deletedAt == nil)
+
+        let pending = try await pendingAfterInterruptedFetch(replica)
+        #expect(try await replica.notes.note(id)?.note.deletedAt != nil)
+        #expect(!pending.contains { $0.key == key && $0.value != nil })
+    }
+
+    @Test func heldSoftDeleteReconcilesARestoredNoteAfterAHardDelete() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let id: NoteID = replica.captures.ids.make()
+        let key = SyncRecordKey(.note, id.description)
+        let first = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(Note(id: id, createdAt: Captures.base)))],
+            deletions: [SyncRemoteDeletion(key: key, serverDate: replica.captures.at(1))],
+            fetch: first, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(first, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.notes.note(id)?.note.deletedAt != nil)
+        _ = try await replica.notes.restore(.note(id))
+
+        var deleted = try #require(await replica.notes.note(id)?.note)
+        deleted.deletedAt = replica.captures.at(2)
+        let interrupted = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 3)], fetch: interrupted, generation: replica.generation)
+        #expect(try await replica.notes.note(id)?.note.deletedAt == nil)
+
+        let pending = try await pendingAfterInterruptedFetch(replica)
+        #expect(try await replica.notes.note(id)?.note.deletedAt != nil)
+        #expect(!pending.contains { $0.key == key && $0.value != nil })
+    }
+
+    private func pendingAfterInterruptedFetch(_ replica: Replica) async throws -> [SyncPendingRecord] {
         let other = try await replica.sync.transitionAccount(
             "synthetic-second", environment: .development, generation: replica.generation)
         let returned = try await replica.sync.transitionAccount(
@@ -269,11 +328,9 @@ extension SyncStoreTests {
         _ = try await replica.sync.settleFetch(inventory, everyZoneSucceeded: true, generation: returned)
 
         let next = try await replica.sync.beginSend(generation: returned)
-        let pending = try await replica.sync.nextPendingRecords(send: next, generation: returned) { _ in
+        return try await replica.sync.nextPendingRecords(send: next, generation: returned) { _ in
             .include(fieldBytes: 100)
         }
-        #expect((try await replica.notes.note(receipt.noteID)?.note.deletedAt == nil) == edited)
-        #expect(pending.contains { $0.key.id == receipt.noteID.description && $0.value != nil } == edited)
     }
 
     @Test func decliningLargeSoftDeleteKeepsFirstReceivedRecordFields() async throws {
