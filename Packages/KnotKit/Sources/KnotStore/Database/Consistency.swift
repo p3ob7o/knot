@@ -90,7 +90,7 @@ extension StoreDatabase {
                 SELECT 1 WHERE EXISTS (
                     SELECT 1 FROM sync_opaque_record AS r JOIN sync_control AS c ON c.singleton = 1
                     WHERE (r.seen_fetch IS NOT NULL AND r.seen_fetch IS NOT c.fetch_id)
-                        OR (r.server_date IS NULL AND NOT EXISTS (
+                        OR (r.system_fields IS NULL AND NOT EXISTS (
                             SELECT 1 FROM change_log AS q WHERE q.record_type = 'opaque' AND q.record_id = r.queue_id))
                 ) OR EXISTS (
                     SELECT 1 FROM change_log AS q WHERE q.record_type = 'opaque'

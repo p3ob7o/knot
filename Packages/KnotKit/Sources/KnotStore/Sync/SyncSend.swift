@@ -165,7 +165,7 @@ extension StoreTransaction {
         let key = record.key
         let prior = try evidence(key, zone: zone)
         if record.value == nil, record.systemFields == nil,
-            (prior?["remote_deleted"] as Bool?) == true, (prior?["system_fields"] as Data?) == nil
+            (prior?["system_fields"] as Data?) == nil
         {
             try acknowledge(record, remoteDeleted: true)
             return
@@ -179,7 +179,7 @@ extension StoreTransaction {
             // an inventory bound to the same sentinel before retrying this record.
             try db.execute(
                 sql: """
-                    UPDATE sync_state SET requires_inventory = 1, state_serialization = NULL
+                    UPDATE sync_state SET inventory_zone_identity = zone_identity, state_serialization = NULL
                     WHERE account_digest = ? AND environment = ?;
                     UPDATE sync_control SET fetch_ready = 0 WHERE singleton = 1;
                     """, arguments: partition)

@@ -86,7 +86,7 @@ extension SyncRepository {
                 var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
                 let state = try control.state()
                 if control.inventory {
-                    let newest: Double? = try (state?["newest_server_date"] as Double?) ?? merge.newestRecordDate()
+                    let newest = try merge.inventoryHorizon(observed: state?["newest_server_date"])
                     if let newest { try merge.holdMissingInventory(at: Date(stored: newest)) }
                     try merge.holdMissingOpaqueRecords(in: opaqueInventoryZones, newest: newest)
                 }
@@ -95,7 +95,8 @@ extension SyncRepository {
                     if control.inventory {
                         try tx.db.execute(
                             sql: """
-                                UPDATE sync_state SET requires_inventory = 0 WHERE account_digest = ? AND environment = ?
+                                UPDATE sync_state SET inventory_zone_identity = NULL
+                                WHERE account_digest = ? AND environment = ?
                                 """, arguments: partition)
                     }
                     try control.setQuestion(.largeDelete(notes: counts.deleted, ofTotal: counts.total))
@@ -106,11 +107,12 @@ extension SyncRepository {
                 try merge.applyHeldOpaqueDeletions()
                 try merge.settleOrphans()
                 try control.clearFetch()
-                let requiresInventory = !control.inventory && (state?["requires_inventory"] as Bool?) == true
+                let requiresInventory = !control.inventory && SyncControl.requiresInventory(state)
                 try tx.db.execute(
                     sql: """
                         UPDATE sync_control SET fetch_ready = ? WHERE singleton = 1;
-                        UPDATE sync_state SET last_sync_at = ?, requires_inventory = ?
+                        UPDATE sync_state SET last_sync_at = ?,
+                            inventory_zone_identity = CASE WHEN ? THEN zone_identity END
                             WHERE account_digest = ? AND environment = ?;
                         """, arguments: [!requiresInventory, tx.now().stored, requiresInventory] + partition)
                 return try merge.finish()
@@ -163,13 +165,18 @@ struct SyncMerge {
                 """, arguments: [fetchID, type, id, date.stored, serverDate.stored, hard, softRecord])
     }
 
-    func newestRecordDate() throws -> Double? {
-        try Double.fetchOne(
+    func inventoryHorizon(observed: Double?) throws -> Double? {
+        let known = try Double.fetchOne(
             db,
             sql: """
                 SELECT MAX(server_modified_at) FROM sync_record
                 WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                 """, arguments: zone)
+        let opaque = try Double.fetchOne(
+            db,
+            sql: "SELECT MAX(server_date) FROM sync_opaque_record WHERE \(StoreTransaction.opaqueZonePredicate)",
+            arguments: zone)
+        return [observed, known, opaque].compactMap { $0 }.max()
     }
 
     func holdMissingInventory(at date: Date) throws {

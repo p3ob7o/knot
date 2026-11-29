@@ -128,9 +128,11 @@ public struct SyncRepository: Sendable {
             try tx.db.execute(
                 sql: """
                     UPDATE sync_state SET zone_identity = ?, known_zone = MAX(known_zone, ?), state_serialization = NULL,
-                        last_sync_at = NULL, newest_server_date = NULL
+                        last_sync_at = NULL, newest_server_date = NULL,
+                        inventory_zone_identity = CASE WHEN ? IS NULL OR inventory_zone_identity = ?
+                            THEN inventory_zone_identity END
                     WHERE account_digest = ? AND environment = ?
-                    """, arguments: [observed, observed != nil] + partition)
+                    """, arguments: [observed, observed != nil, observed, observed] + partition)
             // Consent can precede creation of the replacement zone.
             if let observed, !ask, control.question == nil {
                 try tx.requeueOpaqueRecords(in: partition + [observed], includeCurrent: false)
@@ -197,8 +199,7 @@ public struct SyncRepository: Sendable {
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
                 try tx.clearHeldOpaqueArchives(in: zone, fetchID: fetchID)
-                let required: Bool? = try control.state()?["requires_inventory"]
-                fetched = required != true
+                fetched = !SyncControl.requiresInventory(try control.state())
             }
             try control.clearFetch()
             try control.setQuestion(nil)
@@ -217,7 +218,7 @@ public struct SyncRepository: Sendable {
         try await read { control in
             _ = try control.checked(generation)
             let state = try control.state()
-            if (state?["requires_inventory"] as Bool?) == true { return true }
+            if SyncControl.requiresInventory(state) { return true }
             guard let last: Double = state?["last_sync_at"] else { return true }
             return now.timeIntervalSinceReferenceDate - last >= 30 * 86_400
         }

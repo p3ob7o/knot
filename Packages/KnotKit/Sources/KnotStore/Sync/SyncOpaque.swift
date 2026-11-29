@@ -145,7 +145,9 @@ extension StoreTransaction {
                 ON CONFLICT (account_digest, environment, zone_identity, zone_name, record_type, record_id)
                 DO UPDATE SET payload = excluded.payload, system_fields = excluded.system_fields,
                     server_date = excluded.server_date, seen_fetch = excluded.seen_fetch
-                WHERE sync_opaque_record.server_date IS NULL OR sync_opaque_record.server_date <= excluded.server_date
+                WHERE sync_opaque_record.server_date IS NULL OR sync_opaque_record.server_date < excluded.server_date
+                    OR (sync_opaque_record.server_date = excluded.server_date
+                        AND sync_opaque_record.system_fields IS NOT NULL)
                 """,
             arguments: key + [
                 try store.syncPrivacy.sealPayload(record.payload), try store.syncPrivacy.seal(record.systemFields),
@@ -212,11 +214,11 @@ extension StoreTransaction {
                 """)
     }
 
-    /// The user chose to keep these records. A deletion with older evidence leaves a newer save alone.
+    /// Keep the last accepted save date as the replay floor until the retained payload uploads.
     func clearHeldOpaqueArchives(in zone: StatementArguments, fetchID: String) throws {
         try db.execute(
             sql: """
-                UPDATE sync_opaque_record SET system_fields = NULL, server_date = NULL
+                UPDATE sync_opaque_record SET system_fields = NULL
                 WHERE \(Self.opaqueZonePredicate) AND EXISTS (
                     SELECT 1 FROM sync_held AS h WHERE h.fetch_id = ? AND h.record_type = 'opaque'
                         AND h.record_id = sync_opaque_record.queue_id AND h.server_date >= sync_opaque_record.server_date)
@@ -244,14 +246,18 @@ extension SyncMerge {
             let scope = zone + decoded.arguments
             let date: Double = row["server_date"]
             try db.execute(
-                sql: "DELETE FROM sync_opaque_record WHERE \(StoreTransaction.opaqueKeyPredicate) AND server_date <= ?",
+                sql: """
+                    DELETE FROM sync_opaque_record WHERE \(StoreTransaction.opaqueKeyPredicate)
+                        AND system_fields IS NOT NULL AND server_date <= ?
+                    """,
                 arguments: scope + [date])
             try db.execute(
                 sql: """
                     INSERT INTO sync_opaque_tombstone
                     SELECT ?, ?, ?, ?, ?, ?, ?
                     WHERE NOT EXISTS (SELECT 1 FROM sync_opaque_record
-                        WHERE \(StoreTransaction.opaqueKeyPredicate) AND server_date > ?)
+                        WHERE \(StoreTransaction.opaqueKeyPredicate) AND server_date IS NOT NULL
+                            AND (server_date > ? OR system_fields IS NULL))
                     ON CONFLICT (account_digest, environment, zone_identity, zone_name, record_type, record_id)
                     DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
                     """, arguments: scope + [date] + scope + [date])
@@ -265,8 +271,10 @@ extension SyncMerge {
                     INSERT INTO sync_held (fetch_id, record_type, record_id, deleted_at, server_date, hard)
                     SELECT ?, 'opaque', queue_id, MAX(server_date, COALESCE(?, server_date)),
                         MAX(server_date, COALESCE(?, server_date)), 1
-                    FROM sync_opaque_record WHERE \(StoreTransaction.opaqueZonePredicate)
-                        AND zone_name = ? AND server_date IS NOT NULL AND seen_fetch IS NOT ?
+                    FROM sync_opaque_record AS r WHERE \(StoreTransaction.opaqueZonePredicate)
+                        AND zone_name = ? AND system_fields IS NOT NULL AND seen_fetch IS NOT ?
+                        AND NOT EXISTS (SELECT 1 FROM change_log AS c
+                            WHERE c.record_type = 'opaque' AND c.record_id = r.queue_id)
                     ON CONFLICT (fetch_id, record_type, record_id) DO UPDATE SET
                         deleted_at = excluded.deleted_at, server_date = excluded.server_date
                     WHERE sync_held.server_date <

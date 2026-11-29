@@ -80,6 +80,23 @@ extension SyncStoreTests {
         #expect(try await replica.notes.note(target)?.note.deletedAt == nil)
         #expect(try await replica.notes.stream(after: nil, limit: 10).notes.isEmpty)
         #expect(try await replica.sync.diagnostics().pending == 0)
+        if inventory {
+            try await advanceServerAndPurge(replica)
+            #expect(try await replica.notes.note(target) == nil)
+            let freshMinute = 32.0 * 24 * 60 + 10
+            let fresh = try await replica.record(freshMinute)
+            let send = try await replica.sync.beginSend(generation: replica.generation)
+            let pending = try await replica.pending(send)
+            let deletes = pending.filter { $0.value == nil }
+            #expect(deletes.contains { $0.key == SyncRecordKey(.note, target.description) && $0.systemFields == nil })
+            #expect(pending.filter { $0.value != nil }.count == 2)
+            try await replica.sync.recordSentBatch(
+                deletes.map { SyncSentRecord($0, outcome: .unknownItem) }, send: send, generation: replica.generation)
+            #expect(try await replica.sync.diagnostics().pending == 2)
+            try await replica.acknowledge(pending.filter { $0.value != nil }, send: send)
+            #expect(try await replica.sync.diagnostics().pending == 0)
+            #expect(try await replica.notes.stream(after: nil, limit: 10).notes.map(\.note.id) == [fresh.noteID])
+        }
         expectConsistent(replica.db)
     }
 
@@ -175,6 +192,20 @@ extension SyncStoreTests {
         #expect(kept.noteID == target)
         #expect(kept.conflictOf == nil)
         #expect(kept.deletedAt == nil)
+        let continuation = SegmentID.keptSave(of: capture.id, position: 1)
+        let grown = String(repeating: "Synthetic continuation ", count: Limits.segmentTextBytes / 20)
+        let pieces = TextPieces.split(grown)
+        try #require(pieces.count == 2)
+        replica.captures.clock.set(replica.captures.at(4))
+        _ = try await replica.notes.end(
+            CaptureEnd(
+                captureID: capture.id, endedAt: replica.captures.at(4), outcome: .stored(.text(grown)),
+                revision: 3))
+        let second = try #require(await replica.notes.segment(continuation)?.segment)
+        #expect(second.noteID == target)
+        #expect(second.noteGeneration == kept.noteGeneration)
+        #expect(second.conflictOf == nil)
+        #expect(second.pieceOf == copy)
         let send = try await replica.sync.beginSend(generation: replica.generation)
         let queued = try await replica.pending(send)
         #expect(queued.contains { $0.key == SyncRecordKey(.segment, copy.description) && $0.value != nil })
@@ -182,7 +213,9 @@ extension SyncStoreTests {
         try await advanceServerAndPurge(replica)
         #expect(try await replica.notes.segment(original) == nil)
         if parent != .live { #expect(try await replica.notes.note(receipt.noteID) == nil) }
-        #expect(try await replica.notes.segment(copy)?.segment.text == "Synthetic late save")
+        #expect(try await replica.notes.segment(copy)?.segment.text == pieces[0])
+        #expect(try await replica.notes.segment(continuation)?.segment.text == pieces[1])
+        #expect(try await replica.notes.segment(continuation)?.segment.noteID == target)
         #expect(try await replica.notes.stream(after: nil, limit: 10).notes.map(\.note.id) == [target])
         expectConsistent(replica.db)
     }
@@ -247,24 +280,52 @@ extension SyncStoreTests {
         expectConsistent(replica.db)
     }
 
-    @Test func emptyInventoryAfterReobservingTheSameZoneUsesItsAcknowledgedServerDate() async throws {
+    enum ZoneAfterUnknownItem: CaseIterable {
+        case sameEmpty, sameOlderSetting, replacement
+    }
+
+    @Test(arguments: ZoneAfterUnknownItem.allCases)
+    func inventoryRecoveryBindsToTheObservedSentinel(destination: ZoneAfterUnknownItem) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
         let original = try await replica.record()
-        try await acknowledgeLocalRecords(replica)
+        try await replica.fetchReady()
+        let initialSend = try await replica.sync.beginSend(generation: replica.generation)
+        let sent = try await replica.pending(initialSend)
+        try await replica.sync.recordSentBatch(
+            sent.map {
+                SyncSentRecord($0, outcome: .saved(systemFields: Data([10]), serverDate: replica.captures.at(10)))
+            },
+            send: initialSend, generation: replica.generation)
         _ = try await replica.notes.setTitle("Offline title", of: original.noteID, ifRevision: nil)
         let send = try await replica.sync.beginSend(generation: replica.generation)
         let pending = try #require(await replica.pending(send).first)
         try await replica.sync.recordSentBatch(
             [SyncSentRecord(pending, outcome: .unknownItem)], send: send, generation: replica.generation)
         var generation = try await replica.sync.observeZone(nil, generation: replica.generation)
-        generation = try await replica.sync.observeZone(replica.zone, generation: generation)
+        let replacement = destination == .replacement
+        generation = try await replica.sync.observeZone(replacement ? UUID() : replica.zone, generation: generation)
         try await replica.sync.answer(.zoneRemoved(.deleted), .upload, generation: generation)
         let delta = try await replica.sync.beginFetch(fullInventory: false, generation: generation)
         _ = try await replica.sync.settleFetch(delta, everyZoneSucceeded: true, generation: generation)
-        #expect(try await replica.sync.needsInventory(at: Captures.base, generation: generation))
+        #expect(try await replica.sync.needsInventory(at: Captures.base, generation: generation) == !replacement)
+        let retry = try await replica.sync.beginSend(generation: generation)
+        let waiting = try await replica.sync.nextPendingRecords(send: retry, generation: generation) { _ in
+            .include(fieldBytes: 100)
+        }
+        if replacement {
+            #expect(waiting.count == 2)
+            #expect(waiting.allSatisfy { $0.value != nil && $0.systemFields == nil })
+            return
+        }
+        #expect(waiting.isEmpty)
         let fetch = try await replica.sync.beginFetch(fullInventory: true, generation: generation)
+        if destination == .sameOlderSetting {
+            _ = try await replica.sync.applyFetchedBatch(
+                [replica.incoming(.setting(.appendWindow, value: "11"), minute: 1)],
+                fetch: fetch, generation: generation)
+        }
         _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
         try await expectPurged(SyncRecordKey(.note, original.noteID.description), on: replica)
         #expect(try await replica.sync.diagnostics().pending == 0)

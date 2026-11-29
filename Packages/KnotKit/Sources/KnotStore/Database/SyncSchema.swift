@@ -27,8 +27,7 @@ extension StoreSchema {
     static func migrateToVersion7(_ db: Database) throws {
         try db.execute(
             sql: """
-                ALTER TABLE sync_state ADD COLUMN requires_inventory INTEGER NOT NULL DEFAULT 0
-                    CHECK (requires_inventory IN (0, 1));
+                ALTER TABLE sync_state ADD COLUMN inventory_zone_identity TEXT;
                 CREATE TABLE sync_opaque_record (
                     account_digest TEXT NOT NULL,
                     environment TEXT NOT NULL,

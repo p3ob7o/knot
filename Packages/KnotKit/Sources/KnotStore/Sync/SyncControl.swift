@@ -77,6 +77,11 @@ struct SyncControl {
             db, sql: "SELECT * FROM sync_state WHERE account_digest = ? AND environment = ?", arguments: partition)
     }
 
+    static func requiresInventory(_ state: Row?) -> Bool {
+        guard let identity: String = state?["inventory_zone_identity"] else { return false }
+        return identity == (state?["zone_identity"] as String?)
+    }
+
     func activeZone() throws -> StatementArguments? {
         guard signedIn, let partition, let zone: String = try state()?["zone_identity"] else { return nil }
         return partition + [zone]

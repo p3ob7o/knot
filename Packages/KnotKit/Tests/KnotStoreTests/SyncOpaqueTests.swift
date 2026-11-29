@@ -180,10 +180,14 @@ extension SyncStoreTests {
         _ = try await replica.record(2)
         try await replica.fetchReady()
         let firstSend = try await replica.sync.beginSend(generation: replica.generation)
-        try await replica.acknowledge(replica.pending(firstSend), send: firstSend)
+        let known = try await replica.pending(firstSend)
+        try await replica.acknowledge(known, send: firstSend)
 
         let missing = Self.opaque()
-        let reported = Self.opaque("ExplicitlyDeleted")
+        let reportedKey = Self.opaque("ExplicitlyDeleted").key
+        let reported = SyncFetchedOpaqueRecord(
+            key: reportedKey, payload: Data("Retained synthetic payload".utf8), systemFields: Data([1]),
+            serverDate: replica.captures.at(1))
         let outside = Self.opaque(zone: "NotEnumerated")
         let initial = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
         _ = try await replica.sync.applyFetchedBatch(
@@ -192,7 +196,7 @@ extension SyncStoreTests {
 
         let fetch = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
         _ = try await replica.sync.applyFetchedBatch(
-            [], opaqueDeletions: [SyncOpaqueDeletion(key: reported.key, serverDate: replica.captures.at(1))],
+            [], opaqueDeletions: [SyncOpaqueDeletion(key: reported.key, serverDate: replica.captures.at(2))],
             fetch: fetch, generation: replica.generation)
         _ = try await replica.sync.settleFetch(
             fetch, everyZoneSucceeded: true, opaqueInventoryZones: ["Stream"], generation: replica.generation)
@@ -201,6 +205,24 @@ extension SyncStoreTests {
         #expect(try await replica.sync.diagnostics().synced == 7)
 
         try await replica.sync.answer(question, .upload, generation: replica.generation)
+        for minute in [0.0, 1.0] {
+            let replay = SyncFetchedOpaqueRecord(
+                key: reported.key, payload: Data("Stale synthetic payload".utf8), systemFields: Data([0]),
+                serverDate: replica.captures.at(minute))
+            try await fetchOpaque(replay, replica: replica)
+            let kept = try #require(await replica.sync.opaqueRecord(reported.key, generation: replica.generation))
+            #expect(kept.payload == reported.payload)
+            #expect(kept.systemFields == nil)
+            #expect(kept.pendingVersion != nil)
+        }
+
+        let inventory = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            known.compactMap { $0.value }.map { replica.incoming($0) },
+            opaqueDeletions: [SyncOpaqueDeletion(key: reported.key, serverDate: replica.captures.at(2))],
+            fetch: inventory, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(
+            inventory, everyZoneSucceeded: true, opaqueInventoryZones: ["Stream"], generation: replica.generation)
         let send = try await replica.sync.beginSend(generation: replica.generation)
         let pending = try await replica.sync.pendingOpaqueRecords(send: send, generation: replica.generation)
         #expect(pending.count == 3)
