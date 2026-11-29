@@ -6,11 +6,11 @@
 
 The examples on this page run on a test's store, with its clock and its IDs, and a test runs each of them again.
 
-Every command takes `--json`. A result goes to standard output and everything else to standard error. JSON output carries `schema`, the number of its schema, 1 today, which changes only on a breaking change.
+CLI operations take `--json`. A result goes to standard output and everything else to standard error. The MCP server uses its own JSON-RPC protocol. JSON output carries `schema`, the number of its schema, 1 today, which changes only on a breaking change.
 
 ## Quick start
 
-Three commands: see the store, capture a line, read it back.
+Check the store, capture a line, then read it back.
 
 ```console
 $ knot status
@@ -660,6 +660,14 @@ $ knot export --json
 {"schema":1,"type":"complete","notes":2,"files":2,"sync":"off","app_running":false,"last_synced_at":null}
 ```
 
+### `knot mcp`
+
+Runs the MCP server on standard input and output.
+
+```
+knot mcp
+```
+
 ### `knot help`
 
 Prints the commands, a command's usage, or an error's entry.
@@ -731,14 +739,46 @@ Redirect the output to a file or pipe it to a reader. Each line is a JSON record
 
 ## MCP registration
 
-Once the Mac app ships MCP support, register the installed executable with the `mcp` argument. Use an unsandboxed client.
+`knot mcp` serves MCP over standard input and output until the client closes standard input. In an unsandboxed client, set the executable to `/Applications/Knot.app/Contents/MacOS/knot-cli` and pass `mcp` as its only argument. For a development install, use `/Applications/Knot Dev.app/Contents/MacOS/knot-dev`.
+
+To read your first note in Claude Code, turn on **Command-line access** in Knot's Settings and make sure Knot has a note to read. In Terminal, go to the personal folder where you'll use this connection and run the registration command.
 
 ```sh
 claude mcp add --scope local knot -- /Applications/Knot.app/Contents/MacOS/knot-cli mcp
+```
+
+Start Claude Code in that folder, check that Knot is connected with `/mcp`, then ask it to list your most recent Knot note and read it. Approve the tool call if Claude Code asks.
+
+Codex also accepts an executable path and arguments.
+
+```sh
 codex mcp add knot -- /Applications/Knot.app/Contents/MacOS/knot-cli mcp
 ```
 
-For a development install use `"/Applications/Knot Dev.app/Contents/MacOS/knot-dev"`.
+The server checks command-line access and the store version on each call. Turning access off returns `access_off` on calls until you turn it back on. Discovery and the tool list remain available.
+
+## MCP tools
+
+| Tool | Operation |
+|---|---|
+| `get_status` | Shows the store, how current it is, the open window and the versions in use. |
+| `add_note` | Captures text in the append window or starts a new note. |
+| `list_notes` | Lists recent notes, newest first. |
+| `append_note` | Appends text to one note. |
+| `list_changes` | Reads changes in counter order, including deletions. |
+| `show_note` | Reads a note and its Markdown. |
+| `search_notes` | Finds notes that match every word in a query. |
+| `edit_segment` | Replaces a segment's text. |
+| `set_note_title` | Sets or clears a note's title. |
+| `move_segment` | Moves a segment into a new note or returns it to its former note. |
+| `delete_item` | Soft-deletes a note or segment. |
+| `restore_item` | Undoes a delete or brings back replaced segment text. |
+
+Export is available through the CLI only. `add_note` requires `placement` to be `window` or `new_note`. The receipt reports `joined` or `new_note`.
+
+`list_notes`, `list_changes` and `search_notes` accept a `limit` from 1 to 100, default 10. Pass `next_cursor` to `after` for the next list or change page. A null list cursor marks the end of the list. A search returns a store `cursor` for polling with `list_changes`.
+
+To move a segment, pass `segment` and `from`. To return it, pass `segment` and `back: true`.
 
 ## Exit codes
 

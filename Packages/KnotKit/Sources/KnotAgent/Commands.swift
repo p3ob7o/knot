@@ -61,7 +61,7 @@ extension Session {
         let result = try await store { () async throws(KnotError) in
             try await notes.replaceText(
                 TextReplacement(
-                    segment: id, text: text, origin: .edited, writer: .commandLine,
+                    segment: id, text: text, origin: .edited, writer: viaMCP ? .mcp : .commandLine,
                     ifRevision: arguments.revision))
         }
         context.notifier.postStoreChanged()

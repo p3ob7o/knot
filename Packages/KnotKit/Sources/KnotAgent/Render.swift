@@ -274,7 +274,9 @@ struct Render {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    func list(_ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness) -> String {
+    func list(
+        _ notes: [ListedNote], more: Bool, cursor: StoreCursor, freshness: Freshness, pagination: JSON? = nil
+    ) -> String {
         if json {
             return JSON.object(
                 [
@@ -282,7 +284,7 @@ struct Render {
                     ("note_text", .string("data")),
                     ("notes", .array(notes.map(Self.note))),
                     ("more", .bool(more)), ("cursor", .string(cursor.token)),
-                ] + Self.freshness(freshness)
+                ] + (pagination.map { [("next_cursor", $0)] } ?? []) + Self.freshness(freshness)
             ).pretty + "\n"
         }
         var lines = notes.flatMap(Self.noteLines)
