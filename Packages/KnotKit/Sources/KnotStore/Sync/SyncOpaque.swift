@@ -78,7 +78,7 @@ extension SyncRepository {
         }
     }
 
-    /// Page by the last key returned within a send. Pages contain only unacknowledged uploads.
+    /// Page by the last key returned within a send. Skip isolated versions until they change.
     public func pendingOpaqueRecords(
         send: UUID, generation: SyncGeneration, after: SyncOpaqueKey? = nil, limit: Int = 250
     ) async throws(KnotError) -> [SyncOpaqueRecord] {
@@ -94,10 +94,46 @@ extension SyncRepository {
                 sql: """
                     SELECT r.*, c.version AS pending_version FROM sync_opaque_record AS r
                     JOIN change_log AS c ON c.record_type = 'opaque' AND c.record_id = r.queue_id
-                    WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ? \(cursor)
+                    LEFT JOIN sync_record AS s ON s.account_digest = r.account_digest
+                        AND s.environment = r.environment AND s.zone_identity = r.zone_identity
+                        AND s.record_type = 'opaque' AND s.record_id = r.queue_id
+                    WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
+                        AND c.version IS NOT s.oversize_version \(cursor)
                     ORDER BY r.zone_name, r.record_type, r.record_id LIMIT ?
                     """, arguments: zone + (after?.arguments ?? []) + [min(limit, 250)])
             return try rows.map { try SyncOpaqueRecord($0, privacy: notes.database.syncPrivacy) }
+        }
+    }
+
+    public func hasOversizeOpaqueRecords() async throws(KnotError) -> Bool {
+        try await read { control in
+            guard let zone = try control.activeZone() else { return false }
+            return try Bool.fetchOne(
+                control.db,
+                sql: """
+                    SELECT EXISTS (
+                        SELECT 1 FROM sync_record AS r JOIN change_log AS c
+                            ON c.record_type = r.record_type AND c.record_id = r.record_id
+                        WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
+                            AND r.record_type = 'opaque' AND c.version = r.oversize_version)
+                    """, arguments: zone) ?? false
+        }
+    }
+
+    public func isolateOversizeOpaque(
+        _ record: SyncOpaqueRecord, generation: SyncGeneration
+    ) async throws(KnotError) {
+        try await write { tx, control in
+            _ = try control.checked(generation)
+            guard let zone = try control.activeZone(), let version = record.pendingVersion else { return }
+            try tx.db.execute(
+                sql: """
+                    INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id, oversize_version)
+                    SELECT ?, ?, ?, 'opaque', ?, ?
+                    WHERE EXISTS (SELECT 1 FROM change_log WHERE record_type = 'opaque' AND record_id = ? AND version = ?)
+                    ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
+                    DO UPDATE SET oversize_version = excluded.oversize_version
+                    """, arguments: zone + [record.queueID, version, record.queueID, version])
         }
     }
 

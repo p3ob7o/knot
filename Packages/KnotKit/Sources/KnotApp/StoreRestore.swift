@@ -1,6 +1,7 @@
 import Foundation
 import KnotCore
 import KnotStore
+import KnotSync
 
 /// The composition's restore of a kept copy (docs/architecture.md §7; the orchestrator's ruling of
 /// 2026-11-23 on the composition during a restore; WP-22's row 22c). The store's own restore needs nothing to have the store open, so the
@@ -32,6 +33,7 @@ extension LiveComposition {
     public func restore(_ copy: URL) async throws(KnotError) -> StoreCopies.RestoreReport {
         guard let locations else { throw locationsError ?? KnotError.storeNotOpen }
         _ = await runLaunchSequence()
+        await KnotSyncLive.close(environment.sync)
         let ports = try gate.closeForRestore()
         let log = KnotLog(.app)
         log.log(.notice, "restore_store_closed", .flag("was_open", ports != nil))

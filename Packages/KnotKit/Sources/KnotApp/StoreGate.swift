@@ -240,7 +240,9 @@ struct GatedNoteStore: NoteStore {
         try await notes().keptFiles(of: capture)
     }
 
-    func asset(_ id: AssetID) async throws(KnotError) -> Asset? { try await notes().asset(id) }
+    func asset(_ id: AssetID) async throws(KnotError) -> Asset? {
+        try await notes().asset(id)
+    }
 
     func stream(after position: StreamPosition?, limit: Int) async throws(KnotError) -> StreamPage {
         try await notes().stream(after: position, limit: limit)

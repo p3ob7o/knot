@@ -33,7 +33,9 @@ import Testing
         }
         try old.close()
 
-        let migrated = try StoreDatabase.open(locations: locations, role: .app, installIdentity: identity)
+        let migrated = try StoreDatabase.open(
+            locations: locations, role: .app, migrations: Array(StoreSchema.migrations.prefix(8)),
+            installIdentity: identity)
         defer { try? migrated.close() }
         #expect(try version(of: locations) == 8)
         #expect(
@@ -46,6 +48,43 @@ import Testing
                         FROM sync_record WHERE account_digest = ? AND zone_identity = ?
                         """, arguments: [opaque, scope, zone])
             } == true)
+        expectConsistent(migrated)
+    }
+
+    @Test func fileRemovalIntentsMigrateWithoutQueuingVersionEightRetirements() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let locations = StoreLocations.testing(root: folders.make())
+        let identity = StoreInstallIdentity(id: UUID())
+        let old = try StoreDatabase.open(
+            locations: locations, role: .app, migrations: Array(StoreSchema.migrations.prefix(8)),
+            installIdentity: identity)
+        let retired = AssetID(uuid: UUID())
+        try await old.pool.write { db in
+            try db.execute(
+                sql: "INSERT INTO retired_asset (id, retired_at) VALUES (?, 100)", arguments: [retired.description])
+        }
+        try old.close()
+        #expect(try version(of: locations) == 8)
+
+        let migrated = try StoreDatabase.open(locations: locations, role: .app, installIdentity: identity)
+        defer { try? migrated.close() }
+        #expect(try version(of: locations) == 9)
+        try await migrated.pool.write { db in
+            let row = try #require(
+                try Row.fetchOne(
+                    db, sql: "SELECT retired_at, pending_file_kind FROM retired_asset WHERE id = ?",
+                    arguments: [retired.description]))
+            #expect((row["retired_at"] as Double) == 100)
+            #expect((row["pending_file_kind"] as String?) == nil)
+            try db.execute(
+                sql: "UPDATE retired_asset SET pending_file_kind = 'audio' WHERE id = ?",
+                arguments: [retired.description])
+        }
+        #expect(
+            try await migrated.pool.read { db in
+                try String.fetchOne(db, sql: "SELECT id FROM retired_asset WHERE pending_file_kind IS NOT NULL")
+            } == retired.description)
         expectConsistent(migrated)
     }
 

@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 import KnotCore
 import KnotFakes
@@ -312,6 +313,27 @@ import Testing
         #expect(records[WireAddress(.note, receipt.noteID.description)] != nil)
     }
 
+    @Test func operationUnknownItemLeavesTheUnacknowledgedTaglessDeleteInSQLite() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        try await replica.sync()
+        let receipt = try await replica.capture("A capture purged before it uploads")
+        _ = try await replica.notes.delete(.note(receipt.noteID))
+        replica.clock.advance(by: 31 * 86_400)
+        _ = try await replica.notes.purge(before: replica.clock.now())
+        #expect(try await replica.notes.note(receipt.noteID) == nil)
+        #expect(try await replica.store.sync.diagnostics().pending == 2)
+
+        let generation = try await replica.fence()
+        let zone = try #require(try await replica.store.sync.zoneIdentity(generation: generation))
+        let scope = StreamScope(destination: ReplicaSimulation.development, identity: zone)
+        await replica.transport.respondToNextSend(with: [.rejected(.syncUnknownItem), .interrupted(.syncUnknownItem)])
+        let result = try await replica.core.send(scope, generation: generation)
+        #expect(result?.error.code == KnotError.syncUnknownItem.code)
+        #expect(try await replica.store.sync.diagnostics().pending == 1)
+    }
+
     @Test(arguments: [false, true])
     func interruptedUnknownItemInventoryRestartsFromTheBeginning(opaqueOnly: Bool) async throws {
         let sim = try ReplicaSimulation()
@@ -403,6 +425,19 @@ import Testing
         try await a.sync()
         #expect(try await a.store.sync.diagnostics().recordTooLarge == pending)
         #expect(await a.status() == .failed(KnotError.syncLimitExceeded.code))
+    }
+
+    @Test func aFinalItemErrorDoesNotHideAnInterruptedTransientSend() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        _ = try await replica.capture("One note and one segment")
+        await replica.transport.respondToNextSend(with: [.rejected(.syncFinal), .interrupted(.syncTransient)])
+        try await fails(.syncTransient) { try await replica.sync() }
+        #expect(await replica.transport.operations() == [.fetch(inventory: true), .send(2)])
+        #expect(try await replica.store.sync.diagnostics().pending == 2)
+        try await replica.sync()
+        #expect(try await replica.store.sync.diagnostics().pending == 0)
     }
 
     @Test func stoppedRunDropsAnAcknowledgementEvenAfterRestart() async throws {
@@ -566,10 +601,38 @@ import Testing
         #expect(try await replica.store.sync.diagnostics().pending == 0)
     }
 
-    @Test func oversizedOpaqueRecordDoesNotBlockItsSibling() async throws {
+    @Test func rebuildingADeletedZoneRecreatesKnownFieldsOfOpaqueCloudRecords() async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let replica = try sim.replica(0)
+        let destination = ReplicaSimulation.development
+        let address = WireAddress(zone: .stream, kind: "Future", name: "opaque-with-file")
+        let staged = sim.root.appending(path: "opaque-staging")
+        try Data([1, 2, 3]).write(to: staged)
+        let cloud = CKRecord(recordType: address.kind, recordID: address.cloudID)
+        cloud["futureAsset"] = CKAsset(fileURL: staged)
+        cloud["futureEmptyList"] = NSArray()
+        cloud["futureData"] = Data([7])
+        await sim.cloud.insert(try WireRecord(cloud: cloud), in: destination)
+        try await replica.sync()
+        await sim.cloud.removeStream(destination, reason: .deleted)
+        _ = await sim.cloud.create(destination)
+        try await replica.sync()
+        #expect(await replica.status() == .paused(.zoneRemoved(.deleted)))
+        await replica.core.answer(.zoneRemoved(.deleted), .upload)
+        try await replica.sync()
+        let sent = try #require(await sim.cloud.records(in: destination)[address]?.record)
+        #expect(sent.fields["futureData"] == .data(Data([7])))
+        #expect(sent.fields["futureEmptyList"] != nil)
+        // Archive values are rebuilt without portable handles to unknown file fields.
+        #expect(sent.fields["futureAsset"] == nil)
+    }
+
+    @Test func oversizedOpaqueRecordDoesNotBlockItsSibling() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let install = FakeInstallIdentity()
+        let replica = try sim.replica(0, install: install)
         let destination = ReplicaSimulation.development
         let large = WireRecord(
             address: WireAddress(zone: .stream, kind: "Future", name: "a"), fields: ["value": .data(Data([1]))])
@@ -594,9 +657,17 @@ import Testing
         #expect(records[legal.address]?.record.fields == legal.fields)
         #expect(await replica.status() == .paused(.recordTooLarge(count: 1)))
         #expect(try await replica.store.sync.diagnostics().pending == 1)
+        #expect(try await replica.store.sync.sendableWorkCount() == 0)
         let after = await replica.transport.operations().count
         try await replica.sync()
         #expect(Array(await replica.transport.operations().dropFirst(after)) == [.fetch(inventory: false)])
+        await replica.core.stop()
+        try replica.store.database.close()
+        let reopened = try sim.replica(0, install: install)
+        try await reopened.sync()
+        // This transport would accept the oversized record if it were accidentally offered again.
+        #expect(await reopened.transport.operations() == [.fetch(inventory: false)])
+        #expect(await reopened.status() == .paused(.recordTooLarge(count: 1)))
     }
 
     @Test func aPartialLimitRetriesTheRejectedRecordBeforeIsolation() async throws {

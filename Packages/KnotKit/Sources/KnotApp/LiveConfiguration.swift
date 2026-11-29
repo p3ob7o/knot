@@ -43,6 +43,7 @@ public struct LiveConfiguration: Sendable {
     /// was asked for with a name that is refused. Such a build gets no store, never the default
     /// one, where a UI test would then write.
     public var refusal: KnotError?
+    var syncContainerIdentifier: String?
 
     public init(
         flavour: StoreLocations.Flavour, platform: StoreLocations.Platform, appContainer: URL,
@@ -97,10 +98,12 @@ public struct LiveConfiguration: Sendable {
         var launchStateSuitePrefix = "\(bundleID).v1.device"
         var settingsSuite = launchStateSuitePrefix
         var refusal: KnotError?
+        var syncContainerIdentifier = hasGroup ? value("KnotCloudContainer") : nil
         switch LaunchArguments.read(arguments, flavour: flavour).temporaryStore {
         case .none:
             settingsSuite = group ?? launchStateSuitePrefix
         case .named(let name):
+            syncContainerIdentifier = nil
             appGroup = .absent
             appContainer = FileManager.default.temporaryDirectory
                 .appending(path: "KnotTemporaryStore", directoryHint: .isDirectory)
@@ -108,9 +111,10 @@ public struct LiveConfiguration: Sendable {
             launchStateSuitePrefix = "\(bundleID).v1.temporary.\(name)"
             settingsSuite = launchStateSuitePrefix
         case .refused:
+            syncContainerIdentifier = nil
             refusal = .devStoreFolderInvalid
         }
-        return LiveConfiguration(
+        var configuration = LiveConfiguration(
             flavour: flavour, platform: .current, appContainer: appContainer, appGroup: appGroup,
             devStoreFolder: value("KnotDevStoreFolder"), environment: environment,
             milestoneLevel: value("KnotMilestoneLevel").flatMap(MilestoneLevel.init(infoValue:)),
@@ -120,6 +124,8 @@ public struct LiveConfiguration: Sendable {
                 build: value("CFBundleVersion") ?? "unknown", flavour: flavour,
                 milestoneLevel: value("KnotMilestoneLevel").flatMap(MilestoneLevel.init(infoValue:))),
             refusal: refusal)
+        configuration.syncContainerIdentifier = syncContainerIdentifier
+        return configuration
     }
 
     /// The flavour the main bundle's Info.plist names: `milestone`, or `dev` for anything else.
