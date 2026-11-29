@@ -10,6 +10,90 @@ import Testing
 @testable import KnotApp
 
 @Suite struct StoreIntegrationTests {
+    @Test func appGroupSettingsKeepLaunchStateLocal() throws {
+        let fixture = Fixture()
+        let group = fixture.suite
+        var configuration = fixture.resolveConfiguration(info: ["KnotSyncAvailable": "YES", "KnotAppGroup": group])
+        #expect(configuration.settingsSuite == group)
+
+        let composition = fixture.compose(configuration: configuration)
+        defer { fixture.remove(composition) }
+        try #require(composition.locations != nil)
+        #expect(composition.launchStateSuite.hasPrefix("\(fixture.bundleID).v1.device.store."))
+        #expect(composition.launchStateSuite.split(separator: ".").last?.count == 16)
+
+        configuration.appGroup = .present(container: nil)
+        let withoutStore = fixture.compose(configuration: configuration)
+        defer { fixture.remove(withoutStore) }
+        #expect(withoutStore.locationsError == .groupContainerMissing)
+        #expect(withoutStore.launchStateSuite == "\(fixture.bundleID).v1.device.store.none")
+    }
+
+    @Test(arguments: [
+        ["KnotSyncAvailable": "NO", "KnotAppGroup": "group.example.knot"],
+        ["KnotSyncAvailable": "YES"],
+    ])
+    func buildsWithoutAnAppGroupUseLocalSettings(info: [String: String]) {
+        let fixture = Fixture()
+        let configuration = fixture.resolveConfiguration(info: info)
+        #expect(configuration.settingsSuite == "\(fixture.bundleID).v1.device")
+    }
+
+    #if DEBUG
+        @Test func temporaryStoreUsesIsolatedStorage() throws {
+            let fixture = Fixture()
+            let name = fixture.suite
+            let temporaryContainer = FileManager.default.temporaryDirectory
+                .appending(path: "KnotTemporaryStore", directoryHint: .isDirectory)
+                .appending(path: name, directoryHint: .isDirectory)
+            defer { try? FileManager.default.removeItem(at: temporaryContainer) }
+            let info = ["KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite]
+            let normal = fixture.resolveConfiguration(info: info)
+            #expect(normal.appGroup == .present(container: fixture.groupContainer))
+            let configuration = fixture.resolveConfiguration(
+                info: info, arguments: [LiveConfiguration.temporaryStoreArgument, name])
+            let prefix = "\(fixture.bundleID).v1.temporary.\(name)"
+            #expect(configuration.settingsSuite == prefix)
+            try #require(configuration.appContainer == temporaryContainer)
+            #expect(configuration.appGroup == .absent)
+
+            let composition = fixture.compose(configuration: configuration)
+            defer { fixture.remove(composition) }
+            let locations = try #require(composition.locations)
+            #expect(!locations.hasAppGroup)
+            let base =
+                configuration.platform == .macOS
+                ? temporaryContainer.appending(path: "test", directoryHint: .isDirectory) : temporaryContainer
+            let root = base.appending(path: StoreLocations.rootFolderName, directoryHint: .isDirectory)
+            #expect(locations.storeRoot == root)
+            #expect(locations.sharedRoot == root)
+            #expect(composition.launchStateSuite.hasPrefix("\(prefix).store."))
+        }
+    #endif
+
+    @Test func toolReadsCommandLineAccessSavedByTheApp() async throws {
+        let fixture = Fixture()
+        let configuration = fixture.resolveConfiguration(
+            info: ["KnotSyncAvailable": "YES", "KnotAppGroup": fixture.suite])
+        #expect(configuration.settingsSuite == fixture.suite)
+        let composition = fixture.compose(configuration: configuration, identity: FakeInstallIdentity())
+        defer { fixture.remove(composition) }
+        let report = await composition.runLaunchSequence()
+        try #require(report.outcome(of: .openStore) == .done)
+
+        let settings = composition.environment.settings
+        var access = try await settings.load()
+        #expect(!access.commandLineAccess)
+        access.commandLineAccess = true
+        try await settings.save(access)
+
+        let tool = try OpenedStore.open(
+            locations: #require(composition.locations), role: .tool, settingsSuite: fixture.defaultsSuite(fixture.suite)
+        )
+        defer { try? tool.database.close() }
+        #expect(try await tool.settings.load().commandLineAccess)
+    }
+
     @Test func queriesReportGateErrors() async throws {
         let gate = StoreGate()
         let notes = GatedNoteStore(gate: gate, timings: SignpostTimings())
@@ -27,7 +111,8 @@ import Testing
         let composition = fixture.compose()
         defer { fixture.remove(composition) }
         let locations = try #require(composition.locations)
-        let opened = try OpenedStore.open(locations: locations, role: .app, settingsSuite: fixture.suite)
+        let opened = try OpenedStore.open(
+            locations: locations, role: .app, settingsSuite: composition.configuration.settingsSuite)
         let ids = SystemIDGenerator()
         let store = InMemoryNoteStore(clock: SystemWallClock(), ids: ids, deviceID: opened.database.deviceID)
         let origin = CaptureOrigin(source: .device(opened.database.deviceID), surface: .app)
@@ -127,7 +212,8 @@ import Testing
             environment: composition.environment, live: composition, context: composition.uiContext)
         let originalID = composition.deviceID
         let original = try OpenedStore.open(
-            locations: #require(composition.locations), role: .app, settingsSuite: fixture.suite,
+            locations: #require(composition.locations), role: .app,
+            settingsSuite: composition.configuration.settingsSuite,
             creation: StoreCreation(deviceID: originalID), installIdentity: identity)
         let oldSegment = try await recordSyntheticVoice(in: original)
         let oldJob = JobID.transcribe(of: oldSegment)
@@ -147,7 +233,7 @@ import Testing
         #expect(rotatedID != originalID)
         #expect(composition.deviceID == rotatedID)
         #expect(app.context.thisDevice == rotatedID)
-        let persisted = DeviceIdentity(storage: DefaultsLaunchState(suiteName: composition.launchStateSuite))
+        let persisted = DeviceIdentity(storage: fixture.launchState(composition.launchStateSuite))
         #expect(persisted.current(ids: SystemIDGenerator()) == rotatedID)
 
         let newSegment = try await recordSyntheticVoice(in: ports.opened)
@@ -190,30 +276,74 @@ import Testing
         return segment
     }
 
-    private struct Fixture {
+    private struct Fixture: Sendable {
         let suite = "knot.app-tests.\(UUID().uuidString)"
+        var bundleID: String { "\(suite).bundle" }
         var folder: URL { FileManager.default.temporaryDirectory.appending(path: suite) }
+        var groupContainer: URL { folder.appending(path: "group", directoryHint: .isDirectory) }
+
+        // CFPreferences accepts a file path as a suite name on macOS. Keeping its files
+        // under the fixture also contains any writes that the preferences daemon delays.
+        func defaultsSuite(_ domain: String) -> String {
+            #if os(macOS)
+                folder.appending(path: domain, directoryHint: .notDirectory).path
+            #else
+                domain
+            #endif
+        }
+
+        func launchState(_ domain: String) -> DefaultsLaunchState {
+            DefaultsLaunchState(suiteName: defaultsSuite(domain))
+        }
+
+        func resolveConfiguration(info: [String: String], arguments: [String] = []) -> LiveConfiguration {
+            var configuration = LiveConfiguration.current(
+                info: info, bundleID: bundleID, arguments: arguments, environment: ["KNOT_AGENT": "1"],
+                groupContainerURL: { _ in groupContainer })
+            if arguments.isEmpty {
+                configuration.appContainer = folder
+            }
+            configuration.devStoreFolder = "test"
+            return configuration
+        }
 
         func compose(
+            configuration: LiveConfiguration? = nil,
             transcriber: any Transcriber = ScriptedTranscriber(), identity: (any InstallIdentity)? = nil
         ) -> LiveComposition {
-            let configuration = LiveConfiguration(
-                flavour: .dev, platform: .macOS, appContainer: folder, appGroup: .absent, devStoreFolder: "test",
-                environment: ["KNOT_AGENT": "1"], milestoneLevel: nil, settingsSuite: suite,
-                build: BuildInfo(version: "0.3.0", build: "1", flavour: .dev, milestoneLevel: nil))
+            var configuration =
+                configuration
+                ?? LiveConfiguration(
+                    flavour: .dev, platform: .macOS, appContainer: folder, appGroup: .absent, devStoreFolder: "test",
+                    environment: ["KNOT_AGENT": "1"], milestoneLevel: nil, settingsSuite: suite,
+                    build: BuildInfo(version: "0.3.0", build: "1", flavour: .dev, milestoneLevel: nil))
+            configuration.settingsSuite = defaultsSuite(configuration.settingsSuite)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             return LiveComposition(
                 configuration: configuration,
                 seams: .init(
                     input: InjectedAudio(), transcriber: transcriber, installSpeechModel: false,
+                    launchState: { launchState($0) },
                     cleaner: ScriptedCleaner(), installIdentity: identity))
         }
 
         func remove(_ composition: LiveComposition) {
             try? composition.gate.ports().opened.database.close()
+            let settingsSuite = composition.configuration.settingsSuite
+            UserDefaults().removePersistentDomain(forName: settingsSuite)
+            UserDefaults().removePersistentDomain(forName: defaultsSuite(composition.launchStateSuite))
             try? FileManager.default.removeItem(at: folder)
-            UserDefaults(suiteName: composition.launchStateSuite)?.removePersistentDomain(
-                forName: composition.launchStateSuite)
-            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            #if os(macOS)
+                let preferences = FileManager.default.homeDirectoryForCurrentUser.appending(
+                    path: "Library/Preferences", directoryHint: .isDirectory)
+                let prefix = "\(composition.configuration.launchStateSuitePrefix).store."
+                let settingsFile = "\(URL(fileURLWithPath: settingsSuite).lastPathComponent).plist"
+                let files = (try? FileManager.default.contentsOfDirectory(atPath: preferences.path)) ?? []
+                for file in files where file == settingsFile || (file.hasPrefix(prefix) && file.hasSuffix(".plist")) {
+                    UserDefaults().removePersistentDomain(forName: String(file.dropLast(".plist".count)))
+                    try? FileManager.default.removeItem(at: preferences.appending(path: file))
+                }
+            #endif
         }
     }
 }
