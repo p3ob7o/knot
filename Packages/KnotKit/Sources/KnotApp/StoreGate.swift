@@ -48,7 +48,7 @@ public final class StoreGate: Sendable {
 
     private struct State {
         var phase: Phase = .opening
-        var waiters: [CheckedContinuation<Ports?, Never>] = []
+        var waiters: [UUID: CheckedContinuation<Ports?, Never>] = [:]
     }
 
     private let state = Mutex(State())
@@ -67,19 +67,27 @@ public final class StoreGate: Sendable {
         }
     }
 
-    /// Waits until the store has opened, or `nil` once it failed to.
+    /// Waits until the store has opened. Returns `nil` on cancellation, failure or restore closure.
     public func opened() async -> Ports? {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Ports?, Never>) in
-            let ready: Ports?? = state.withLock { state in
-                switch state.phase {
-                case .opening:
-                    state.waiters.append(continuation)
-                    return nil
-                case .open(let ports): return .some(ports)
-                case .failed, .closedForRestore: return .some(nil)
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Ports?, Never>) in
+                let ready: Ports?? = state.withLock { state in
+                    // Cancellation can beat registration. Check under the same lock used to remove waiters.
+                    guard !Task.isCancelled else { return .some(nil) }
+                    switch state.phase {
+                    case .opening:
+                        state.waiters[id] = continuation
+                        return nil
+                    case .open(let ports): return .some(ports)
+                    case .failed, .closedForRestore: return .some(nil)
+                    }
                 }
+                if let ready { continuation.resume(returning: ready) }
             }
-            if let ready { continuation.resume(returning: ready) }
+        } onCancel: {
+            let waiter = state.withLock { $0.waiters.removeValue(forKey: id) }
+            waiter?.resume(returning: nil)
         }
     }
 
@@ -112,8 +120,8 @@ public final class StoreGate: Sendable {
         let waiters = state.withLock { state -> [CheckedContinuation<Ports?, Never>] in
             guard case .opening = state.phase else { return [] }
             state.phase = phase
-            defer { state.waiters = [] }
-            return state.waiters
+            defer { state.waiters.removeAll() }
+            return Array(state.waiters.values)
         }
         for waiter in waiters { waiter.resume(returning: ports) }
     }
@@ -123,8 +131,8 @@ public final class StoreGate: Sendable {
         -> AsyncStream<Element>
     {
         AsyncStream { continuation in
-            let task = Task {
-                guard let ports = await self.opened() else {
+            let task = Task.immediate {
+                guard let ports = await self.opened(), !Task.isCancelled else {
                     continuation.finish()
                     return
                 }

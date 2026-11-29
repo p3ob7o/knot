@@ -67,6 +67,55 @@ import Testing
         }
     #endif
 
+    @Test func cancellingPreOpenNotifierReleasesTheGate() async {
+        let gate = cancelledNotifierGate()
+        defer { gate.value?.fail(.storeDamaged) }
+        #expect(await SuiteWait.until("the cancelled notifier to release the opening gate") { gate.value == nil })
+    }
+
+    @Test func preOpenNotifierEndsWhenOpeningFails() async {
+        let gate = StoreGate()
+        let notifier = GatedProcessNotifier(gate: gate, bootstrap: UnavailableProcessNotifier())
+        let stream = notifier.storeChanges()
+        gate.fail(.storeDamaged)
+        await expectNoNotices(stream)
+    }
+
+    @Test func notifierEndsAfterStoreClosesForRestore() async throws {
+        let fixture = Fixture()
+        let composition = fixture.compose()
+        defer { fixture.remove(composition) }
+        let report = await composition.runLaunchSequence()
+        try #require(report.outcome(of: .openStore) == .done)
+        let ports = try #require(try composition.gate.closeForRestore())
+        defer { try? ports.opened.database.close() }
+        let notifier = GatedProcessNotifier(gate: composition.gate, bootstrap: UnavailableProcessNotifier())
+        await expectNoNotices(notifier.storeChanges())
+    }
+
+    private struct WeakGate: Sendable {
+        weak var value: StoreGate?
+    }
+
+    private func cancelledNotifierGate() -> WeakGate {
+        let gate = StoreGate()
+        let notifier = GatedProcessNotifier(gate: gate, bootstrap: UnavailableProcessNotifier())
+        let stream = notifier.storeChanges()
+        let consumer = Task.immediate {
+            for await _ in stream {}
+        }
+        consumer.cancel()
+        return WeakGate(value: gate)
+    }
+
+    private func expectNoNotices(_ stream: AsyncStream<Void>) async {
+        let ended = await SuiteWait.value("the process notice stream to end") {
+            var iterator = stream.makeAsyncIterator()
+            return await iterator.next() == nil
+        }
+        #expect(ended == true)
+    }
+
     @Test func adoptsRotatedDeviceIDAndProcessesOnlyThisDevicesJobs() async throws {
         let fixture = Fixture()
         let identity = FakeInstallIdentity()
@@ -81,13 +130,17 @@ import Testing
             locations: #require(composition.locations), role: .app, settingsSuite: fixture.suite,
             creation: StoreCreation(deviceID: originalID), installIdentity: identity)
         let oldSegment = try await recordSyntheticVoice(in: original)
+        let oldJob = JobID.transcribe(of: oldSegment)
+        var running = try #require(try await original.notes.jobs(for: oldSegment).first { $0.id == oldJob })
+        running.state = .running
+        let oldRunningJob = try await original.notes.saveJob(running)
         try original.database.close()
         identity.moveToAnotherDevice()
 
         let jobs = app.environment.queue.jobs()
         let report = await composition.runLaunchSequence()
         try #require(report.outcome(of: .recovery) == .done)
-        try #require(report.outcome(of: .resumeJobs) == .done)
+        #expect(report.outcome(of: .resumeJobs) == .failed(KnotError.revisionStale.code))
         let ports = try composition.gate.ports()
         let rotatedID = ports.opened.database.deviceID
         #expect(ports.opened.database.didRotateDeviceID)
@@ -101,9 +154,8 @@ import Testing
         #expect(try await ports.notes.segment(newSegment)?.segment.processingOwner == rotatedID)
         let drained = await app.environment.queue.drain(using: StraightThroughRunner()) { _ in }
         #expect(drained == .idle)
-        let oldJob = JobID.transcribe(of: oldSegment)
         let newJob = JobID.transcribe(of: newSegment)
-        #expect(try await ports.notes.jobs(for: oldSegment).first { $0.id == oldJob }?.state == .queued)
+        #expect(try await ports.notes.jobs(for: oldSegment).first { $0.id == oldJob } == oldRunningJob)
         #expect(try await ports.notes.jobs(for: newSegment).first { $0.id == newJob }?.state == .done)
         let observed = await SuiteWait.value("the prelaunch job stream to report completion") {
             for await job in jobs where job.id == newJob && job.state == .done { return true }
