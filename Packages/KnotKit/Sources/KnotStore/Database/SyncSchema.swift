@@ -24,6 +24,43 @@ extension StoreSchema {
         try db.execute(sql: "ALTER TABLE sync_record ADD COLUMN held_live_digest BLOB")
     }
 
+    static func migrateToVersion7(_ db: Database) throws {
+        try db.execute(
+            sql: """
+                ALTER TABLE sync_state ADD COLUMN inventory_zone_identity TEXT;
+                CREATE TABLE sync_opaque_record (
+                    account_digest TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    zone_identity TEXT NOT NULL,
+                    zone_name TEXT NOT NULL,
+                    record_type TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    payload BLOB NOT NULL CHECK (length(payload) >= 28),
+                    system_fields BLOB CHECK (length(system_fields) >= 28),
+                    server_date REAL,
+                    queue_id TEXT NOT NULL UNIQUE,
+                    seen_fetch TEXT,
+                    CHECK (server_date IS NOT NULL OR system_fields IS NULL),
+                    PRIMARY KEY (account_digest, environment, zone_identity, zone_name, record_type, record_id),
+                    FOREIGN KEY (account_digest, environment) REFERENCES sync_state (account_digest, environment)
+                ) WITHOUT ROWID;
+                CREATE TABLE sync_opaque_tombstone (
+                    account_digest TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    zone_identity TEXT NOT NULL,
+                    zone_name TEXT NOT NULL,
+                    record_type TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    deleted_at REAL NOT NULL,
+                    PRIMARY KEY (account_digest, environment, zone_identity, zone_name, record_type, record_id),
+                    FOREIGN KEY (account_digest, environment) REFERENCES sync_state (account_digest, environment)
+                ) WITHOUT ROWID;
+                CREATE TRIGGER sync_opaque_dequeue AFTER DELETE ON sync_opaque_record BEGIN
+                    DELETE FROM change_log WHERE record_type = 'opaque' AND record_id = OLD.queue_id;
+                END;
+                """)
+    }
+
     private static let version4 = """
         ALTER TABLE store_meta ADD COLUMN install_fingerprint BLOB;
         ALTER TABLE job ADD COLUMN owner_generation INTEGER NOT NULL DEFAULT 0;

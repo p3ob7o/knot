@@ -40,6 +40,14 @@ import Testing
             let database = try openStore(in: root)
             #expect(try version(of: .testing(root: root)) == StoreSchema.currentVersion)
             #expect(database.storeID == manifest.storeID)
+            #expect(try await database.pool.read { try $0.tableExists("sync_opaque_record") })
+            if manifest.schemaVersion == 1 {
+                #expect(StoreSchema.migrations.contains { $0.version == 7 })
+                #expect(
+                    try await database.pool.read {
+                        try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM sync_opaque_record")
+                    } == 0)
+            }
             let notes = NoteRepository(database: database)
             for note in manifest.notes {
                 #expect(try await notes.note(note) != nil, "Note \(note) of \(source.lastPathComponent)")

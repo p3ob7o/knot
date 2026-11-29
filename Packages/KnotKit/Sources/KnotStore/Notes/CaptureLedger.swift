@@ -592,6 +592,11 @@ extension StoreTransaction {
         }
         guard revision > (stored.keptRevision ?? 0) else { return false }
         let row = stored.capture
+        let leadID = SegmentID.keptSave(of: capture)
+        let lead = try segment(leadID)
+        let noteID = lead?.noteID ?? original.noteID
+        let noteGeneration = lead?.noteGeneration ?? original.noteGeneration
+        let conflictOf = lead == nil ? original.id : lead?.conflictOf
         let pieces = TextPieces.split(text)
         for (position, piece) in pieces.enumerated() {
             let id = SegmentID.keptSave(of: capture, position: position)
@@ -605,11 +610,11 @@ extension StoreTransaction {
             } else {
                 try put(
                     Segment(
-                        id: id, noteID: original.noteID, kind: .typed, noteGeneration: original.noteGeneration,
+                        id: id, noteID: noteID, kind: .typed, noteGeneration: noteGeneration,
                         origin: row.origin.source, startedAt: row.startedAt, endedAt: endingAt ?? row.endedAt,
-                        text: piece, textOrigin: .typed, state: .typed(.ready), conflictOf: original.id,
+                        text: piece, textOrigin: .typed, state: .typed(.ready), conflictOf: conflictOf,
                         revision: highestRevision(id) + 1, piece: position,
-                        pieceOf: position == 0 ? nil : SegmentID.keptSave(of: capture)))
+                        pieceOf: position == 0 ? nil : leadID))
             }
         }
         var position = pieces.count
@@ -621,7 +626,7 @@ extension StoreTransaction {
         stored.capture.revision = max(row.revision, revision)
         stored.capture.lastSavedAt = now()
         let counter = nextCounter()
-        try touch(original.noteID, counter: counter, at: now())
+        try touch(noteID, counter: counter, at: now())
         stored.receiptCounter = counter
         try put(stored)
         return true

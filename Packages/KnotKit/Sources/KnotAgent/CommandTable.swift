@@ -59,6 +59,90 @@ public enum CommandTable {
         ],
         examples: [Example(["list"]), Example(["list", "--limit", "1", "--json"])])
 
+    private static let note = Positional(
+        name: "<note>", summary: "A full note ID or a unique suffix of at least eight characters.")
+    private static let segment = Positional(
+        name: "<segment>", summary: "A full segment ID or a unique suffix of at least eight characters.")
+    private static let eitherID = Positional(
+        name: "<id>", summary: "A full note or segment ID or a unique suffix of at least eight characters.")
+    private static let text = Positional(
+        name: "<text>", summary: "The text to write. A single `-` reads standard input.")
+    private static let captureID = add.options[1]
+    private static let limit = list.options[0]
+    private static let revision = Option(
+        name: "--if-revision", value: "<revision>", kind: .revision,
+        summary: "Write only if the revision still matches.")
+    private static let exampleNote = "c789544b"
+    private static let exampleSegment = "d17c83f7"
+
+    public static let append = Command(
+        name: "append", everyday: false, needsStore: true, summary: "Appends text to one note.",
+        id: note, text: text, options: [captureID, json],
+        examples: [Example(["append", exampleNote, "Check the warranty", "--json"])])
+
+    public static let changes = Command(
+        name: "changes", everyday: false, needsStore: true,
+        summary: "Reads changes in counter order, including deletions.",
+        options: [
+            Option(
+                name: "--after", value: "<cursor>", kind: .cursor,
+                summary: "Start after this cursor. Omit it to read from the start."), limit, json,
+        ],
+        examples: [Example(["changes", "--limit", "1", "--json"])])
+
+    public static let show = Command(
+        name: "show", everyday: true, needsStore: true, summary: "Prints a note as Markdown.",
+        id: note, options: [json], examples: [Example(["show", exampleNote, "--json"])])
+
+    public static let search = Command(
+        name: "search", everyday: false, needsStore: true, summary: "Finds notes that match every word in a query.",
+        text: Positional(name: "<query>", summary: "The search text. A single `-` reads standard input."),
+        options: [limit, json], examples: [Example(["search", "dentist", "--json"])])
+
+    public static let edit = Command(
+        name: "edit", everyday: false, needsStore: true, summary: "Replaces a segment's text.",
+        id: segment, text: text, options: [revision, json],
+        examples: [Example(["edit", exampleSegment, "Call the plumber on Monday", "--json"])])
+
+    public static let title = Command(
+        name: "title", everyday: false, needsStore: true, summary: "Sets or clears a note's title.",
+        id: note, text: text,
+        options: [Option(name: "--clear", summary: "Removes the title."), revision, json],
+        examples: [
+            Example(["title", exampleNote, "Friday errands", "--json"]),
+            Example(["title", exampleNote, "--clear", "--json"]),
+        ])
+
+    public static let move = Command(
+        name: "move", everyday: false, needsStore: true,
+        summary: "Moves a segment into a new note or returns it to its former note.",
+        id: segment,
+        options: [
+            Option(
+                name: "--from", value: "<note>", kind: .id, summary: "Move only if the segment is still in this note."),
+            Option(name: "--back", summary: "Return the segment to the note it left."),
+            json,
+        ],
+        examples: [
+            Example(["move", exampleSegment, "--from", exampleNote, "--json"]),
+            Example(["move", exampleSegment, "--back", "--json"]),
+        ])
+
+    public static let delete = Command(
+        name: "delete", everyday: false, needsStore: true, summary: "Soft-deletes a note or segment.",
+        id: eitherID, options: [json], examples: [Example(["delete", exampleSegment, "--json"])])
+
+    public static let restore = Command(
+        name: "restore", everyday: false, needsStore: true,
+        summary: "Undoes a delete or brings back replaced segment text.",
+        id: eitherID, options: [json],
+        examples: [Example(["restore", exampleSegment, "--json"]), Example(["restore", exampleSegment, "--json"])])
+
+    public static let export = Command(
+        name: "export", everyday: false, needsStore: true, summary: "Streams the export to standard output.",
+        options: [Option(name: "--skip-missing", summary: "Export the files available on this device."), json],
+        examples: [Example(["export", "--json"])])
+
     public static let help = Command(
         name: "help", everyday: false, needsStore: false,
         summary: "Prints the commands, a command's usage, or an error's entry.",
@@ -67,7 +151,9 @@ public enum CommandTable {
         examples: [Example(["help", "add"]), Example(["help", "access_off", "--json"])])
 
     /// Every command, in the order of the help and of docs/cli.md.
-    public static let commands: [Command] = [status, add, list, help]
+    public static let commands: [Command] = [
+        status, add, list, append, changes, show, search, edit, title, move, delete, restore, export, help,
+    ]
 
     public static func command(named name: String) -> Command? {
         commands.first { $0.name == name }
@@ -94,6 +180,7 @@ public struct Command: Sendable, Hashable {
     /// True when the command reads or writes the store, and so checks access first.
     public let needsStore: Bool
     public let summary: String
+    public let id: Positional?
     /// The required text, when the command takes text.
     public let text: Positional?
     /// The optional argument of `help`.
@@ -102,13 +189,14 @@ public struct Command: Sendable, Hashable {
     public let examples: [Example]
 
     init(
-        name: String, everyday: Bool, needsStore: Bool, summary: String, text: Positional? = nil,
+        name: String, everyday: Bool, needsStore: Bool, summary: String, id: Positional? = nil, text: Positional? = nil,
         topic: Positional? = nil, options: [Option], examples: [Example]
     ) {
         self.name = name
         self.everyday = everyday
         self.needsStore = needsStore
         self.summary = summary
+        self.id = id
         self.text = text
         self.topic = topic
         self.options = options
@@ -122,10 +210,15 @@ public struct Command: Sendable, Hashable {
     /// The command's usage line, with the tool's name in front.
     public func usage(tool: String) -> String {
         var parts = ["\(tool) \(name)"]
-        for option in options {
+        if let id { parts.append(id.name) }
+        for option in options where name != "move" || (option.name != "--from" && option.name != "--back") {
+            if name == "title", option.name == "--clear" { continue }
             parts.append("[\(option.name)\(option.value.map { " \($0)" } ?? "")]")
         }
-        if let text { parts.append("\(text.name) | -") }
+        if name == "move" { parts.append("(--from <note> | --back)") }
+        if let text {
+            parts.append(name == "title" ? "(\(text.name) | - | --clear)" : "(\(text.name) | -)")
+        }
         if let topic { parts.append(topic.name) }
         return parts.joined(separator: " ")
     }
@@ -140,6 +233,9 @@ public struct Option: Sendable, Hashable {
         case time
         /// A full ID.
         case captureID
+        case id
+        case revision
+        case cursor
     }
 
     public let name: String

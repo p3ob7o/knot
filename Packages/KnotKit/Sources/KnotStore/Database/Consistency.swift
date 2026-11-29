@@ -83,6 +83,38 @@ extension StoreDatabase {
                     """)
             }
         }
+        if try db.tableExists("sync_opaque_record") {
+            try report(
+                "sync_opaque_invalid",
+                """
+                SELECT 1 WHERE EXISTS (
+                    SELECT 1 FROM sync_opaque_record AS r JOIN sync_control AS c ON c.singleton = 1
+                    WHERE (r.seen_fetch IS NOT NULL AND r.seen_fetch IS NOT c.fetch_id)
+                        OR (r.system_fields IS NULL AND NOT EXISTS (
+                            SELECT 1 FROM change_log AS q WHERE q.record_type = 'opaque' AND q.record_id = r.queue_id))
+                ) OR EXISTS (
+                    SELECT 1 FROM change_log AS q WHERE q.record_type = 'opaque'
+                        AND NOT EXISTS (SELECT 1 FROM sync_opaque_record AS r WHERE r.queue_id = q.record_id)
+                )
+                """)
+            try report(
+                "sync_opaque_multiple_scopes",
+                """
+                SELECT 1 WHERE 1 < (
+                    SELECT COUNT(*) FROM (SELECT DISTINCT account_digest, environment, zone_identity
+                        FROM sync_opaque_record)
+                )
+                """)
+            try report(
+                "sync_opaque_acknowledged_tombstone",
+                """
+                SELECT 1 WHERE EXISTS (
+                    SELECT 1 FROM sync_opaque_record AS r JOIN sync_opaque_tombstone AS t
+                        USING (account_digest, environment, zone_identity, zone_name, record_type, record_id)
+                    WHERE r.system_fields IS NOT NULL
+                )
+                """)
+        }
         // Capture and segment rows agree.
         try report(
             "open_capture_without_segment",

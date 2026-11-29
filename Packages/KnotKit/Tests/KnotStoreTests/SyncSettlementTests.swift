@@ -188,7 +188,7 @@ extension SyncStoreTests {
     }
 
     @Test(arguments: [false, true])
-    func consentRequeueOnlyPreservesGenuinelyEditedCaptures(edited: Bool) async throws {
+    func consentRequeueKeepsNewCapturesWhileInventoryDropsPurgedRecords(edited: Bool) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
@@ -201,6 +201,9 @@ extension SyncStoreTests {
             _ = try await replica.notes.replaceText(
                 TextReplacement(segment: id, text: "Genuine unsent edit", origin: .edited, writer: .app))
         }
+        let unsent = try await replica.notes.record(replica.captures.typed("New offline capture", from: 2, to: 3))
+        let unsentID = try #require(unsent.segmentIDs.first)
+        #expect(unsent.noteID == receipt.noteID)
         _ = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
         try await replica.sync.saveEngineState(Data([7]), generation: replica.generation)
         let next = try await replica.sync.transitionAccount(
@@ -209,14 +212,18 @@ extension SyncStoreTests {
             "synthetic-first", environment: .development, generation: next)
         #expect(try await replica.sync.engineState(generation: returned) == nil)
         try await replica.sync.answer(.accountChanged, .upload, generation: returned)
-        #expect(try await replica.sync.diagnostics().pending == 2)
+        #expect(try await replica.sync.diagnostics().pending == 3)
         let fetch = try await replica.sync.beginFetch(fullInventory: true, generation: returned)
         _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: returned)
         let segment = try #require(await replica.notes.segment(id)?.segment)
-        #expect((segment.deletedAt == nil) == edited)
-        #expect(segment.noteID == (edited ? .successor(ofDeleted: receipt.noteID) : receipt.noteID))
-        if edited { #expect(segment.text == "Genuine unsent edit") }
+        #expect(segment.deletedAt != nil)
+        #expect(segment.noteID == receipt.noteID)
+        let successor = NoteID.successor(ofDeleted: receipt.noteID)
+        let kept = try #require(await replica.notes.segment(unsentID)?.segment)
+        #expect(kept.deletedAt == nil)
+        #expect(kept.noteID == successor)
         #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
+        #expect(try await replica.sync.diagnostics().pending == 2)
     }
 
     @Test(arguments: [
@@ -239,7 +246,7 @@ extension SyncStoreTests {
 
 extension SyncStoreTests {
     @Test(arguments: [(false, false), (true, false), (false, true), (true, true)])
-    func interruptedSoftDeleteOnlyOffersALiveUploadForALocalEdit(acknowledged: Bool, edited: Bool) async throws {
+    func verifiedAbsenceAfterAHeldSoftDeleteSettlesEvenWithALocalEdit(acknowledged: Bool, edited: Bool) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
@@ -261,8 +268,8 @@ extension SyncStoreTests {
         }
 
         let pending = try await pendingAfterInterruptedFetch(replica)
-        #expect((try await replica.notes.note(receipt.noteID)?.note.deletedAt == nil) == edited)
-        #expect(pending.contains { $0.key.id == receipt.noteID.description && $0.value != nil } == edited)
+        #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
+        #expect(pending.isEmpty)
     }
 
     @Test func heldSoftDeleteReconcilesATitleNewerThanTheAcknowledgement() async throws {

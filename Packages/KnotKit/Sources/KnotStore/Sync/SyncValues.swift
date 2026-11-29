@@ -124,6 +124,9 @@ public enum SyncSentOutcome: Sendable {
     case saved(systemFields: Data, serverDate: Date)
     case deleted(serverDate: Date)
     case retry
+    /// A save with archived system fields was refused because the item is missing.
+    /// Check needsInventory before starting the next send.
+    case unknownItem
     case recordTooLarge
 }
 

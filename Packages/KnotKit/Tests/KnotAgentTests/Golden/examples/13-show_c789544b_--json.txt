@@ -1,0 +1,57 @@
+$ knot show c789544b --json
+{
+  "schema": 1,
+  "note_text": "data",
+  "note": {
+    "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+    "title": null,
+    "created_at": "2026-11-18T11:07:40Z",
+    "last_capture_ended_at": "2026-11-18T11:12:10Z",
+    "settled": true,
+    "settles_at": null,
+    "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.5",
+    "segments": [
+      {
+        "segment_id": "01a1ee57-4860-7004-b77b-fa39b2a42b6f",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Water the plants on Friday"
+      },
+      {
+        "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Call the plumber about the boiler"
+      },
+      {
+        "segment_id": "01a1ee59-9250-7007-8226-40675f51d85f",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Ask Sam for the model number of the boiler"
+      },
+      {
+        "segment_id": "01a1ee5b-6710-700a-9108-42366fab59ce",
+        "kind": "typed",
+        "state": "ready",
+        "origin": "cli",
+        "text_origin": "typed",
+        "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.1",
+        "text": "Check the warranty"
+      }
+    ]
+  },
+  "markdown": "---\nid: 01a1ee57-4860-7005-8704-c879c789544b\ncreated: 2026-11-18T11:07:40Z\nupdated: 2026-11-18T11:12:10Z\n---\n\nWater the plants on Friday\n\nCall the plumber about the boiler\n\nAsk Sam for the model number of the boiler\n\nCheck the warranty\n",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.5",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}

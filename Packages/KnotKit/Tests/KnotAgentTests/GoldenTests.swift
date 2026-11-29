@@ -12,15 +12,17 @@ import Testing
         return Golden.folder.appending(path: "examples/\(name).txt")
     }
 
-    @Test func everyExampleMatchesItsGoldenFile() async throws {
-        let runs = await TestSession.runExamples()
+    @Test("golden-tests-run-on-both-stores", .tags(.named), arguments: StoreBackend.allCases)
+    func everyExampleMatchesItsGoldenFile(_ backend: StoreBackend) async throws {
+        let runs = try await TestSession.runExamples(on: backend)
         for (index, (example, run)) in runs.enumerated() {
-            try Golden.check(run.transcript(of: example, tool: "knot"), against: Self.file(of: index, example))
+            try Golden.check(
+                run.transcript(of: example, tool: "knot"), against: Self.file(of: index, example), on: backend)
         }
     }
 
     @Test func docsAreWhatTheTableAndTheGoldenFilesGive() async throws {
-        let runs = await TestSession.runExamples()
+        let runs = try await TestSession.runExamples(on: .memory)
         try Golden.check(CLIDocs.render(runs), against: repositoryRoot().appending(path: "docs/cli.md"))
     }
 
@@ -49,11 +51,12 @@ import Testing
         return examples
     }
 
-    @Test("every-example-in-cli-docs-runs", .tags(.named))
-    func everyExampleInTheDocsRuns() async throws {
+    @Test("every-example-in-cli-docs-runs", .tags(.named), arguments: StoreBackend.allCases)
+    func everyExampleInTheDocsRuns(_ backend: StoreBackend) async throws {
+        if Golden.writing { return }
         let documented = try Self.documentedExamples()
         #expect(documented.count == CommandTable.allExamples.count, "docs/cli.md lost or gained an example.")
-        let runs = await TestSession.runExamples(documented.map(\.0))
+        let runs = try await TestSession.runExamples(documented.map(\.0), on: backend)
         for ((example, shown), (_, run)) in zip(documented, runs) {
             let printed = String(run.transcript(of: example, tool: "knot").drop { $0 != "\n" }.dropFirst())
             #expect(printed == shown, "docs/cli.md shows other than what `\(example.line(tool: "knot"))` prints.")

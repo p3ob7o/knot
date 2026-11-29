@@ -1,0 +1,6 @@
+$ knot edit 01a1ee56-5e00-7004-b77b-fa39b2a42b6f Replacement --json
+{"schema":1,"error":{"code":"segment_capture_open","message":"The segment's capture is still open in the app, so it cannot be edited, deleted or moved.","class":"failure","next":"wait_for_capture_to_end","fix":"Wait for the capture to end in the app.","retry":{"safe":true,"limit":null},"written":"nothing","exit_code":5,"context":{"segment_id":"01a1ee56-5e00-7004-b77b-fa39b2a42b6f"}}}
+[exit 5]
+$ knot delete 01a1ee56-5e00-7004-b77b-fa39b2a42b6f --json
+{"schema":1,"error":{"code":"segment_capture_open","message":"The segment's capture is still open in the app, so it cannot be edited, deleted or moved.","class":"failure","next":"wait_for_capture_to_end","fix":"Wait for the capture to end in the app.","retry":{"safe":true,"limit":null},"written":"nothing","exit_code":5,"context":{"segment_id":"01a1ee56-5e00-7004-b77b-fa39b2a42b6f"}}}
+[exit 5]

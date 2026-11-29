@@ -1,0 +1,15 @@
+$ knot move d17c83f7 --back --json
+{
+  "schema": 1,
+  "outcome": "returned",
+  "segment_id": "01a1ee59-1d20-7006-832d-ffc1d17c83f7",
+  "from_note_id": "01a1ee5e-9b60-700b-8224-5fa865e327fd",
+  "from_revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.10",
+  "note_id": "01a1ee57-4860-7005-8704-c879c789544b",
+  "to_revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.10",
+  "revision": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.2",
+  "cursor": "01a1ee56-5e00-7003-8724-6d77eff2ad7f.0.10",
+  "sync": "off",
+  "app_running": false,
+  "last_synced_at": null
+}
