@@ -8,6 +8,91 @@ import Testing
 @testable import KnotStore
 
 extension SyncStoreTests {
+    @Test func renewingConsentForAnOlderSoftDeleteRetainsTheLaterHardDeleteDate() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let first = try makeReviewPair(in: replica)
+        let second = try makeReviewPair(in: replica)
+        try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
+        try await fetchReviewDeletes([first[0], second[0]], in: replica, minute: 5)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+
+        replica.captures.clock.advance(by: 30 * 86_400)
+        let older = try [first[0], second[0]].map { try reviewSoftDelete($0, in: replica, minute: 3) }
+        try await fetchKnownRecords(
+            older + [first[1], second[1]], inventory: true, sync: replica.sync, generation: replica.generation)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+
+        try await fetchReviewDeletes([first[0]], in: replica, minute: 5)
+        let pending = try await reviewPending(in: replica, generation: replica.generation)
+        let offered = try #require(pending.first { $0.key == first[0].value.key })
+        let value = try #require(offered.value)
+        #expect(value.deletedAt == nil)
+        expectConsistent(replica.db)
+    }
+
+    @Test func keepingLocalAfterInventoryProtectsFieldsFromEqualDateReplay() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let first = try makeReviewPair(in: replica)
+        let second = try makeReviewPair(in: replica)
+        try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
+        try await fetchKnownRecords([], inventory: true, sync: replica.sync, generation: replica.generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+
+        let original = first[0]
+        let replay = SyncFetchedRecord(
+            value: original.value, systemFields: original.systemFields, serverDate: original.serverDate)
+        try await fetchKnownRecords([replay], inventory: true, sync: replica.sync, generation: replica.generation)
+        let pending = try await reviewPending(in: replica, generation: replica.generation)
+        let offered = try #require(pending.first { $0.key == original.value.key })
+        let retained = try #require(original.opaqueFields)
+        #expect(offered.opaqueFields == retained)
+        expectConsistent(replica.db)
+    }
+
+    @Test func keepingRestoredNoteClearsTagFromSoftDeleteFollowedByHardDelete() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        defer { try? replica.db.close() }
+        let first = try makeReviewPair(in: replica)
+        let second = try makeReviewPair(in: replica)
+        try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
+        try await fetchReviewDeletes([first[0]], in: replica, minute: 1)
+        guard case .note(let note) = first[0].value else { throw KnotError.unexpected }
+        _ = try await replica.notes.restore(.note(note.id))
+
+        let soft = try reviewSoftDelete(first[0], in: replica, minute: 4)
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch([soft], fetch: fetch, generation: replica.generation)
+        let deletions = [first[0], second[0]].map {
+            SyncRemoteDeletion(key: $0.value.key, serverDate: replica.captures.at(5))
+        }
+        _ = try await replica.sync.applyFetchedBatch(
+            [], deletions: deletions, fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
+        #expect(try await replica.sync.question() == question)
+        try await replica.sync.answer(question, .upload, generation: replica.generation)
+
+        let pending = try await reviewPending(in: replica, generation: replica.generation)
+        let offered = try #require(pending.first { $0.key == first[0].value.key })
+        let value = try #require(offered.value)
+        #expect(value.deletedAt == nil)
+        #expect(offered.systemFields == nil)
+        expectConsistent(replica.db)
+    }
+
     @Test func decliningHardDeletesIgnoresOlderAndEqualReplaysButAppliesLaterDeletes() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }

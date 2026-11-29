@@ -196,9 +196,11 @@ public struct SyncRepository: Sendable {
                 // the server evidence to establish absence once consent expires.
                 try tx.db.execute(
                     sql: """
-                        UPDATE sync_record SET system_fields = NULL
+                        UPDATE sync_record SET system_fields = NULL,
+                            opaque_fields_floor = COALESCE(opaque_fields_floor,
+                                CASE WHEN opaque_fields IS NOT NULL THEN server_modified_at END)
                         WHERE account_digest = ? AND environment = ? AND zone_identity = ?
-                            AND remote_deleted = 0
+                            AND (remote_deleted = 0 OR held_live_digest IS NOT NULL)
                             AND (record_type, record_id) IN (
                                 SELECT record_type, record_id FROM sync_held WHERE fetch_id = ? AND hard = 1)
                         """, arguments: zone + [fetchID])
