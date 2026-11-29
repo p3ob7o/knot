@@ -4,6 +4,7 @@ import KnotCore
 
 struct SyncPrivacy: Sendable {
     static let processInstallID = UUID()
+    static let opaqueFieldsFormat = Data("Knot opaque fields v1\0".utf8)
     private let accountKey: SymmetricKey
     private let archiveKey: SymmetricKey
     private let payloadKey: SymmetricKey
@@ -40,6 +41,29 @@ struct SyncPrivacy: Sendable {
 
     func openPayload(_ sealed: Data) throws -> Data {
         try AES.GCM.open(AES.GCM.SealedBox(combined: sealed), using: payloadKey)
+    }
+
+    func sealOpaqueFields(_ fields: Data?) throws -> Data? {
+        guard let fields else { return nil }
+        return try Self.opaqueFieldsFormat + sealPayload(fields)
+    }
+
+    func openOpaqueFields(_ sealed: Data?) throws -> Data? {
+        guard let sealed else { return nil }
+        do {
+            if sealed.starts(with: Self.opaqueFieldsFormat) {
+                return try openPayload(sealed.dropFirst(Self.opaqueFieldsFormat.count))
+            }
+            return try open(sealed)
+        } catch {
+            throw KnotError.storeDamaged
+        }
+    }
+
+    func upgradeOpaqueFields(_ sealed: Data) throws -> Data {
+        guard let fields = try openOpaqueFields(sealed) else { throw KnotError.storeDamaged }
+        if sealed.starts(with: Self.opaqueFieldsFormat) { return sealed }
+        return try Self.opaqueFieldsFormat + sealPayload(fields)
     }
 
     private func seal(_ data: Data, using key: SymmetricKey) throws -> Data {

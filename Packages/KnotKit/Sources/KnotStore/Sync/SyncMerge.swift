@@ -22,11 +22,12 @@ extension SyncMerge {
         let digest = try value.digest()
         let baseDigest: Data? = base?["synced_digest"]
         let baseFields = try tx.store.syncPrivacy.open(base?["system_fields"])
-        let baseOpaque = try tx.store.syncPrivacy.open(base?["opaque_fields"])
+        let baseOpaque = try tx.store.syncPrivacy.openOpaqueFields(base?["opaque_fields"])
         let syncedDeletedAt = Stored.date(base?["synced_deleted_at"])
         if value.deletedAt == nil {
             try supersedeHeld(key, with: record.serverDate)
         } else if let deleted = value.deletedAt {
+            if declinesReplay(base, at: record.serverDate) { return }
             let local = try tx.syncValue(key)
             if let localDate = local?.deletedAt, localDate <= deleted {
                 try tx.markServerDelete(key, at: localDate, serverDate: record.serverDate, zone: zone)
@@ -48,16 +49,25 @@ extension SyncMerge {
                 try db.execute(
                     sql: """
                         INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
-                            system_fields, opaque_fields, server_modified_at, held_live_digest)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            system_fields, opaque_fields, opaque_fields_floor, server_modified_at, held_live_digest)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id) DO UPDATE SET
-                            system_fields = excluded.system_fields, opaque_fields = excluded.opaque_fields,
+                            system_fields = excluded.system_fields,
+                            opaque_fields = CASE WHEN excluded.server_modified_at <= sync_record.opaque_fields_floor
+                                THEN sync_record.opaque_fields ELSE excluded.opaque_fields END,
+                            opaque_fields_floor = CASE WHEN excluded.server_modified_at <= sync_record.opaque_fields_floor
+                                THEN sync_record.opaque_fields_floor ELSE excluded.opaque_fields_floor END,
+                            keep_local_at = CASE WHEN sync_record.declined_delete_at >= excluded.server_modified_at
+                                THEN sync_record.keep_local_at END,
+                            declined_delete_at = CASE WHEN sync_record.declined_delete_at >= excluded.server_modified_at
+                                THEN sync_record.declined_delete_at END,
                             server_modified_at = excluded.server_modified_at, held_live_digest = excluded.held_live_digest
                         """,
                     arguments: zone + [
                         key.kind.rawValue, key.id,
                         try tx.store.syncPrivacy.seal(record.systemFields),
-                        try tx.store.syncPrivacy.seal(record.opaqueFields), record.serverDate.stored,
+                        try tx.store.syncPrivacy.sealOpaqueFields(record.opaqueFields),
+                        record.opaqueFields == nil ? record.serverDate.stored : nil, record.serverDate.stored,
                         liveDigest,
                     ])
                 return

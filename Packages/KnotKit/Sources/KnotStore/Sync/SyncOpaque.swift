@@ -180,9 +180,10 @@ extension StoreTransaction {
             sql: "DELETE FROM change_log WHERE record_type = 'opaque' AND record_id = ?", arguments: [queueID])
     }
 
-    /// A single authorized destination owns the retained records. Moving the rows avoids
-    /// resurrecting a deleted record if the device later returns to an earlier destination.
-    func requeueOpaqueRecords(in zone: StatementArguments, includeCurrent: Bool) throws {
+    /// A single authorized destination owns the retained payloads. Moving them avoids
+    /// resurrecting a deleted field or record when a device returns to an earlier destination.
+    func requeueOpaquePayloads(in zone: StatementArguments, includeCurrent: Bool) throws {
+        try rehomeKnownOpaqueFields(in: zone)
         let filter =
             includeCurrent ? "" : "AND NOT (r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?)"
         let arguments: StatementArguments = includeCurrent ? [] : zone
@@ -200,6 +201,108 @@ extension StoreTransaction {
                     system_fields = NULL, server_date = NULL, seen_fetch = NULL
                 WHERE NOT (\(Self.opaqueZonePredicate))
                 """, arguments: zone + zone)
+    }
+
+    private func rehomeKnownOpaqueFields(in zone: StatementArguments) throws {
+        let knownFields = """
+            (opaque_fields IS NOT NULL OR opaque_fields_floor IS NOT NULL)
+                AND record_type IN ('note', 'segment', 'setting')
+            """
+        let sources = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT account_digest, environment, zone_identity, record_type, record_id, opaque_fields,
+                    COALESCE(opaque_fields_floor, server_modified_at) AS fields_date,
+                    (\(Self.opaqueZonePredicate)) AS is_destination
+                FROM sync_record AS r
+                WHERE \(knownFields)
+                    AND EXISTS (SELECT 1 FROM change_log AS c
+                        WHERE c.record_type = r.record_type AND c.record_id = r.record_id)
+                    AND CASE record_type
+                        WHEN 'note' THEN EXISTS (SELECT 1 FROM note WHERE id = r.record_id AND sendable = 1)
+                        WHEN 'segment' THEN EXISTS (SELECT 1 FROM segment WHERE id = r.record_id
+                            AND state NOT IN ('typed.draft', 'voice.recording', 'ink.drawing'))
+                        WHEN 'setting' THEN EXISTS (SELECT 1 FROM setting WHERE key = r.record_id)
+                    END
+                ORDER BY remote_deleted, fields_date DESC, is_destination DESC,
+                    account_digest, environment, zone_identity
+                """, arguments: zone)
+        var moved: Set<SyncRecordKey> = []
+        for source in sources {
+            guard let kind = SyncRecordKind(rawValue: source["record_type"]) else { throw KnotError.storeDamaged }
+            let key = SyncRecordKey(kind, source["record_id"])
+            let archive: Data? = source["opaque_fields"]
+            let fields = try archive.map(store.syncPrivacy.upgradeOpaqueFields)
+            guard moved.insert(key).inserted else { continue }
+            if source["is_destination"] as Bool { continue }
+            let fieldsDate = (source["fields_date"] as Double?) ?? Date.distantPast.stored
+            // A destination's live server evidence still applies. A tombstone for a
+            // record we are uploading anew supplies no baseline for that upload.
+            try db.execute(
+                sql: """
+                    INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
+                        opaque_fields, opaque_fields_floor)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id)
+                    DO UPDATE SET opaque_fields = excluded.opaque_fields,
+                        opaque_fields_floor = MAX(COALESCE(sync_record.server_modified_at, excluded.opaque_fields_floor),
+                            excluded.opaque_fields_floor)
+                    """, arguments: zone + [kind.rawValue, key.id, fields, fieldsDate])
+            // A tombstone still governs a locally trashed record. Only a live upload
+            // with no held live evidence starts again without the old tombstone.
+            try db.execute(
+                sql: """
+                    UPDATE sync_record SET system_fields = NULL, synced_digest = NULL, synced_text_digest = NULL,
+                        synced_deleted_at = NULL, synced_version = NULL, server_modified_at = NULL,
+                        server_deleted_at = NULL, remote_deleted = 0
+                    WHERE \(Self.opaqueZonePredicate) AND record_type = ? AND record_id = ?
+                        AND remote_deleted = 1 AND held_live_digest IS NULL AND CASE record_type
+                            WHEN 'note' THEN EXISTS (SELECT 1 FROM note
+                                WHERE id = sync_record.record_id AND deleted_at IS NULL)
+                            WHEN 'segment' THEN EXISTS (SELECT 1 FROM segment
+                                WHERE id = sync_record.record_id AND deleted_at IS NULL)
+                            ELSE 1 END
+                    """, arguments: zone + [kind.rawValue, key.id])
+        }
+        for source in sources where !(source["is_destination"] as Bool) {
+            try db.execute(
+                sql: """
+                    UPDATE sync_record SET opaque_fields = NULL, opaque_fields_floor = NULL
+                    WHERE \(Self.opaqueZonePredicate) AND record_type = ? AND record_id = ?
+                    """,
+                arguments: [
+                    source["account_digest"] as String, source["environment"] as String,
+                    source["zone_identity"] as String, source["record_type"] as String, source["record_id"] as String,
+                ])
+        }
+    }
+
+    static func rekeyLegacyOpaqueFields(in db: Database, privacy: SyncPrivacy) throws {
+        let format = SyncPrivacy.opaqueFieldsFormat
+        let legacy = try Row.fetchAll(
+            db,
+            sql: """
+                SELECT account_digest, environment, zone_identity, record_type, record_id, opaque_fields
+                FROM sync_record WHERE substr(opaque_fields, 1, ?) != ?
+                """, arguments: [format.count, format])
+        for row in legacy {
+            let fields: Data
+            do {
+                fields = try privacy.upgradeOpaqueFields(row["opaque_fields"])
+            } catch let error as KnotError where error == .storeDamaged {
+                // The archives may belong to a different install. Keep their bytes in the copy.
+                continue
+            }
+            try db.execute(
+                sql: """
+                    UPDATE sync_record SET opaque_fields = ? WHERE \(opaqueZonePredicate)
+                        AND record_type = ? AND record_id = ?
+                    """,
+                arguments: [
+                    fields, row["account_digest"] as String, row["environment"] as String,
+                    row["zone_identity"] as String, row["record_type"] as String, row["record_id"] as String,
+                ])
+        }
     }
 
     static func resetOpaqueArchives(in db: Database) throws {

@@ -11,6 +11,44 @@ import Testing
 /// the first milestone, made from c2a1315b, and the owner's devices hold stores at it: every
 /// later build must open such a store and keep everything in it.
 @Suite struct MigrationTests {
+    @Test func requeueFlagsMigrateWithoutChangingVersionSevenEvidence() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let locations = StoreLocations.testing(root: folders.make())
+        let identity = StoreInstallIdentity(id: UUID())
+        let old = try StoreDatabase.open(
+            locations: locations, role: .app, migrations: Array(StoreSchema.migrations.prefix(7)),
+            installIdentity: identity)
+        let scope = old.syncPrivacy.partition("synthetic-account")
+        let zone = UUID().uuidString
+        let opaque = try #require(try old.syncPrivacy.sealOpaqueFields(Data([22])))
+        try await old.pool.write { db in
+            try db.execute(
+                sql: """
+                    INSERT INTO sync_state (account_digest, environment) VALUES (?, 'development');
+                    INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
+                        opaque_fields, server_modified_at)
+                    VALUES (?, 'development', ?, 'setting', 'append_window', ?, 100);
+                    """, arguments: [scope, scope, zone, opaque])
+        }
+        try old.close()
+
+        let migrated = try StoreDatabase.open(locations: locations, role: .app, installIdentity: identity)
+        defer { try? migrated.close() }
+        #expect(try version(of: locations) == 8)
+        #expect(
+            try await migrated.pool.read { db in
+                try Bool.fetchOne(
+                    db,
+                    sql: """
+                        SELECT keep_local_at IS NULL AND declined_delete_at IS NULL AND opaque_fields_floor IS NULL
+                            AND opaque_fields = ? AND server_modified_at = 100
+                        FROM sync_record WHERE account_digest = ? AND zone_identity = ?
+                        """, arguments: [opaque, scope, zone])
+            } == true)
+        expectConsistent(migrated)
+    }
+
     /// A store at each earlier version, including the first milestone's schema, each
     /// with a voice segment and its recording, a typed note and a job in flight, migrate to the
     /// newest version: every note, segment, asset and job reads as it did, the cursor stands where
