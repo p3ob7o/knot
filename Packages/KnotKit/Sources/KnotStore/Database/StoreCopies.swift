@@ -110,10 +110,11 @@ public enum StoreCopies {
     /// dropped; without it, a copy there is replaced. The partial file of a copy is never
     /// another's to remove: the app removes what a dead writer left when it opens the store.
     static func makeCopy(
-        of reader: any DatabaseReader, to destination: URL, files: some CopyFiles, publishing: StoreFiles? = nil,
+        of store: StoreDatabase, to destination: URL, files: some CopyFiles, publishing: StoreFiles? = nil,
         hooks: StoreHooks, killPoint: StoreKillPoint? = nil
     ) throws {
-        try reader.read { db in
+        try store.pool.read { db in
+            try store.checkToolTransaction(db)
             try makeCopy(
                 of: db, to: destination, files: files, publishing: publishing, hooks: hooks, killPoint: killPoint)
         }
@@ -623,7 +624,7 @@ extension StoreDatabase {
             // to that folder. Sync the file and its containing folder without opening ancestors.
             let exportFiles = ExportCopyFiles(layer: fileLayer)
             try exportFiles.requireVacant(target)
-            try StoreCopies.makeCopy(of: pool, to: target, files: exportFiles, hooks: hooks)
+            try StoreCopies.makeCopy(of: self, to: target, files: exportFiles, hooks: hooks)
         } catch {
             throw StoreErrors.knotError(error)
         }
@@ -639,7 +640,7 @@ extension StoreDatabase {
         let copy = StoreCopies.dailyCopy(locations, day: day)
         do {
             if !FileManager.default.fileExists(atPath: copy.path) {
-                try StoreCopies.makeCopy(of: pool, to: copy, files: files, publishing: publishing, hooks: hooks)
+                try StoreCopies.makeCopy(of: self, to: copy, files: files, publishing: publishing, hooks: hooks)
             }
             try fileLayer.syncFile(copy)
             try fileLayer.syncFolder(copy.deletingLastPathComponent())

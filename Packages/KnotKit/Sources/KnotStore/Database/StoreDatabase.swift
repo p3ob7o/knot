@@ -88,6 +88,9 @@ public final class StoreDatabase: Sendable {
     public let deviceID: DeviceID
     /// Whether opening this store replaced the restored device ID.
     public let didRotateDeviceID: Bool
+    let role: StoreRole
+    let expectedSchemaVersion: Int
+    let toolAccessCheck: (@Sendable () -> Bool)?
     let secret: StoreSecret
     let pool: DatabasePool
     let files: StoreFiles
@@ -106,7 +109,8 @@ public final class StoreDatabase: Sendable {
     private init(
         locations: StoreLocations, meta: StoreMeta, pool: DatabasePool, files: StoreFiles, layer: any FileLayer,
         hooks: StoreHooks, clock: any WallClock, ids: any IDGenerator, installID: UUID?,
-        didRotateDeviceID: Bool, syncTriggers: SyncTriggerGate
+        didRotateDeviceID: Bool, syncTriggers: SyncTriggerGate, role: StoreRole, expectedSchemaVersion: Int,
+        toolAccessCheck: (@Sendable () -> Bool)?
     ) {
         self.locations = locations
         self.storeID = meta.storeID
@@ -122,6 +126,9 @@ public final class StoreDatabase: Sendable {
         self.ids = ids
         self.installIdentity = StoreInstallIdentity(id: installID ?? meta.deviceID.uuid)
         self.didRotateDeviceID = didRotateDeviceID
+        self.role = role
+        self.expectedSchemaVersion = expectedSchemaVersion
+        self.toolAccessCheck = toolAccessCheck
         // A local-signing build has no durable Keychain secret. Its fallback must
         // never derive archive keys from the device ID that a backup exposes.
         self.syncPrivacy = SyncPrivacy(
@@ -141,11 +148,13 @@ public final class StoreDatabase: Sendable {
     /// - Parameters:
     ///   - migrations: the migrations this build applies. Shipping code passes none; a test
     ///     passes a later step of its own to exercise a migration.
+    ///   - toolAccessCheck: the opt-in check to run inside each tool transaction after open.
     public static func open(
         locations: StoreLocations, role: StoreRole, clock: any WallClock = SystemWallClock(),
         ids: any IDGenerator = SystemIDGenerator(), creation: StoreCreation = StoreCreation(),
         migrations: [StoreSchema.Migration] = StoreSchema.migrations, hooks: StoreHooks = StoreHooks(),
-        fileLayer: any FileLayer = PosixFileLayer(), installIdentity: (any InstallIdentity)? = nil
+        fileLayer: any FileLayer = PosixFileLayer(), installIdentity: (any InstallIdentity)? = nil,
+        toolAccessCheck: (@Sendable () -> Bool)? = nil
     ) throws(KnotError) -> StoreDatabase {
         let files = locations.durableFiles(layer: fileLayer)
         let latest = migrations.last?.version ?? 0
@@ -199,7 +208,8 @@ public final class StoreDatabase: Sendable {
             if role == .app { try recordGeneration(meta.generation, in: locations, files: files) }
             return StoreDatabase(
                 locations: locations, meta: meta, pool: pool, files: files, layer: fileLayer, hooks: hooks,
-                clock: clock, ids: ids, installID: installID, didRotateDeviceID: rotated, syncTriggers: syncTriggers)
+                clock: clock, ids: ids, installID: installID, didRotateDeviceID: rotated, syncTriggers: syncTriggers,
+                role: role, expectedSchemaVersion: latest, toolAccessCheck: toolAccessCheck)
         } catch {
             try? pool.close()
             throw StoreErrors.knotError(error)
@@ -427,6 +437,16 @@ public final class StoreDatabase: Sendable {
 
     static func userVersion(_ db: Database) throws -> Int {
         try Int.fetchOne(db, sql: "PRAGMA user_version") ?? 0
+    }
+
+    /// Run inside the reader's snapshot or the writer's transaction, before touching store rows.
+    func checkToolTransaction(_ db: Database) throws {
+        guard role == .tool else { return }
+        assert(db.isInsideTransaction)
+        guard toolAccessCheck?() ?? true else { throw KnotError.accessOff }
+        let version = try Self.userVersion(db)
+        if version > expectedSchemaVersion { throw KnotError.storeNewerThanBuild }
+        if version < expectedSchemaVersion { throw KnotError.storeOlderThanTool }
     }
 
     /// iOS file protection: `completeUntilFirstUserAuthentication` on the database and its

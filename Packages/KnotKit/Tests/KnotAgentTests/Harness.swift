@@ -106,6 +106,7 @@ struct TestSession {
                 locations: locations, role: .app, settingsSuite: suite, clock: clock, ids: ids,
                 creation: StoreCreation(deviceID: device, generation: generation))
             try created.database.close()
+            UserDefaults(suiteName: suite)?.set(true, forKey: SettingKey.commandLineAccess.rawValue)
             let opened = try OpenedStore.open(
                 locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids)
             sqlite = opened

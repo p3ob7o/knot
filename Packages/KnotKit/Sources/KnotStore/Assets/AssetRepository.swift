@@ -113,6 +113,7 @@ public final class AssetRepository: AssetStore {
         let id = asset.description
         do {
             try await database.pool.write { db in
+                try database.checkToolTransaction(db)
                 let named =
                     try Bool.fetchOne(
                         db,
@@ -253,7 +254,8 @@ extension NoteRepository {
     func markAvailable(_ asset: Asset) async throws(KnotError) {
         let id = asset.id.description
         do {
-            try await database.pool.write { db in
+            try await database.pool.write { [database] db in
+                try database.checkToolTransaction(db)
                 try db.execute(sql: "UPDATE asset SET availability = 'local' WHERE id = ?", arguments: [id])
             }
         } catch {

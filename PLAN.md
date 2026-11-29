@@ -218,6 +218,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-10 | 2 | The second-process rules, the sync columns, the interface for sync and device identity | SP-3; SP-4; WP-02 PR 3 |
 | WP-10 | 10d | SQLite store metadata, indexed note and segment ID suffix lookup, and the read-only placement forecast | WP-10 PR 2; the contract pull request that adds CLI status and lookup |
 | WP-10 | 10e | Durable opaque sync records and reconciliation of verified server purges | WP-10 PR 2; WP-10d |
+| WP-10 | 10f | Check tool access and schema version inside each store transaction | WP-10e |
 | WP-11 | 1 | Typed and voice captures through the engine, and the engine's line discipline | WP-05 |
 | WP-11 | 11a | The engine's tests made steady: tests that failed now and then on loaded runs wait for what they read, and one outcome of the random interleavings is a stated limit | WP-11 PR 1 |
 | WP-11 | 11b | A recording whose file reached `Assets/` before its capture ended reaches the stream: one that recovery could never finish, found by the soak, cured | WP-11 PR 1 |

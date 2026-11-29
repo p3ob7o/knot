@@ -22,6 +22,7 @@ extension StoreDatabase {
             return try pool.writeWithoutTransaction { db in
                 var problems: [ConsistencyProblem] = []
                 try db.inTransaction {
+                    try checkToolTransaction(db)
                     problems = try Self.problems(in: db)
                     return .rollback
                 }
@@ -232,6 +233,7 @@ extension StoreDatabase {
     public func dailyCounts() throws(KnotError) -> [String: [String: Int]] {
         do {
             return try pool.read { db in
+                try checkToolTransaction(db)
                 var counts: [String: [String: Int]] = [:]
                 for row in try Row.fetchAll(db, sql: "SELECT day, name, value FROM counter") {
                     counts[row["day"] as String, default: [:]][row["name"] as String] = row["value"] as Int

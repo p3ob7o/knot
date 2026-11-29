@@ -15,15 +15,26 @@ public struct OpenedStore: Sendable {
 
     /// Opens the store at `locations` and makes its ports.
     ///
-    /// - Parameter settingsSuite: the named defaults suite of this device's settings.
+    /// - Parameters:
+    ///   - settingsSuite: the named defaults suite of this device's settings.
+    ///   - toolAccessCheck: overrides the tool's default check of command-line access in the suite.
     public static func open(
         locations: StoreLocations, role: StoreRole, settingsSuite: String, clock: any WallClock = SystemWallClock(),
         ids: any IDGenerator = SystemIDGenerator(), creation: StoreCreation = StoreCreation(),
-        hooks: StoreHooks = StoreHooks(), installIdentity: (any InstallIdentity)? = nil
+        hooks: StoreHooks = StoreHooks(), installIdentity: (any InstallIdentity)? = nil,
+        toolAccessCheck: (@Sendable () -> Bool)? = nil
     ) throws(KnotError) -> OpenedStore {
+        let accessCheck: (@Sendable () -> Bool)?
+        if role == .tool, toolAccessCheck == nil {
+            accessCheck = {
+                UserDefaults(suiteName: settingsSuite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true
+            }
+        } else {
+            accessCheck = toolAccessCheck
+        }
         let database = try StoreDatabase.open(
             locations: locations, role: role, clock: clock, ids: ids, creation: creation, hooks: hooks,
-            installIdentity: installIdentity)
+            installIdentity: installIdentity, toolAccessCheck: accessCheck)
         return try OpenedStore(database: database, settingsSuite: settingsSuite)
     }
 

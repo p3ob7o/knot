@@ -32,7 +32,10 @@ public final class StoreSettings: SettingsStore {
         guard UserDefaults(suiteName: suiteName) != nil else { throw KnotError.unexpected }
         let synced: Synced
         do {
-            synced = try database.pool.read { db in try Self.synced(in: db) }
+            synced = try database.pool.read { db in
+                try database.checkToolTransaction(db)
+                return try Self.synced(in: db)
+            }
         } catch {
             throw StoreErrors.knotError(error)
         }
@@ -66,7 +69,10 @@ public final class StoreSettings: SettingsStore {
     public func load() async throws(KnotError) -> Settings {
         let synced: Synced
         do {
-            synced = try await database.pool.read { db in try Self.synced(in: db) }
+            synced = try await database.pool.read { [database] db in
+                try database.checkToolTransaction(db)
+                return try Self.synced(in: db)
+            }
         } catch {
             throw StoreErrors.knotError(error)
         }
@@ -105,6 +111,7 @@ public final class StoreSettings: SettingsStore {
         let suiteName = suiteName
         do {
             try await database.pool.write { [self] db in
+                try database.checkToolTransaction(db)
                 try synced.write(in: db)
                 db.afterNextTransaction { _ in
                     if let device { Self.writeDevice(device, suiteName: suiteName) }
