@@ -41,12 +41,14 @@ The window's first read opened both stores at counter 0. From Terminal, the owne
 | Check | `group.com.p3ob7o.knot.dev` | `<team>.com.p3ob7o.knot.dev` |
 |---|---|---|
 | Store container | `~/Library/Group Containers/group.com.p3ob7o.knot.dev/` | `~/Library/Group Containers/<team>.com.p3ob7o.knot.dev/` |
-| `probe` (Team-ID form adds `--team-group`) | Sandboxed, store opened, WAL, counter 0, zero notes, origin `none` | Sandboxed, store opened, WAL, counter 0, zero notes, origin `none` |
+| `probe` (Team-ID form adds `--team-group`) | `sandboxed: true`, `bundleID: "com.p3ob7o.knot.dev.cli"`, `sandboxContainerID: "com.p3ob7o.knot.dev.cli"`, store opened, WAL, counter 0, zero notes, origin `none` | `sandboxed: true`, `bundleID: "com.p3ob7o.knot.dev.cli"`, same sandbox container ID by launch configuration, store opened, WAL, counter 0, zero notes, origin `none` |
 | `add synthetic` (Team-ID form adds `--team-group`) | Store opened, `wrote: true`, `posted: true`, counter 0 → 1, one note, origin `cli` | Store opened, `wrote: true`, `posted: true`, counter 0 → 1, one note, origin `cli` |
 | `cleanup` (Team-ID form adds `--team-group`) | Removed `spike.sqlite`, its WAL and SHM files, and `SP3-spike/`. Nothing left. | Removed the same files and folder from the Team-ID container. Nothing left. |
 | System consent dialogs | Zero on app launch and all CLI calls | Zero on app launch and all CLI calls |
 
-Both forms passed the distribution-signed direct store access check. Both CLI writes happened while the app was running and reported a successful post. The owner did not inspect the window's post-`add` `(moved)` text during the TestFlight sitting. The live `notify_post` to app refresh was observed in the development-signed run.
+Both probes returned the tool's bundle ID from its embedded Info.plist at runtime after TestFlight signing and launch. The sitting record quotes the sandbox container ID for the `group.` probe. Both invocations launched the same signed executable in its own sandbox. The `--team-group` flag selects the shared store after sandbox setup.
+
+Both TestFlight forms passed direct reads and writes (`store: opened`, `wrote: true`, counter 0 → 1), Darwin notification posting (`posted: true`), and cleanup (`left: []`), with zero consent dialogs. The app was running during both writes. The owner did not inspect the post-`add` `(moved)` window text required by the [code-half sitting procedure](../notes/SP-3.md#the-distribution-signed-check-prepared). The development-signed run supplied the live cross-process refresh evidence. The owner confirmed the Gate G3 decision on the combined evidence.
 
 ### Privacy manifests
 
@@ -108,6 +110,6 @@ The spike uses no API introduced in OS 26 or OS 27. The following declarations w
 
 The owner confirmed at Gate G3 on 2026-11-29 UTC:
 
-- Use direct SQLite access from the independently sandboxed bare executable in `Contents/MacOS`. The direct route passed the distribution-signed access check. No XPC route is needed.
+- Use direct SQLite access from the independently sandboxed bare executable in `Contents/MacOS`. Both group forms passed direct reads and writes in the distribution-signed build. The development-signed run verified the window refresh. No XPC route is needed.
 - Use `group.com.p3ob7o.knot` for milestone, shipping TestFlight and Mac App Store builds, matching iOS and watchOS under D34. Use `$(TeamIdentifierPrefix)com.p3ob7o.knot.dev` for local development builds with an app group. The spike's internal TestFlight upload used the development identifier and proved both group forms.
 - Write `knot export` to standard output.
