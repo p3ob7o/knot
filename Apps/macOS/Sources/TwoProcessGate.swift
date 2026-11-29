@@ -94,23 +94,28 @@
                 index += 1
                 observation.visitedCount = index
                 if predicate(element), isVisible(element, in: window) { return true }
+                // AppKit can put private cell proxies in its typed accessibility arrays.
                 append(element.accessibilityChildren() ?? [])
-                append(element.accessibilityChildrenInNavigationOrder() ?? [])
                 if let view = element as? NSView { append(view.subviews) }
-                if let table = element as? NSTableView { append(table.accessibilityVisibleRows() ?? []) }
+                if let table = element as? NSTableView {
+                    for row in 0..<table.numberOfRows {
+                        if let view = table.rowView(atRow: row, makeIfNecessary: false) { append([view]) }
+                    }
+                }
             }
             return false
         }
 
         private static func isVisible(_ element: any NSAccessibilityProtocol, in window: NSWindow) -> Bool {
-            let frame = element.accessibilityFrame()
+            var frame = element.accessibilityFrame()
             if let view = element as? NSView {
                 guard view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }
                 if frame.isEmpty {
-                    return window.convertToScreen(view.convert(view.bounds, to: nil)).intersects(window.frame)
+                    frame = window.convertToScreen(view.convert(view.bounds, to: nil))
                 }
             }
-            return frame.intersects(window.frame)
+            let overlap = frame.intersection(window.frame)
+            return !overlap.isNull && overlap.width > 0 && overlap.height > 0
         }
 
         private static func reportIncompleteObservation() {
