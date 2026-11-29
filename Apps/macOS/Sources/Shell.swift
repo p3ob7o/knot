@@ -249,12 +249,23 @@ extension SurfaceProblem {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let shell = Shell()
     private var menuBar: MacMenuBar?
+    #if DEBUG
+        private var gateTermination: (any DispatchSourceSignal)?
+    #endif
     static let quitLimit: Duration = .seconds(3)
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(shell.isTestLaunch ? .regular : .accessory)
+        #if DEBUG
+            if TwoProcessGate.isEnabled {
+                // The scene's .presented launch behavior opens the window without a menu action.
+                gateTermination = TwoProcessGate.listenForTermination(shell: shell)
+                shell.start()
+                return
+            }
+        #endif
         let menuBar = MacMenuBar(
             newNote: { [weak self] in
                 self?.shell.panel.showTyping()

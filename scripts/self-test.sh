@@ -508,7 +508,7 @@ fi
 team_repo="$scratch/team-repo"
 mkdir -p "$team_repo"
 git -C "$team_repo" init --quiet
-printf 'KNOT_SIGNING = team\nDEVELOPMENT_TEAM = SELFTEST01\n' >"$scratch/Team.xcconfig"
+printf 'KNOT_SIGNING = team\nDEVELOPMENT_TEAM = SELFTEST01 // synthetic team\n' >"$scratch/Team.xcconfig"
 printf 'nothing to find\n' >"$team_repo/clean.txt"
 git -C "$team_repo" add clean.txt
 team_id_status() {
@@ -1622,9 +1622,12 @@ printf 'some code\0-KnotSomethingElse\0more code\n' >"$da/clean"
 debug_list="$(python3 -I -B "$KNOT_SCRIPTS/lib/knot_tool.py" debug-arguments 2>&1 || true)"
 debug_holds="$(bash -c 'source "$1"; knot_debug_arguments_in "$2" "$3"' _ "$KNOT_SCRIPTS/lib/common.sh" "$da/holds" "$debug_list" 2>&1 || true)"
 debug_clean="$(bash -c 'source "$1"; knot_debug_arguments_in "$2" "$3" && echo found' _ "$KNOT_SCRIPTS/lib/common.sh" "$da/clean" "$debug_list" 2>&1 || true)"
-if [[ $(grep -c . <<<"$debug_list") == 9 && $debug_list == *"-KnotPreview"*"-KnotEnterLine"* &&
-    $debug_holds == "-KnotTemporaryStore" && -z $debug_clean ]]; then
-    pass "the scan for debug launch arguments finds one of the list's names in a file, by name, and nothing in a clean one"
+printf '%s\0' KNOT_TWO_PROCESS_GATE KNOT_TWO_PROCESS_NOTE KNOT_TWO_PROCESS_CLEANUP >"$da/two-process"
+debug_gate="$(knot_debug_arguments_in "$da/two-process" "$debug_list" || true)"
+if [[ $debug_list == *"-KnotPreview"*"-KnotEnterLine"* &&
+    $debug_holds == "-KnotTemporaryStore" && -z $debug_clean &&
+    $debug_gate == $'KNOT_TWO_PROCESS_CLEANUP\nKNOT_TWO_PROCESS_GATE\nKNOT_TWO_PROCESS_NOTE' ]]; then
+    pass "the Release scan finds debug launch arguments and all three two-process keys"
 else
     fail "the scan for debug launch arguments: the list '$debug_list'; a file that holds one '$debug_holds'; a clean one '$debug_clean'"
 fi
@@ -1753,7 +1756,7 @@ for old, new in (
      '    options=none\n    runner=record_step'),
     (base_check, 'true ||'),
     ('depth_out="$(cd "$KNOT_ROOT" && tool depth --base "$BASE")"',
-     'depth_out="$(printf \'depth=%s\\nmac_ui=0\\nsoak=0\\nhosted=0\\nreason=the self-test\\n\' "$KNOT_SELF_TEST_DEPTH")"'),
+     'depth_out="$(printf \'depth=%s\\nmac_ui=0\\nsoak=0\\nhosted=0\\ntwo_process=%s\\nreason=the self-test\\n\' "$KNOT_SELF_TEST_DEPTH" "${KNOT_SELF_TEST_TWO_PROCESS:-0}")"'),
 ):
     assert old in text, old
     text = text.replace(old, new)
@@ -1770,16 +1773,61 @@ step_list() { # step_list <name> <depth> <verify arguments…>: the steps the ti
 list_quick="$(step_list quick - --quick)"
 list_full="$(step_list full - --full --skip mac-ui)"
 list_leaf="$(step_list leaf leaf --gate --branch wp/01-self-test --package WP-01)"
+list_cli="$(KNOT_SELF_TEST_TWO_PROCESS=1 step_list cli leaf --gate --branch wp/34-self-test --package WP-34)"
 list_everything="$(step_list everything everything --gate --branch wp/01-self-test --package WP-01)"
 list_documents="$(step_list documents documents --gate --branch wp/01-self-test --package WP-01)"
 if [[ $list_quick == *"package-test "* && $list_quick != *"package-test-strict"* &&
     $list_full == *"package-test package-test-strict "* && $list_leaf == *"package-test package-test-strict "* &&
     $list_everything == *"package-test package-test-strict "* && -n $list_documents && $list_documents != *"package-test"* &&
-    $list_full == *" launch live-smoke " && $list_everything == *" launch live-smoke " &&
+    $list_full == *" launch two-process live-smoke " && $list_everything == *" launch two-process live-smoke " &&
     $list_quick != *"live-smoke"* && $list_leaf != *"live-smoke"* && $list_documents != *"live-smoke"* ]]; then
     pass "package-test-strict follows package-test in --full and the gate's leaf and everything depths, and is in neither --quick nor a gate of documents; live-smoke comes last in --full and the everything depth, after launch and mac-ui"
 else
     fail "the steps of each tier: quick '$list_quick'; full '$list_full'; gate leaf '$list_leaf'; everything '$list_everything'; documents '$list_documents'"
+fi
+if [[ $list_cli == *" launch two-process " && $list_quick != *"two-process"* &&
+    $list_leaf != *"two-process"* && $list_documents != *"two-process"* ]]; then
+    pass "two-process also runs for CLI changes at the leaf depth and stays out of quick, other leaves and documents"
+else
+    fail "two-process selection: quick '$list_quick'; CLI '$list_cli'; other leaf '$list_leaf'; documents '$list_documents'"
+fi
+
+# Run the real guard with no signing or build. A fallback Local.xcconfig must not turn
+# the two-process build on. Use the scratch tree so no real preferences or build logs move.
+two_process_skip() {
+    env KNOT_TREE="$pl/tree" "$pl/scripts/verify.sh" --in-step two-process >"$pl/two-process.out" 2>&1
+}
+for team_config in "" "$pl/missing.xcconfig"; do
+    code=0
+    (
+        unset KNOT_TEAM_CONFIG
+        if [[ -n $team_config ]]; then export KNOT_TEAM_CONFIG="$team_config"; fi
+        export KNOT_LOCAL_CONFIG="$pl/ignored.xcconfig"
+        : >"$KNOT_LOCAL_CONFIG"
+        two_process_skip
+    ) || code=$?
+    expected="KNOT_TEAM_CONFIG is unset."
+    [[ -z $team_config ]] || expected="KNOT_TEAM_CONFIG does not name a file."
+    if [[ $code == 3 ]] && grep -qF "$expected" "$pl/two-process.out"; then
+        pass "two-process skips before building when $expected"
+    else
+        fail "two-process should skip with status 3 when $expected"
+    fi
+done
+
+# Pass the same leading override as the two-process caller, through the real wrapper.
+xcb_code="$(sed -n '/^xcb() {$/,/^}$/p' "$KNOT_SCRIPTS/verify.sh")"
+xcb_paths="$(
+    xcodebuild() { printf '%s\n' "$@"; }
+    eval "$xcb_code"
+    knot_limit 10 xcb "$scratch/xcb-default.log" -scheme Knot-macOS
+    knot_limit 10 xcb "$scratch/xcb-isolated.log" -derivedDataPath "$scratch/isolated DerivedData" -scheme Knot-macOS
+    sed -n '/^-derivedDataPath$/{n;p;}' "$scratch/xcb-default.log" "$scratch/xcb-isolated.log"
+)"
+if [[ $xcb_paths == "$KNOT_DERIVED"$'\n'"$scratch/isolated DerivedData" ]]; then
+    pass "xcb passes one DerivedData path with the default or the two-process override"
+else
+    fail "xcb must pass one DerivedData path per build"
 fi
 
 # The team's ID leaves the logs the scripts keep, by pattern: the lines Xcode writes on a
@@ -1889,9 +1937,11 @@ forms="$(
         "        [String] $fake_team" 'Apple Development: Someone ('"$fake_team"')' |
         env -u KNOT_TEAM_CONFIG -u KNOT_LOCAL_CONFIG bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh"
 )"
-printf 'DEVELOPMENT_TEAM = %s\n' "$fake_team" >"$scratch/Owner.xcconfig"
+printf 'DEVELOPMENT_TEAM = %s // synthetic team\n' "$fake_team" >"$scratch/Owner.xcconfig"
 loose="a note that names $fake_team where no key stands before it"
 literal="$(printf '%s\n' "$loose" | KNOT_TEAM_CONFIG="$scratch/Owner.xcconfig" bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh")"
+prefix="$(printf 'KNOT_MAC_TEAM_PREFIX_team=%s.\n' "$fake_team" |
+    KNOT_TEAM_CONFIG="$scratch/Owner.xcconfig" knot_filter_team)"
 unknown="$(printf '%s\n' "$loose" | env -u KNOT_TEAM_CONFIG -u KNOT_LOCAL_CONFIG bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh")"
 # A tree into which bootstrap linked the configuration knows the ID too, with neither
 # variable set, as the team-ID step falls back to it.
@@ -1900,8 +1950,8 @@ cp "$scratch/Owner.xcconfig" "$scratch/linked-tree/.build/config/Local.xcconfig"
 linked="$(printf '%s\n' "$loose" | env -u KNOT_TEAM_CONFIG -u KNOT_LOCAL_CONFIG KNOT_TREE="$scratch/linked-tree" \
     bash -c 'source "$1"; knot_filter_team' _ "$KNOT_SCRIPTS/lib/common.sh")"
 if [[ $forms != *"$fake_team"* && $(grep -c -e '<TEAM>' <<<"$forms") == 4 && $literal == "${loose/$fake_team/<TEAM>}" &&
-    $linked == "$literal" && $unknown == "$loose" ]]; then
-    pass "the filter masks the quoted wildcard, a plist string, codesign's value and a certificate's name, and the known ID anywhere, from a variable or the linked configuration"
+    $linked == "$literal" && $unknown == "$loose" && $prefix == 'KNOT_MAC_TEAM_PREFIX_team=<TEAM>.' ]]; then
+    pass "the filter masks the known ID, including the Mac team prefix from an inline-commented configuration"
 else
     fail "the filter left an ID in: $forms / $literal / $linked"
 fi

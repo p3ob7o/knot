@@ -241,6 +241,9 @@ public struct NoticeActionStyle: ViewModifier {
 /// three dismissible rows on setting up a way to capture.
 public struct FirstRunView: View {
     @Environment(\.knotTheme) private var theme
+    #if DEBUG && os(macOS)
+        var initialLoadFinished = false
+    #endif
     let content: FirstRunContent
     let onDismiss: (SetupRow) -> Void
     let onOpen: ((SetupRow) -> Void)?
@@ -291,6 +294,9 @@ public struct FirstRunView: View {
             VStack(alignment: .leading, spacing: theme.spacing.loose) {
                 Text("No notes yet", bundle: .module)
                     .font(theme.type[.rowTitle])
+                    #if DEBUG && os(macOS)
+                        .accessibilityIdentifier(initialLoadFinished ? "stream.empty.loaded" : "stream.empty")
+                    #endif
                 if let line = content.syncLine {
                     Text(line)
                         .font(theme.type[.banner])

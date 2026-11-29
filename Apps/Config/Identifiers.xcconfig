@@ -14,11 +14,13 @@ KNOT_BUNDLE_ID_dev = com.p3ob7o.knot.dev
 KNOT_APP_GROUP_milestone = group.com.p3ob7o.knot
 KNOT_APP_GROUP_dev = group.com.p3ob7o.knot.dev
 
-// The Mac's app-group form stays open until SP-3 reports: a bare executable cannot carry
-// the provisioning profile that a `group.` app group needs, so the Team-ID form
-// ($(TeamIdentifierPrefix)com.p3ob7o.knot) may be the only route for the `knot` tool.
+// SP-3 verified the Team-ID group under development signing and the group. form under
+// distribution signing. Local ad hoc builds carry neither group.
+// Resolve the prefix for Info.plist too, including for the bare tool without a profile.
+KNOT_MAC_TEAM_PREFIX_team = $(DEVELOPMENT_TEAM).
+TeamIdentifierPrefix[sdk=macosx*] = $(KNOT_MAC_TEAM_PREFIX_$(KNOT_SIGNING))
 KNOT_MAC_APP_GROUP_milestone = $(KNOT_APP_GROUP_milestone)
-KNOT_MAC_APP_GROUP_dev = $(KNOT_APP_GROUP_dev)
+KNOT_MAC_APP_GROUP_dev = $(TeamIdentifierPrefix)com.p3ob7o.knot.dev
 
 KNOT_CLOUD_CONTAINER_milestone = iCloud.com.p3ob7o.knot
 KNOT_CLOUD_CONTAINER_dev = iCloud.com.p3ob7o.knot.dev
@@ -41,7 +43,8 @@ KNOT_DISPLAY_NAME_dev = Knot Dev
 
 KNOT_BUNDLE_ID = $(KNOT_BUNDLE_ID_$(KNOT_FLAVOUR))
 KNOT_APP_GROUP = $(KNOT_APP_GROUP_$(KNOT_FLAVOUR))
-KNOT_MAC_APP_GROUP = $(KNOT_MAC_APP_GROUP_$(KNOT_FLAVOUR))
+KNOT_MAC_APP_GROUP_team = $(KNOT_MAC_APP_GROUP_$(KNOT_FLAVOUR))
+KNOT_MAC_APP_GROUP = $(KNOT_MAC_APP_GROUP_$(KNOT_SIGNING))
 KNOT_CLOUD_CONTAINER = $(KNOT_CLOUD_CONTAINER_$(KNOT_FLAVOUR))
 KNOT_TOOL_NAME = $(KNOT_TOOL_NAME_$(KNOT_FLAVOUR))
 KNOT_TOOL_FILE = $(KNOT_TOOL_FILE_$(KNOT_FLAVOUR))

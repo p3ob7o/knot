@@ -201,7 +201,7 @@ knot_macos_label() {
 # for agent builds. Scripts run on macOS's bash 3.2, so arrays are set, not printed.
 knot_xcodebuild_settings() {
     KNOT_XCODEBUILD=(
-        -derivedDataPath "$KNOT_DERIVED"
+        -derivedDataPath "${1:-$KNOT_DERIVED}"
         -clonedSourcePackagesDirPath "$KNOT_SOURCE_PACKAGES"
         KNOT_SIGNING=local
     )
@@ -744,6 +744,7 @@ KNOT_TEAM_FILTER='
         if ($config ne "" && open(my $file, "<", $config)) {
             local $/;
             my $text = <$file>;
+            $text =~ s{//[^\r\n]*}{}g;
             ($main::team) = $text =~ /^\s*DEVELOPMENT_TEAM\s*=\s*([A-Z0-9]{10})\s*$/m;
         }
     }

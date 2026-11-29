@@ -439,6 +439,12 @@ def cmd_depth(base):
     print(f"recorder_sim={'1' if recorder_sim else '0'}")
     print(f"soak={'1' if soak else '0'}")
     print(f"mac_ui={'1' if mac_ui else '0'}")
+    # At the leaf depth the CLI and MCP modules need the live app/tool proof too.
+    two_process = depth == "everything" or any(
+        path.startswith(("Packages/KnotKit/Sources/KnotAgent/", "Packages/KnotKit/Sources/knot/"))
+        for path in files
+    )
+    print(f"two_process={'1' if two_process else '0'}")
     print(f"changed={len(files)}")
     print("reason=" + ", ".join(reasons))
     return 0
@@ -772,8 +778,9 @@ DEBUG_ARGUMENTS = (
     "-KnotPreview", "-KnotTemporaryStore", "-KnotEnterLine", "-KnotInjectedAudio",
     "-KnotPreviewEndsAtLimit", "-KnotPreviewHoldsFirstConversion", "-KnotPreviewPressGap",
     "-KnotPreviewStartFails", "-KnotWithoutAnimations",
+    "KNOT_TWO_PROCESS_GATE", "KNOT_TWO_PROCESS_NOTE", "KNOT_TWO_PROCESS_CLEANUP",
 )
-DEBUG_ARGUMENT = re.compile(r'"(-Knot[A-Za-z]+)"')
+DEBUG_ARGUMENT = re.compile(r'"(-Knot[A-Za-z]+|KNOT_TWO_PROCESS_[A-Z_]+)"')
 STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
 TEST_CANCEL = re.compile(r"\bTest\s*(?:\.\s*Case\s*)?\.\s*cancel\s*\(")
 LIBRARY_EXEMPT = ("Packages/KnotKit/Sources/knot/", "Packages/KnotKit/Sources/knot-eval/",
@@ -931,7 +938,8 @@ def cmd_team_id(team_config):
     team = None
     if team_config and os.path.exists(team_config):
         with open(team_config) as f:
-            match = re.search(r"^\s*DEVELOPMENT_TEAM\s*=\s*([A-Z0-9]{10})\s*$", f.read(), re.M)
+            config = re.sub(r"//[^\r\n]*", "", f.read())
+            match = re.search(r"^\s*DEVELOPMENT_TEAM\s*=\s*([A-Z0-9]{10})\s*$", config, re.M)
             team = match.group(1) if match else None
     if not team:
         print(f"team-id: no local configuration with a team ID at {team_config or 'KNOT_TEAM_CONFIG or KNOT_LOCAL_CONFIG'}, so the check did not run")

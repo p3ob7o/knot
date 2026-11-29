@@ -24,6 +24,9 @@ struct MainWindow: View {
                 stream: shell.stream, search: shell.search, showsInlineSearch: false,
                 isRestoring: syncStatus == .fetching && !restoredStream, open: shell.open
             )
+            #if DEBUG
+                .gateStreamAccessibility(enabled: TwoProcessGate.isEnabled)
+            #endif
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
             .background(theme.colors[.background])
@@ -132,6 +135,11 @@ struct MainWindow: View {
                 if !shell.stream.rows.isEmpty { restoredStream = true }
             }
         }
+        #if DEBUG
+            .task {
+                if TwoProcessGate.isEnabled { await TwoProcessGate.observeWindow(shell: shell) }
+            }
+        #endif
     }
 
     private func noteActions(for record: NoteRecord) -> some View {

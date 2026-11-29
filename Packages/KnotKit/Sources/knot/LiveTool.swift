@@ -51,16 +51,33 @@
             return (nil, group)
         }
 
-        func open(output: any TextOutput, refreshAccess: Bool = false) throws(KnotError) -> AgentContext {
+        func open(
+            output: any TextOutput, refreshAccess: Bool = false,
+            groupContainer: (String) -> URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)
+        ) throws(KnotError) -> AgentContext {
             guard gates.isOpen(.commandLine) else { throw KnotError.accessOff }
             let (override, suite) = try settingsSelection()
+            #if DEBUG
+                if environment["KNOT_TWO_PROCESS_GATE"] != nil {
+                    guard usesTwoProcessGateConsent, override == nil, !refreshAccess else {
+                        throw KnotError.devStoreFolderInvalid
+                    }
+                }
+            #endif
 
             // The opt-in is device-local. Check it before even resolving the store's folder.
             let consent = CommandLineConsent(suite: suite)
+            #if DEBUG
+                let gateAccess: (@Sendable () -> Bool)? =
+                    if override == nil, !refreshAccess, usesTwoProcessGateConsent { { true } } else { nil }
+            #else
+                let gateAccess: (@Sendable () -> Bool)? = nil
+            #endif
             let hasAccess =
-                refreshAccess
-                ? consent.isOn()
-                : UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true
+                gateAccess?()
+                ?? (refreshAccess
+                    ? consent.isOn()
+                    : UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true)
             guard hasAccess else { throw KnotError.accessOff }
             let locations: StoreLocations
             if let override {
@@ -73,15 +90,21 @@
             } else {
                 locations = try StoreLocations.resolve(
                     flavour: flavour, platform: .macOS, appContainer: .applicationSupportDirectory,
-                    appGroup: .present(
-                        container: FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suite)),
+                    appGroup: .present(container: groupContainer(suite)),
                     devStoreFolder: worktree, environment: environment)
             }
 
             let store = try OpenedStore.open(
-                locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids)
-            let settings: any SettingsStore =
-                refreshAccess ? MCPSettings(store: store.settings, consent: consent) : store.settings
+                locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids,
+                toolAccessCheck: gateAccess)
+            let settings: any SettingsStore
+            if let accessCheck = gateAccess {
+                settings = ConsentSettings(store: store.settings, accessCheck: accessCheck)
+            } else if refreshAccess {
+                settings = ConsentSettings(store: store.settings, accessCheck: consent.isOn)
+            } else {
+                settings = store.settings
+            }
             return AgentContext(
                 tool: tool, notes: store.notes, settings: settings, gates: gates,
                 clock: clock, ids: ids, notifier: store.notifier, launchID: launchID,
@@ -89,6 +112,21 @@
                 speech: LocalSpeechReadiness(settings: store.settings),
                 assets: ExportAssets(store: store.assets, notes: store.notes, locations: locations),
                 store: locations.database.path, input: StandardInput(), output: output)
+        }
+
+        // The isolated gate build grants consent only in this process, including for the
+        // transaction's recheck. Persisted values in the group suite take precedence over
+        // the argument domain, and writing the setting there would affect other builds.
+        private var usesTwoProcessGateConsent: Bool {
+            #if DEBUG
+                let prefix = "two-process-"
+                guard flavour == .dev, ProcessSigns.isAgent(environment),
+                    let worktree, worktree.hasPrefix(prefix), environment["KNOT_TWO_PROCESS_GATE"] == worktree
+                else { return false }
+                return UUID(uuidString: String(worktree.dropFirst(prefix.count))) != nil
+            #else
+                return false
+            #endif
         }
 
         private static func isTemporary(_ url: URL) -> Bool {
@@ -131,13 +169,13 @@
         }
     }
 
-    private struct MCPSettings: SettingsStore {
+    private struct ConsentSettings: SettingsStore {
         let store: StoreSettings
-        let consent: CommandLineConsent
+        let accessCheck: @Sendable () -> Bool
 
         func load() async throws(KnotError) -> Settings {
             var settings = try await store.load()
-            settings.commandLineAccess = consent.isOn()
+            settings.commandLineAccess = accessCheck()
             return settings
         }
 

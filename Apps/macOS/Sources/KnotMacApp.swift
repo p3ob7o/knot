@@ -2,6 +2,25 @@ import AppKit
 import SwiftUI
 
 @main
+enum KnotMacMain {
+    @MainActor
+    static func main() {
+        #if DEBUG
+            if TwoProcessGate.isEnabled {
+                if ProcessInfo.processInfo.environment["KNOT_TWO_PROCESS_CLEANUP"] == "1" {
+                    exit(TwoProcessGate.cleanUp() ? 0 : 1)
+                }
+                guard TwoProcessGate.syncIsOff else {
+                    let message = "two-process: refused because sync could not be confirmed off in the shared group\n"
+                    FileHandle.standardError.write(Data(message.utf8))
+                    exit(1)
+                }
+            }
+        #endif
+        KnotMacApp.main()
+    }
+}
+
 struct KnotMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
