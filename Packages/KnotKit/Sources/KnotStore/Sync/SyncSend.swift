@@ -93,7 +93,8 @@ extension SyncRepository {
                     let candidate = try SyncPendingRecord(
                         key: key, value: remoteDeleted && value?.deletedAt != nil ? nil : value?.wireValue,
                         systemFields: tx.store.syncPrivacy.open(row["system_fields"]),
-                        opaqueFields: tx.store.syncPrivacy.open(row["opaque_fields"]), version: version, ticket: UUID())
+                        opaqueFields: tx.store.syncPrivacy.openOpaqueFields(row["opaque_fields"]),
+                        version: version, ticket: UUID())
                     if requirePublishedAttachment, case .segment(let segment, _) = candidate.value,
                         segment.deletedAt == nil, let id = segment.assetID, let asset = try tx.asset(id),
                         asset.availability == .local,
@@ -193,6 +194,14 @@ extension SyncRepository {
 }
 
 extension StoreTransaction {
+    // SyncCore starts a new inventory once its persisted consent is this old.
+    var keepLocalConsentCutoff: Double { now().stored - 30 * 86_400 }
+
+    func hasActiveKeepLocalConsent(_ evidence: Row?) -> Bool {
+        guard let date: Double = evidence?["keep_local_at"] else { return false }
+        return date > keepLocalConsentCutoff
+    }
+
     func recoverUnknownItem(
         _ record: SyncPendingRecord, zone: StatementArguments, partition: StatementArguments
     ) throws {
@@ -207,6 +216,7 @@ extension StoreTransaction {
         guard let archive = record.systemFields else { return }
         guard try store.syncPrivacy.open(prior?["system_fields"]) == archive else { return }
         if key.kind == .note || key.kind == .segment,
+            !hasActiveKeepLocalConsent(prior),
             (prior?["synced_digest"] as Data?) != nil || (prior?["held_live_digest"] as Data?) != nil
         {
             // A failed save alone cannot distinguish a purge from zone loss. Fetch
@@ -301,22 +311,38 @@ extension StoreTransaction {
             sql: """
                 INSERT INTO sync_record (account_digest, environment, zone_identity, record_type, record_id,
                     system_fields, synced_digest, synced_text_digest, synced_deleted_at, synced_version, remote_deleted,
-                    server_modified_at, server_deleted_at, opaque_fields)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    server_modified_at, server_deleted_at, opaque_fields, opaque_fields_floor)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (account_digest, environment, zone_identity, record_type, record_id) DO UPDATE SET
                     system_fields = excluded.system_fields, synced_digest = excluded.synced_digest,
                     synced_text_digest = excluded.synced_text_digest, synced_deleted_at = excluded.synced_deleted_at,
                     synced_version = excluded.synced_version,
                     remote_deleted = excluded.remote_deleted, server_modified_at = excluded.server_modified_at,
                     server_deleted_at = excluded.server_deleted_at,
-                    opaque_fields = excluded.opaque_fields, held_live_digest = NULL
+                    opaque_fields = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        AND excluded.server_modified_at <= sync_record.opaque_fields_floor THEN sync_record.opaque_fields
+                        ELSE excluded.opaque_fields END,
+                    opaque_fields_floor = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        AND excluded.server_modified_at <= sync_record.opaque_fields_floor
+                        THEN sync_record.opaque_fields_floor ELSE excluded.opaque_fields_floor END,
+                    keep_local_at = CASE WHEN excluded.synced_version IS NULL AND excluded.synced_digest IS NOT NULL
+                        AND excluded.synced_deleted_at IS NULL
+                        THEN sync_record.keep_local_at END,
+                    declined_delete_at = CASE WHEN excluded.synced_digest IS NOT NULL AND (
+                        (excluded.synced_version IS NULL AND excluded.synced_deleted_at IS NULL)
+                        OR (excluded.synced_version IS NOT NULL
+                            AND excluded.server_modified_at <= sync_record.declined_delete_at))
+                        THEN sync_record.declined_delete_at END,
+                    held_live_digest = NULL
                 WHERE sync_record.server_modified_at IS NULL
                     OR sync_record.server_modified_at <= excluded.server_modified_at
                 """,
             arguments: zone + [
                 key.kind.rawValue, key.id, try store.syncPrivacy.seal(fields), digest, text,
                 softDeletedAt?.stored, version, digest == nil,
-                serverDate.stored, digest == nil ? serverDate.stored : nil, try store.syncPrivacy.seal(opaque),
+                serverDate.stored, digest == nil ? serverDate.stored : nil,
+                try store.syncPrivacy.sealOpaqueFields(opaque),
+                digest != nil && opaque == nil ? serverDate.stored : nil,
             ])
     }
 

@@ -41,7 +41,7 @@ extension SyncRepository {
                 let zone = try control.activeZone(), let partition = control.partition
             else { throw KnotError.cancelled }
             return try tx.store.syncTriggers.duringApply {
-                var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
+                var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString, inventory: control.inventory)
                 for record in records {
                     try tx.observeServerDate(record.serverDate, partition: partition)
                     if control.inventory { try merge.see(record.value.key) }
@@ -49,7 +49,7 @@ extension SyncRepository {
                 }
                 for deletion in deletions {
                     try tx.observeServerDate(deletion.serverDate, partition: partition)
-                    guard try !merge.hasNewerSave(deletion.key, than: deletion.serverDate) else { continue }
+                    guard try !merge.supersedesDeletion(deletion.key, at: deletion.serverDate) else { continue }
                     try merge.hold(deletion.key, at: deletion.serverDate, serverDate: deletion.serverDate, hard: true)
                 }
                 for record in opaqueRecords {
@@ -127,7 +127,7 @@ extension SyncRepository {
             guard everyZoneSucceeded else { return [] }
             guard (0...1).contains(largeDeleteShare) else { throw KnotError.unexpected }
             return try tx.store.syncTriggers.duringApply {
-                var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString)
+                var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString, inventory: control.inventory)
                 let state = try control.state()
                 if control.inventory {
                     let newest = try merge.inventoryHorizon(observed: state?["newest_server_date"])
@@ -203,6 +203,7 @@ struct SyncMerge {
     let tx: StoreTransaction
     let zone: StatementArguments
     let fetchID: String
+    let inventory: Bool
     var queued: Set<SyncRecordKey> = []
     var touched: Set<NoteID> = []
     var settingsChanged = false
@@ -265,11 +266,11 @@ struct SyncMerge {
                 SELECT r.record_type, r.record_id
                 FROM sync_record AS r
                 WHERE r.account_digest = ? AND r.environment = ? AND r.zone_identity = ?
-                    AND r.record_type IN ('note', 'segment')
+                    AND r.record_type IN ('note', 'segment') AND (r.keep_local_at IS NULL OR r.keep_local_at <= ?)
                     AND (r.held_live_digest IS NOT NULL OR (r.remote_deleted = 0 AND r.synced_digest IS NOT NULL))
                     AND NOT EXISTS (SELECT 1 FROM sync_seen AS s WHERE s.fetch_id = ?
                         AND s.record_type = r.record_type AND s.record_id = r.record_id)
-                """, arguments: zone + [fetchID])
+                """, arguments: zone + [tx.keepLocalConsentCutoff, fetchID])
         for row in missing {
             guard let kind = SyncRecordKind(rawValue: row["record_type"]) else { throw KnotError.storeDamaged }
             let key = SyncRecordKey(kind, row["record_id"])
@@ -295,8 +296,20 @@ struct SyncMerge {
         return try tx.syncValue(key)?.digest() != prior
     }
 
-    func hasNewerSave(_ key: SyncRecordKey, than date: Date) throws -> Bool {
-        let known: Double? = try tx.evidence(key, zone: zone)?["server_modified_at"]
+    func supersedesDeletion(_ key: SyncRecordKey, at date: Date) throws -> Bool {
+        let evidence = try tx.evidence(key, zone: zone)
+        if declinesReplay(evidence, at: date) { return true }
+        return try hasNewerSave(key, than: date, known: evidence?["server_modified_at"])
+    }
+
+    func declinesReplay(_ evidence: Row?, at date: Date) -> Bool {
+        guard let declined: Double = evidence?["declined_delete_at"], declined >= date.stored else { return false }
+        // A fresh inventory can reconsider expired consent. Incremental replays
+        // and equal-date acknowledgements still honor the recorded deletion date.
+        return !inventory || (evidence?["keep_local_at"] as Double?) == nil || tx.hasActiveKeepLocalConsent(evidence)
+    }
+
+    private func hasNewerSave(_ key: SyncRecordKey, than date: Date, known: Double?) throws -> Bool {
         if let known, known > date.stored { return true }
         guard key.kind == .segment else { return false }
         return try Bool.fetchOne(
@@ -349,8 +362,15 @@ struct SyncMerge {
             let date = Date(stored: row["deleted_at"])
             let serverDate = Date(stored: row["server_date"])
             let hard: Bool = row["hard"]
-            guard try !hasNewerSave(key, than: serverDate) else { continue }
-            if hard, kind == .segment, try isUnsentCapture(key) { continue }
+            let evidence = try tx.evidence(key, zone: zone)
+            // Explicit replays were filtered on arrival. An inventory can independently
+            // establish absence even when its newest observed date equals a declined event.
+            guard try !hasNewerSave(key, than: serverDate, known: evidence?["server_modified_at"]) else { continue }
+            if hard, kind == .segment, try isUnsentCapture(key),
+                (evidence?["declined_delete_at"] as Double?) == nil
+            {
+                continue
+            }
             if hard, kind == .setting || kind == .asset, try hasUnsentEdit(key) { continue }
             if !hard, try tx.isPurged(key) { continue }
             let softRecord: SyncFetchedRecord?

@@ -145,7 +145,7 @@ extension SyncRepository {
             let value = SyncValue.asset(metadata)
             guard let row = try tx.evidence(value.key, zone: zone) else { return false }
             let digest: Data? = row["synced_digest"]
-            let intent = try tx.store.syncPrivacy.open(row["opaque_fields"])
+            let intent = try tx.store.syncPrivacy.openOpaqueFields(row["opaque_fields"])
             return try (digest ?? intent) == value.digest()
         }
     }
