@@ -337,21 +337,28 @@ final class StoreTransaction {
 
     func put(_ job: Job) throws { try JobRows.upsert(job, in: db) }
 
-    func mayApplyProcessing(_ segment: Segment, kind: JobKind, job: JobID? = nil) throws -> Bool {
+    func jobGeneration(_ id: JobID) throws -> Int? {
+        try Int.fetchOne(db, sql: "SELECT owner_generation FROM job WHERE id = ?", arguments: [id.description])
+    }
+
+    /// Keep the last revision for deterministic job IDs. A fresh enqueue replaces the
+    /// retired row and advances its revision so old worker snapshots remain invalid.
+    func supersedeJobs(for segment: Segment) throws {
+        try db.execute(
+            sql: """
+                UPDATE job SET state = 'done', revision = revision + 1, owner_generation = -1
+                WHERE segment_id = ? AND owner_generation >= 0
+                """, arguments: [segment.id.description])
+    }
+
+    func mayApplyProcessing(_ segment: Segment, kind: JobKind, execution: Job?) throws -> Bool {
         if let owner = segment.processingOwner, owner != store.deviceID { return false }
-        if let job {
-            let generation = try Int.fetchOne(
-                db, sql: "SELECT owner_generation FROM job WHERE id = ?",
-                arguments: [job.description])
-            return generation == segment.ownerGeneration
-        }
-        // The existing cleanup/recognition ports do not carry a job ID. Once an earlier
-        // generation has a job of this kind, an unversioned callback cannot prove it is fresh.
-        let generations = try Int.fetchAll(
-            db, sql: "SELECT owner_generation FROM job WHERE segment_id = ? AND kind = ?",
-            arguments: [segment.id.description, kind.rawValue])
-        return generations.isEmpty
-            ? segment.ownerGeneration == 0 : generations.allSatisfy { $0 == segment.ownerGeneration }
+        guard let execution else { return segment.ownerGeneration == 0 }
+        guard execution.segmentID == segment.id, execution.kind == kind,
+            let current = try job(execution.id), current.segmentID == segment.id,
+            current.kind == kind, current.state == .running, current.revision == execution.revision
+        else { return false }
+        return try jobGeneration(current.id) == segment.ownerGeneration
     }
 
     // MARK: History

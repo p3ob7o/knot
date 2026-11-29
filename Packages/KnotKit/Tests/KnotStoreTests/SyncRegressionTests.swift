@@ -93,14 +93,15 @@ extension SyncStoreTests {
         #expect(try await replica.sync.question() == nil)
     }
 
-    @Test func softDeleteSettlesWithoutDiscardingTheOpenCapture() async throws {
+    @Test(arguments: [4.0, 5.0, 6.0])
+    func softDeleteSettlesWithoutDiscardingTheOpenCapture(deletionMinute: Double) async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
         let draft = replica.captures.draft("Synthetic open text", at: 5)
         let receipt = try await replica.notes.record(draft)
         var deleted = try #require(await replica.notes.note(receipt.noteID)?.note)
-        deleted.deletedAt = replica.captures.at(4)
+        deleted.deletedAt = replica.captures.at(deletionMinute)
         let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
         _ = try await replica.sync.applyFetchedBatch(
             [replica.incoming(.note(deleted), minute: 6)], fetch: fetch, generation: replica.generation)
@@ -368,10 +369,19 @@ extension SyncStoreTests {
                 replica.incoming(.segment(voice, assetUpload: nil)), replica.incoming(.segment(ink, assetUpload: nil)),
             ],
             fetch: fetch, generation: replica.generation)
-        let transcribe = try await replica.notes.saveJob(
-            Job(id: .transcribe(of: voiceID), segmentID: voiceID, kind: .transcribe))
-        _ = try await replica.notes.saveJob(Job(id: .clean(of: voiceID), segmentID: voiceID, kind: .clean))
-        _ = try await replica.notes.saveJob(Job(id: replica.captures.ids.make(), segmentID: inkID, kind: .recognise))
+        let drafts = [
+            Job(id: .transcribe(of: voiceID), segmentID: voiceID, kind: .transcribe),
+            Job(id: .clean(of: voiceID), segmentID: voiceID, kind: .clean),
+            Job(id: replica.captures.ids.make(), segmentID: inkID, kind: .recognise),
+        ]
+        func start(_ draft: Job) async throws -> Job {
+            var job = try await replica.notes.saveJob(draft)
+            job.state = .running
+            return try await replica.notes.saveJob(job)
+        }
+        let oldTranscribe = try await start(drafts[0])
+        let oldClean = try await start(drafts[1])
+        let oldRecognise = try await start(drafts[2])
         let another: DeviceID = replica.captures.ids.make()
         let recognition = InkRecognition(
             text: "Stale synthetic recognition",
@@ -387,20 +397,50 @@ extension SyncStoreTests {
                     replica.incoming(.segment(ink, assetUpload: nil), minute: Double(generation)),
                 ],
                 fetch: fetch, generation: replica.generation)
-            #expect(try await replica.notes.applyRecognition(recognition, to: inkID).segment.text.isEmpty)
+            await expectFailure(.revisionStale) { try await replica.notes.applyRecognition(recognition, to: inkID) }
         }
+        #expect(try await replica.notes.jobs(for: nil).isEmpty)
+        let transcribe = try await start(drafts[0])
+        let clean = try await start(drafts[1])
+        let recognise = try await start(drafts[2])
+        #expect(transcribe.revision > oldTranscribe.revision)
+        #expect(clean.revision > oldClean.revision)
+        #expect(recognise.revision > oldRecognise.revision)
+
         let transcription = TranscriptionRun(
-            startsAt: .zero, pieces: [], resumeAt: .seconds(1),
+            startsAt: .zero, pieces: [TranscriptPiece(text: "Fresh transcript", range: .zero..<(.seconds(1)))],
+            resumeAt: nil,
             provenance: TranscriptionProvenance(engine: "synthetic", locale: "en", osBuild: "synthetic"))
+        let cleanup = CleanupResult(
+            outcome: .cleaned(body: "Fresh cleanup"), title: nil,
+            provenance: CleanupProvenance(osBuild: "synthetic"), modelName: "synthetic")
+        await expectFailure(.revisionStale) {
+            try await replica.notes.appendTranscript(transcription, to: voiceID, execution: oldTranscribe)
+        }
+        await expectFailure(.revisionStale) {
+            try await replica.notes.applyCleanup(cleanup, to: voiceID, execution: oldClean)
+        }
+        await expectFailure(.revisionStale) {
+            try await replica.notes.applyRecognition(recognition, to: inkID, execution: oldRecognise)
+        }
         await expectFailure(.revisionStale) {
             try await replica.notes.appendTranscript(transcription, to: voiceID, job: transcribe.id)
         }
-        #expect(try await replica.notes.jobs(for: voiceID).allSatisfy { $0.state == .done })
-        let cleanup = CleanupResult(
-            outcome: .cleaned(body: "Stale synthetic cleanup"), title: nil,
-            provenance: CleanupProvenance(osBuild: "synthetic"), modelName: "synthetic")
-        #expect(try await replica.notes.applyCleanup(cleanup, to: voiceID).textReplaced == false)
-        await expectFailure(.revisionStale) { try await replica.notes.saveJob(transcribe) }
+        await expectFailure(.revisionStale) { try await replica.notes.applyCleanup(cleanup, to: voiceID) }
+        await expectFailure(.revisionStale) { try await replica.notes.saveJob(oldTranscribe) }
         #expect(try await replica.notes.segment(voiceID)?.segment.rawTranscript == nil)
+        #expect(try await replica.notes.segment(inkID)?.segment.text.isEmpty == true)
+
+        let appended = try await replica.notes.appendTranscript(transcription, to: voiceID, execution: transcribe)
+        #expect(appended.segment.rawTranscript == "Fresh transcript")
+        let cleaned = try await replica.notes.applyCleanup(cleanup, to: voiceID, execution: clean)
+        #expect(cleaned.segment.segment.text == "Fresh cleanup")
+        let freshRecognition = InkRecognition(text: "Fresh recognition", provenance: recognition.provenance)
+        let recognised = try await replica.notes.applyRecognition(freshRecognition, to: inkID, execution: recognise)
+        #expect(recognised.segment.text == "Fresh recognition")
+        for var job in [clean, recognise] {
+            job.state = .done
+            #expect(try await replica.notes.saveJob(job).state == .done)
+        }
     }
 }

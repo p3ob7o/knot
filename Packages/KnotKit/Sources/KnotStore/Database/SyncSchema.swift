@@ -90,6 +90,7 @@ extension StoreSchema {
             record_id TEXT NOT NULL,
             account_digest TEXT NOT NULL,
             environment TEXT NOT NULL,
+            zone_identity TEXT NOT NULL,
             deleted_at REAL NOT NULL,
             server_date REAL NOT NULL,
             PRIMARY KEY (record_type, record_id),

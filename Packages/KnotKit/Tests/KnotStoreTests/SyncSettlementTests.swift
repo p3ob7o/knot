@@ -1,0 +1,238 @@
+import Foundation
+import GRDB
+import KnotCore
+import KnotFakes
+import KnotTestSupport
+import Testing
+
+@testable import KnotStore
+
+extension SyncStoreTests {
+    @Test(arguments: [true, false])
+    func aFetchedEchoProtectsAnUnacknowledgedDeleteFromAFastClock(isNote: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let recorded = try await replica.record()
+        let id = try #require(recorded.segmentIDs.first)
+        _ = try await replica.notes.delete(isNote ? .note(recorded.noteID) : .segment(id))
+        let value: SyncValue
+        if isNote {
+            value = .note(try #require(await replica.notes.note(recorded.noteID)?.note))
+        } else {
+            value = .segment(try #require(await replica.notes.segment(id)?.segment), assetUpload: nil)
+        }
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(value, minute: 2)], fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        replica.captures.clock.advance(by: 40 * 86_400)
+        _ = try await replica.notes.purge(before: replica.captures.clock.now())
+        #expect(try await replica.notes.note(recorded.noteID) != nil)
+        #expect(try await replica.notes.segment(id) != nil)
+    }
+
+    @Test func heldHardDeleteAgesTheActualLocalDateAndCreatesNoClockForAMissingRecord() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        _ = try await replica.notes.delete(.note(receipt.noteID))
+        let old = try #require(await replica.notes.note(receipt.noteID)?.note.deletedAt)
+        let missing: NoteID = replica.captures.ids.make()
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [],
+            deletions: [receipt.noteID, missing].map {
+                SyncRemoteDeletion(key: SyncRecordKey(.note, $0.description), serverDate: replica.captures.at(5))
+            }, fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        let clocks = try await replica.db.pool.read { db in
+            try Row.fetchAll(db, sql: "SELECT record_id, deleted_at FROM sync_delete_clock").map {
+                ($0["record_id"] as String, $0["deleted_at"] as Double)
+            }
+        }
+        #expect(clocks.count == 1)
+        #expect(clocks.first?.0 == receipt.noteID.description)
+        #expect(clocks.first?.1 == old.timeIntervalSinceReferenceDate)
+    }
+
+    @Test func restoredInstallationClearsOldClocksAndCanAgeTheSameDeleteAgain() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let root = folders.make()
+        let replica = try await Replica(in: root, installIdentity: StoreInstallIdentity(id: UUID()))
+        let receipt = try await replica.record()
+        _ = try await replica.notes.delete(.note(receipt.noteID))
+        let deleted = try #require(await replica.notes.note(receipt.noteID)?.note)
+        let before = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 2)], fetch: before, generation: replica.generation)
+        try replica.db.close()
+        let db = try StoreDatabase.open(
+            locations: .testing(root: root), role: .app, clock: replica.captures.clock,
+            installIdentity: StoreInstallIdentity(id: UUID()))
+        let notes = NoteRepository(database: db)
+        let sync = SyncRepository(notes: notes)
+        #expect(db.didRotateDeviceID)
+        #expect(
+            try await db.pool.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sync_delete_clock") } == 0)
+
+        let zone = UUID()
+        var generation = try await sync.transitionAccount(
+            "synthetic-first", environment: .development, generation: sync.beginRun())
+        generation = try await sync.observeZone(zone, generation: generation)
+        try await sync.answer(.restoredStore, .upload, generation: generation)
+        let fetch = try await sync.beginFetch(fullInventory: false, generation: generation)
+        _ = try await sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 3)], fetch: fetch, generation: generation)
+        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        #expect(
+            try await db.pool.read { db in
+                try String.fetchOne(db, sql: "SELECT zone_identity FROM sync_delete_clock")
+            } == zone.uuidString)
+        replica.captures.clock.advance(by: 40 * 86_400)
+        _ = try await notes.purge(before: replica.captures.clock.now())
+        #expect(try await notes.note(receipt.noteID) != nil)
+    }
+
+    @Test func confirmingTheSameDeleteRebindsItsClockToTheReplacementZone() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        _ = try await replica.notes.delete(.note(receipt.noteID))
+        let note = try #require(await replica.notes.note(receipt.noteID)?.note)
+        let first = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(note), minute: 2)], fetch: first, generation: replica.generation)
+        let replacement = UUID()
+        let generation = try await replica.sync.observeZone(replacement, generation: replica.generation)
+        try await replica.sync.answer(.zoneRemoved(.deleted), .upload, generation: generation)
+        let next = try await replica.sync.beginFetch(fullInventory: false, generation: generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(note), minute: 3)], fetch: next, generation: generation)
+        #expect(
+            try await replica.db.pool.read { db in
+                try String.fetchOne(db, sql: "SELECT zone_identity FROM sync_delete_clock")
+            } == replacement.uuidString)
+    }
+
+    @Test(arguments: [false, true])
+    func anOlderHardDeleteCannotHideANewerOrphanedMoveOrItsEdit(withEdit: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let source: NoteID = replica.captures.ids.make()
+        let target: NoteID = replica.captures.ids.make()
+        let original = try replica.segment(in: source)
+        let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        var moved = original
+        moved.noteID = target
+        moved.noteGeneration = 1
+        var edited = original
+        try edited.replaceText("New synthetic human edit", origin: .edited)
+        var records = [
+            replica.incoming(.note(Note(id: source, createdAt: Captures.base))),
+            replica.incoming(.segment(original, assetUpload: nil), minute: 1),
+            replica.incoming(.segment(moved, assetUpload: nil), minute: 3),
+        ]
+        if withEdit { records.append(replica.incoming(.segment(edited, assetUpload: nil), minute: 4, revision: 4)) }
+        for record in records {
+            _ = try await replica.sync.applyFetchedBatch([record], fetch: fetch, generation: replica.generation)
+        }
+        let key = SyncRecordKey(.segment, original.id.description)
+        _ = try await replica.sync.applyFetchedBatch(
+            [], deletions: [SyncRemoteDeletion(key: key, serverDate: replica.captures.at(2))],
+            fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(Note(id: target, createdAt: Captures.base)), minute: 5)],
+            fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        let result = try #require(await replica.notes.segment(original.id)?.segment)
+        #expect(result.noteID == target)
+        #expect(result.noteGeneration == 1)
+        #expect(result.text == (withEdit ? edited.text : original.text))
+        #expect(result.textOrigin == (withEdit ? .edited : original.textOrigin))
+        #expect(result.deletedAt == nil)
+        if withEdit {
+            let send = try await replica.sync.beginSend(generation: replica.generation)
+            let queued = try await replica.pending(send).first { $0.key == key }
+            #expect(queued?.systemFields == Data([4]))
+        }
+    }
+
+    @Test func aChildInTheNextFetchDoesNotDisappearInsideAHardDeletedParent() async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let parent: NoteID = replica.captures.ids.make()
+        let note = Note(id: parent, createdAt: Captures.base)
+        let first = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(note))], fetch: first, generation: replica.generation)
+        _ = try await replica.sync.applyFetchedBatch(
+            [],
+            deletions: [
+                SyncRemoteDeletion(key: SyncRecordKey(.note, parent.description), serverDate: replica.captures.at(3))
+            ],
+            fetch: first, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(first, everyZoneSucceeded: true, generation: replica.generation)
+        let later = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
+        let child = try replica.segment(in: parent)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.segment(child, assetUpload: nil), minute: 4)],
+            fetch: later, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(later, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.notes.segment(child.id)?.segment.noteID == .successor(ofDeleted: parent))
+    }
+
+    @Test(arguments: [false, true])
+    func consentRequeueOnlyPreservesGenuinelyEditedCaptures(edited: Bool) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let receipt = try await replica.record()
+        let id = try #require(receipt.segmentIDs.first)
+        try await replica.fetchReady()
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        try await replica.acknowledge(replica.pending(send), send: send)
+        if edited {
+            _ = try await replica.notes.replaceText(
+                TextReplacement(segment: id, text: "Genuine unsent edit", origin: .edited, writer: .app))
+        }
+        _ = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
+        try await replica.sync.saveEngineState(Data([7]), generation: replica.generation)
+        let next = try await replica.sync.transitionAccount(
+            "synthetic-second", environment: .development, generation: replica.generation)
+        let returned = try await replica.sync.transitionAccount(
+            "synthetic-first", environment: .development, generation: next)
+        #expect(try await replica.sync.engineState(generation: returned) == nil)
+        try await replica.sync.answer(.accountChanged, .upload, generation: returned)
+        #expect(try await replica.sync.diagnostics().pending == 2)
+        let fetch = try await replica.sync.beginFetch(fullInventory: true, generation: returned)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: returned)
+        let segment = try #require(await replica.notes.segment(id)?.segment)
+        #expect((segment.deletedAt == nil) == edited)
+        #expect(segment.noteID == (edited ? .successor(ofDeleted: receipt.noteID) : receipt.noteID))
+        if edited { #expect(segment.text == "Genuine unsent edit") }
+        #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
+    }
+
+    @Test(arguments: [
+        SyncQuestion.restoredStore, .accountChanged, .environmentChanged,
+        .zoneRemoved(.purged), .zoneRemoved(.encryptedDataReset), .zoneRemoved(.deleted),
+    ])
+    func observingAZonePreservesTheExistingConsentQuestion(question: SyncQuestion) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        try await replica.sync.setQuestion(question, generation: replica.generation)
+        let upgrades = question == .zoneRemoved(.deleted)
+        let lost = try await replica.sync.observeZone(
+            nil, loss: upgrades ? .purged : .deleted, generation: replica.generation)
+        _ = try await replica.sync.observeZone(UUID(), loss: .deleted, generation: lost)
+        let expected: SyncQuestion = upgrades ? .zoneRemoved(.purged) : question
+        #expect(try await replica.sync.question() == expected)
+    }
+}

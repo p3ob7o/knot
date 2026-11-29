@@ -229,6 +229,7 @@ public final class StoreDatabase: Sendable {
                     sql: """
                         UPDATE sync_control SET account_digest = NULL, environment = NULL, signed_in = 0 WHERE singleton = 1;
                         UPDATE sync_record SET system_fields = NULL, opaque_fields = NULL;
+                        DELETE FROM sync_delete_clock;
                         """)
             }
             try db.execute(

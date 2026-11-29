@@ -318,8 +318,9 @@ extension StoreTransaction {
 
     private static func serverDeleteIsOldEnough(_ table: String) -> String {
         """
-        NOT EXISTS (SELECT 1 FROM sync_delete_clock AS d JOIN sync_state AS s
+        NOT EXISTS (SELECT 1 FROM sync_delete_clock AS d LEFT JOIN sync_state AS s
             ON s.account_digest = d.account_digest AND s.environment = d.environment
+                AND s.zone_identity = d.zone_identity
             WHERE d.record_type = '\(table)' AND d.record_id = \(table).id
                 AND d.deleted_at = \(table).deleted_at
                 AND (s.newest_server_date IS NULL OR s.newest_server_date - d.server_date < 2592000))

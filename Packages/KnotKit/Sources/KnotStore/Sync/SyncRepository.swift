@@ -114,13 +114,15 @@ public struct SyncRepository: Sendable {
                 explicitLoss
                 ? try Bool.fetchOne(tx.db, sql: "SELECT EXISTS (SELECT 1 FROM change_log)") ?? false : false
             let lossNeedsConsent = (known || hasState || pending) && (identity == nil || previous != nil)
-            guard
-                previous != observed
-                    || (identity == nil && lossNeedsConsent && control.question != .zoneRemoved(loss))
-            else { return generation }
-            if lossNeedsConsent, control.question != .zoneRemoved(loss) {
-                try control.setQuestion(.zoneRemoved(loss))
+            let canUpdateQuestion: Bool
+            switch control.question {
+            case nil, .largeDelete: canUpdateQuestion = true
+            case .zoneRemoved(.deleted): canUpdateQuestion = loss != .deleted
+            default: canUpdateQuestion = false
             }
+            let ask = lossNeedsConsent && canUpdateQuestion
+            guard previous != observed || (identity == nil && ask) else { return generation }
+            if ask { try control.setQuestion(.zoneRemoved(loss)) }
             try control.clearFetch()
             try control.clearSend()
             try tx.db.execute(

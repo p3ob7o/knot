@@ -2,8 +2,18 @@ import Foundation
 import GRDB
 import KnotCore
 
+/// Keep the original server value beside the merged segment. Only the original can
+/// establish what the server has, while the merged segment can wait for its destination.
+struct StagedSegment: Codable {
+    let server: SyncFetchedRecord
+    var segment: Segment
+    var copies: [Segment]
+    let baseText: Data?
+    let baseDeletedAt: Date?
+}
+
 extension SyncMerge {
-    mutating func apply(_ record: SyncFetchedRecord, settlingOrphans: Bool = false) throws {
+    mutating func apply(_ record: SyncFetchedRecord) throws {
         let value = record.value.wireValue
         let key = value.key
         guard try !tx.isPurged(key) else { return }
@@ -16,9 +26,11 @@ extension SyncMerge {
         let syncedDeletedAt = Stored.date(base?["synced_deleted_at"])
         if value.deletedAt == nil {
             try supersedeHeld(key, with: record.serverDate)
-        } else if case .note(let incoming) = value, let deleted = incoming.deletedAt {
-            let localDate = try tx.note(incoming.id)?.deletedAt
-            if localDate == nil || deleted < (localDate ?? deleted) {
+        } else if let deleted = value.deletedAt {
+            let localDate = try tx.syncValue(key)?.deletedAt
+            if localDate == deleted {
+                try tx.markServerDelete(key, at: deleted, serverDate: record.serverDate, zone: zone)
+            } else if key.kind == .note, localDate == nil || deleted < (localDate ?? deleted) {
                 try hold(key, at: deleted, serverDate: record.serverDate, hard: false)
             }
         }
@@ -34,13 +46,16 @@ extension SyncMerge {
             merged = .note(try applyNote(incoming, syncedDeletedAt: syncedDeletedAt))
             try settleOrphans(parent: incoming.id)
         case .segment(let incoming, let upload):
+            let local = try tx.segment(incoming.id)
+            if local?.state.isCapturing == true { return }
             let baseText: Data? = base?["synced_text_digest"]
-            guard
-                let result = try applySegment(
-                    incoming, upload: upload, baseText: baseText, syncedDeletedAt: syncedDeletedAt,
-                    record: record, settlingOrphans: settlingOrphans)
-            else { return }
-            merged = result
+            var stage = try mergeStagedSegment(
+                incoming, record: record, baseText: baseText, baseDeletedAt: syncedDeletedAt)
+            if let result = try applySegment(&stage, local: local, upload: upload, settleMissing: false) {
+                merged = result
+            } else {
+                merged = value
+            }
         case .setting(let setting, let value):
             guard setting.scope == .synced else { return }
             // A setting changed on this device while offline remains pending.
@@ -111,29 +126,42 @@ extension SyncMerge {
         return (rhs.title ?? "").utf8.lexicographicallyPrecedes((lhs.title ?? "").utf8)
     }
 
-    mutating func applySegment(
-        _ incoming: Segment, upload: AssetUpload?, baseText: Data?, syncedDeletedAt: Date?,
-        record: SyncFetchedRecord, settlingOrphans: Bool
-    ) throws -> SyncValue? {
-        let stagedPayload = try Data.fetchOne(
+    private mutating func mergeStagedSegment(
+        _ incoming: Segment, record: SyncFetchedRecord, baseText: Data?, baseDeletedAt: Date?
+    ) throws -> StagedSegment {
+        let sealed = try Data.fetchOne(
             db,
             sql: """
                 SELECT payload FROM sync_orphan WHERE account_digest = ? AND environment = ?
                     AND zone_identity = ? AND record_id = ?
                 """, arguments: zone + [incoming.id.description])
-        if let payload = try tx.store.syncPrivacy.open(stagedPayload) {
-            let staged = try JSONDecoder().decode(SyncFetchedRecord.self, from: payload)
-            if case .segment(let waiting, _) = staged.value,
-                Self.prefersPlacement(waiting, over: incoming)
-                    || (!Self.prefersPlacement(incoming, over: waiting) && staged.serverDate > record.serverDate)
-            {
-                return nil
-            }
+        guard let payload = try tx.store.syncPrivacy.open(sealed) else {
+            return StagedSegment(
+                server: record, segment: incoming, copies: [], baseText: baseText, baseDeletedAt: baseDeletedAt)
         }
-        let local = try tx.segment(incoming.id)
+        let waiting = try JSONDecoder().decode(StagedSegment.self, from: payload)
+        var merged = incoming
+        if Self.prefersPlacement(waiting.segment, over: incoming) {
+            merged.noteID = waiting.segment.noteID
+            merged.noteGeneration = waiting.segment.noteGeneration
+        }
+        var copies = waiting.copies
+        if let copy = try mergeText(
+            waiting.segment, incoming: incoming, baseText: waiting.server.value.textDigest, into: &merged)
+        {
+            copies.append(copy)
+        }
+        return StagedSegment(
+            server: record, segment: merged, copies: copies,
+            baseText: waiting.baseText, baseDeletedAt: waiting.baseDeletedAt)
+    }
+
+    mutating func applySegment(
+        _ stage: inout StagedSegment, local: Segment?, upload: AssetUpload?, settleMissing: Bool
+    ) throws -> SyncValue? {
+        let incoming = stage.segment
         var merged = incoming
         if let local {
-            // An in-progress local capture is owned by the ledger.
             guard !local.state.isCapturing else { return nil }
             if Self.prefersPlacement(local, over: incoming) {
                 merged.noteID = local.noteID
@@ -141,7 +169,7 @@ extension SyncMerge {
             }
             merged.arrivedAt = local.arrivedAt
             merged.revision = local.revision
-            if incoming.deletedAt != nil || local.deletedAt != syncedDeletedAt {
+            if incoming.deletedAt != nil || local.deletedAt != stage.baseDeletedAt {
                 merged.deletedAt = earliest(local.deletedAt, incoming.deletedAt)
             }
         }
@@ -149,7 +177,7 @@ extension SyncMerge {
             merged.noteID = lead.noteID
             merged.noteGeneration = max(merged.noteGeneration, lead.noteGeneration)
         }
-        guard let target = try destination(for: merged, settleMissing: settlingOrphans) else {
+        guard let target = try destination(for: merged, settleMissing: settleMissing) else {
             try db.execute(
                 sql: """
                     INSERT INTO sync_orphan (account_digest, environment, zone_identity, record_id, note_id, payload, server_date)
@@ -159,8 +187,8 @@ extension SyncMerge {
                     """,
                 arguments: zone + [
                     incoming.id.description, merged.noteID.description,
-                    try tx.store.syncPrivacy.seal(SyncCoding.encode(record)),
-                    record.serverDate.stored,
+                    try tx.store.syncPrivacy.seal(SyncCoding.encode(stage)),
+                    stage.server.serverDate.stored,
                 ])
             return nil
         }
@@ -174,7 +202,9 @@ extension SyncMerge {
                 DELETE FROM sync_orphan WHERE account_digest = ? AND environment = ? AND zone_identity = ? AND record_id = ?
                 """, arguments: zone + [merged.id.description])
         if let local {
-            try mergeText(local, incoming: incoming, baseText: baseText, into: &merged)
+            if let copy = try mergeText(local, incoming: incoming, baseText: stage.baseText, into: &merged) {
+                stage.copies.append(copy)
+            }
             if merged.text != local.text || merged.textOrigin != local.textOrigin { merged.revision += 1 }
         }
         if merged != local {
@@ -182,11 +212,7 @@ extension SyncMerge {
             if let local,
                 local.processingOwner != merged.processingOwner || local.ownerGeneration != merged.ownerGeneration
             {
-                try db.execute(
-                    sql: """
-                        UPDATE job SET state = 'done', revision = revision + 1
-                        WHERE segment_id = ? AND state != 'done'
-                        """, arguments: [merged.id.description])
+                try tx.supersedeJobs(for: merged)
             }
             touched.insert(merged.noteID)
             if let local, local.noteID != merged.noteID {
@@ -194,13 +220,21 @@ extension SyncMerge {
                 try dropInvalidTitle(in: local.noteID)
             }
         }
+        for var copy in stage.copies where try !tx.exists(copy.id) {
+            copy.noteID = merged.noteID
+            copy.noteGeneration = merged.noteGeneration
+            try tx.put(copy)
+            queued.insert(SyncRecordKey(.segment, copy.id.description))
+            touched.insert(copy.noteID)
+        }
         if merged.conflictOf == nil { try carryCopies(of: merged) }
         if local?.deletedAt != nil, merged.deletedAt == nil {
             try tx.clearServerDelete(SyncRecordKey(.segment, merged.id.description))
         }
-        if let deleted = merged.deletedAt, incoming.deletedAt == deleted {
+        if let deleted = merged.deletedAt, incoming.deletedAt != nil {
             try tx.markServerDelete(
-                SyncRecordKey(.segment, merged.id.description), at: deleted, serverDate: record.serverDate, zone: zone)
+                SyncRecordKey(.segment, merged.id.description), at: deleted,
+                serverDate: stage.server.serverDate, zone: zone)
         }
         let effectiveUpload = try tx.mergeAssetUpload(upload, for: merged)
         return .segment(merged, assetUpload: effectiveUpload)
@@ -212,7 +246,10 @@ extension SyncMerge {
         return local.noteID > remote.noteID
     }
 
-    mutating func mergeText(_ local: Segment, incoming: Segment, baseText: Data?, into merged: inout Segment) throws {
+    func mergeText(
+        _ local: Segment, incoming: Segment, baseText: Data?, into merged: inout Segment
+    ) throws -> Segment? {
+        var conflict: Segment?
         let localDigest = SyncValue.segment(local, assetUpload: nil).textDigest
         let remoteDigest = SyncValue.segment(incoming, assetUpload: nil).textDigest
         let localChanged = localDigest != baseText
@@ -236,9 +273,7 @@ extension SyncMerge {
                     origin: local.origin,
                     startedAt: local.startedAt, endedAt: local.endedAt, text: local.text, textOrigin: .edited,
                     state: .typed(.ready), conflictOf: local.id, deletedAt: merged.deletedAt)
-                try tx.put(copy)
-                queued.insert(SyncRecordKey(.segment, id.description))
-                touched.insert(copy.noteID)
+                conflict = copy
             }
         } else if (local.textOrigin == .edited && incoming.textOrigin == .edited && localChanged && !remoteChanged)
             || Self.prefersMachineText(local, over: incoming, localOwnerWins: localOwnerWins)
@@ -258,6 +293,7 @@ extension SyncMerge {
                 merged = try Self.withRaw(raw, source: merged)
             }
         }
+        return conflict
     }
 
     static func ownerIsGreater(_ lhs: Segment, than rhs: Segment) -> Bool {
@@ -338,13 +374,18 @@ extension StoreTransaction {
     ) throws {
         try db.execute(
             sql: """
-                INSERT INTO sync_delete_clock (account_digest, environment, deleted_at, server_date, record_type, record_id)
-                SELECT account_digest, environment, ?, ?, ?, ? FROM sync_state
+                INSERT INTO sync_delete_clock (
+                    account_digest, environment, zone_identity, deleted_at, server_date, record_type, record_id)
+                SELECT account_digest, environment, zone_identity, ?, ?, ?, ? FROM sync_state
                 WHERE account_digest = ? AND environment = ? AND zone_identity = ?
                 ON CONFLICT (record_type, record_id) DO UPDATE SET
                     account_digest = excluded.account_digest, environment = excluded.environment,
-                    deleted_at = excluded.deleted_at, server_date = excluded.server_date
-                WHERE sync_delete_clock.deleted_at != excluded.deleted_at
+                    zone_identity = excluded.zone_identity, deleted_at = excluded.deleted_at,
+                    server_date = CASE WHEN sync_delete_clock.account_digest = excluded.account_digest
+                        AND sync_delete_clock.environment = excluded.environment
+                        AND sync_delete_clock.zone_identity = excluded.zone_identity
+                        AND sync_delete_clock.deleted_at = excluded.deleted_at
+                        THEN MIN(sync_delete_clock.server_date, excluded.server_date) ELSE excluded.server_date END
                 """, arguments: [date.stored, serverDate.stored, key.kind.rawValue, key.id] + zone)
     }
 }

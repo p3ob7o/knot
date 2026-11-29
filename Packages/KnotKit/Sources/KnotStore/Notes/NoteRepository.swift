@@ -690,6 +690,19 @@ public final class NoteRepository: NoteStore {
     public func appendTranscript(_ run: TranscriptionRun, to segmentID: SegmentID, job jobID: JobID)
         async throws(KnotError) -> SegmentRead
     {
+        try await appendTranscript(run, to: segmentID, job: jobID, execution: nil)
+    }
+
+    /// Supply the running job snapshot returned by the store when ownership can change.
+    public func appendTranscript(_ run: TranscriptionRun, to segmentID: SegmentID, execution: Job)
+        async throws(KnotError) -> SegmentRead
+    {
+        try await appendTranscript(run, to: segmentID, job: execution.id, execution: execution)
+    }
+
+    private func appendTranscript(_ run: TranscriptionRun, to segmentID: SegmentID, job jobID: JobID, execution: Job?)
+        async throws(KnotError) -> SegmentRead
+    {
         try await write { tx in
             guard var segment = try tx.segment(segmentID) else {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
@@ -698,7 +711,9 @@ public final class NoteRepository: NoteStore {
                 job.kind == .transcribe
             else { throw KnotError.notFound.with(.init(segmentID: segmentID, jobID: jobID)) }
             try tx.refuseIfOpen(segmentID)
-            guard try tx.mayApplyProcessing(segment, kind: .transcribe, job: jobID) else {
+            guard try tx.jobGeneration(jobID) == segment.ownerGeneration,
+                try tx.mayApplyProcessing(segment, kind: .transcribe, execution: execution)
+            else {
                 throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: jobID))
             }
             // A run that does not move on would add its words at every retry.
@@ -734,15 +749,26 @@ public final class NoteRepository: NoteStore {
     public func applyCleanup(_ result: CleanupResult, to segmentID: SegmentID) async throws(KnotError)
         -> CleanupApplied
     {
+        try await applyCleanup(result, to: segmentID, execution: nil)
+    }
+
+    /// Supply the running job snapshot returned by the store when ownership can change.
+    public func applyCleanup(_ result: CleanupResult, to segmentID: SegmentID, execution: Job)
+        async throws(KnotError) -> CleanupApplied
+    {
+        try await applyCleanup(result, to: segmentID, execution: Optional(execution))
+    }
+
+    private func applyCleanup(_ result: CleanupResult, to segmentID: SegmentID, execution: Job?)
+        async throws(KnotError) -> CleanupApplied
+    {
         try await write { tx in
             guard var segment = try tx.segment(segmentID), var note = try tx.note(segment.noteID) else {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
             }
             try tx.refuseIfOpen(segmentID)
-            guard try tx.mayApplyProcessing(segment, kind: .clean) else {
-                return .rollback(
-                    CleanupApplied(
-                        segment: tx.read(segment), note: tx.read(note), textReplaced: false, titleSet: false))
+            guard try tx.mayApplyProcessing(segment, kind: .clean, execution: execution) else {
+                throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: execution?.id))
             }
             var textReplaced = false
             if case .cleaned(let body) = result.outcome, TextPrecedence.mayReplace(segment.textOrigin, with: .cleaned) {
@@ -780,13 +806,28 @@ public final class NoteRepository: NoteStore {
     public func applyRecognition(_ recognition: InkRecognition, to segmentID: SegmentID) async throws(KnotError)
         -> SegmentRead
     {
+        try await applyRecognition(recognition, to: segmentID, execution: nil)
+    }
+
+    /// Supply the running job snapshot returned by the store when ownership can change.
+    public func applyRecognition(_ recognition: InkRecognition, to segmentID: SegmentID, execution: Job)
+        async throws(KnotError) -> SegmentRead
+    {
+        try await applyRecognition(recognition, to: segmentID, execution: Optional(execution))
+    }
+
+    private func applyRecognition(_ recognition: InkRecognition, to segmentID: SegmentID, execution: Job?)
+        async throws(KnotError) -> SegmentRead
+    {
         try await write { tx in
             guard var segment = try tx.segment(segmentID) else {
                 throw KnotError.notFound.with(.init(segmentID: segmentID))
             }
             guard segment.kind == .ink else { throw KnotError.illegalTransition.with(.init(segmentID: segmentID)) }
             try tx.refuseIfOpen(segmentID)
-            guard try tx.mayApplyProcessing(segment, kind: .recognise) else { return .rollback(tx.read(segment)) }
+            guard try tx.mayApplyProcessing(segment, kind: .recognise, execution: execution) else {
+                throw KnotError.revisionStale.with(.init(segmentID: segmentID, jobID: execution?.id))
+            }
             let before = segment
             // A person's text stays; the recognised text replaces only recognised text.
             if TextPrecedence.mayReplace(segment.textOrigin, with: .recognised) {
@@ -817,8 +858,17 @@ public final class NoteRepository: NoteStore {
             var wasFailed = false
             if let stored = try tx.job(job.id) {
                 let context = ErrorContext(segmentID: job.segmentID, jobID: job.id)
-                guard job.revision == stored.revision, try tx.mayApplyProcessing(segment, kind: job.kind, job: job.id)
-                else { throw KnotError.revisionStale.with(context) }
+                guard stored.segmentID == job.segmentID, stored.kind == job.kind else {
+                    throw KnotError.revisionStale.with(context)
+                }
+                if try tx.jobGeneration(job.id) != segment.ownerGeneration {
+                    guard job.revision == 0, job.state == .queued else { throw KnotError.revisionStale.with(context) }
+                    saved.revision = stored.revision + 1
+                    try tx.db.execute(sql: "DELETE FROM job WHERE id = ?", arguments: [job.id.description])
+                    try tx.put(saved)
+                    return .commit(saved)
+                }
+                guard job.revision == stored.revision else { throw KnotError.revisionStale.with(context) }
                 if stored.state == .done, job.state != .done { throw KnotError.illegalTransition.with(context) }
                 var retried = false
                 if case .failed = stored.state {
@@ -841,9 +891,10 @@ public final class NoteRepository: NoteStore {
             let rows: [Row]
             if let segment {
                 rows = try Row.fetchAll(
-                    tx.db, sql: "SELECT * FROM job WHERE segment_id = ? ORDER BY id", arguments: [segment.description])
+                    tx.db, sql: "SELECT * FROM job WHERE segment_id = ? AND owner_generation >= 0 ORDER BY id",
+                    arguments: [segment.description])
             } else {
-                rows = try Row.fetchAll(tx.db, sql: "SELECT * FROM job ORDER BY id")
+                rows = try Row.fetchAll(tx.db, sql: "SELECT * FROM job WHERE owner_generation >= 0 ORDER BY id")
             }
             return try rows.map(JobRows.decode)
         }

@@ -16,10 +16,14 @@ import Testing
         let generation: SyncGeneration
         let zone: UUID
 
-        init(in root: URL, hooks: StoreHooks = StoreHooks()) async throws {
+        init(
+            in root: URL, hooks: StoreHooks = StoreHooks(), installIdentity: (any InstallIdentity)? = nil
+        ) async throws {
             let clock = FakeClock(Captures.base)
             let ids = SeededIDGenerator(seed: 810, clock: clock)
-            db = try openStore(in: root, clock: clock, ids: ids, hooks: hooks)
+            db = try StoreDatabase.open(
+                locations: .testing(root: root), role: .app, clock: clock, ids: ids,
+                hooks: hooks, installIdentity: installIdentity)
             notes = NoteRepository(database: db)
             sync = SyncRepository(notes: notes)
             captures = Captures(clock: clock, ids: ids, device: db.deviceID)
