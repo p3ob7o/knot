@@ -2442,50 +2442,68 @@ else
     fail "the slow cases: '$slow_out'"
 fi
 
-# scripts/install.sh skips a device that holds the build's version and build number, and
-# with --again installs there all the same, as a build signed again needs. With a saved device
-# list of one synthetic paired iPhone, and a stand-in xcrun whose devicectl says that the
-# device holds 0.3.0 (1) and writes down each install it is asked for.
+# The fixture lists the Watch first. The stub can report an older iPhone build while
+# the Watch still reports the current version and build number.
 ia="$scratch/install-again"
-mkdir -p "$ia/stub" "$ia/Knot.app"
+mkdir -p "$ia/stub" "$ia/Knot.app/Watch/Knot.app"
 cat >"$ia/devices.json" <<'JSON'
-{"result": {"devices": [{"identifier": "SELF-TEST-DEVICE", "deviceProperties": {"name": "Self-test iPhone"},
+{"result": {"devices": [
+ {"identifier": "SELF-TEST-WATCH", "deviceProperties": {"name": "Self-test Watch"},
+  "properties": {"hardware": {"platform": "watchOS", "reality": "physical", "udid": "SELF-TEST-WATCH-UDID"},
+                 "connection": {"pairingState": "paired", "state": "connected"}}},
+ {"identifier": "SELF-TEST-DEVICE", "deviceProperties": {"name": "Self-test iPhone"},
   "properties": {"hardware": {"platform": "iOS", "reality": "physical", "udid": "SELF-TEST-UDID"},
                  "connection": {"pairingState": "paired", "state": "connected"}}}]}}
 JSON
 for key in "CFBundleIdentifier string com.p3ob7o.knot.dev" "CFBundleShortVersionString string 0.3.0" "CFBundleVersion string 1"; do
     /usr/libexec/PlistBuddy -c "Add :$key" "$ia/Knot.app/Info.plist" >/dev/null
 done
+cp "$ia/Knot.app/Info.plist" "$ia/Knot.app/Watch/Knot.app/"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier com.p3ob7o.knot.dev.watchkitapp' "$ia/Knot.app/Watch/Knot.app/Info.plist"
 cat >"$ia/stub/xcrun" <<'SH'
 #!/bin/bash
 [[ $1 == devicectl ]] || exec /usr/bin/xcrun "$@"
 out=""
 for ((i = 1; i <= $#; i++)); do [[ ${!i} == --json-output ]] && { j=$((i + 1)); out=${!j}; }; done
 case "$2 $3 $4" in
-    "device info apps") printf '{"result": {"apps": [{"version": "0.3.0", "bundleVersion": "1"}]}}\n' >"$out" ;;
-    "device install app") echo "install $*" >>"$KNOT_INSTALL_RECORD" ;;
+    "device info apps")
+        build=1
+        if [[ $6 == SELF-TEST-DEVICE && ${KNOT_INSTALL_OLD_PHONE:-0} == 1 ]]; then build=0; fi
+        printf '{"result": {"apps": [{"version": "0.3.0", "bundleVersion": "%s"}]}}\n' "$build" >"$out" ;;
+    "device install app") printf '%s\t%s\n' "$6" "$7" >>"$KNOT_INSTALL_RECORD" ;;
     *) exit 1 ;;
 esac
 SH
 chmod +x "$ia/stub/xcrun"
-install_run() { # install_run <name> <options…>: the lines it printed, and how many installs it made
+install_run() { # install_run <name> <options…>: print the summary or the failure
     local name=$1
     shift
+    : >"$ia/$name.record"
     env PATH="$ia/stub:$PATH" KNOT_DEVICECTL_JSON="$ia/devices.json" KNOT_INSTALL_RECORD="$ia/$name.record" \
-        "$KNOT_SCRIPTS/install.sh" "$ia/Knot.app" "$@" >"$ia/$name.out" 2>&1 || echo "status $?" >>"$ia/$name.out"
-    echo "$(grep -c . "$ia/$name.record" 2>/dev/null || echo 0) $(grep -e '^install: [0-9]' "$ia/$name.out")"
+        "$KNOT_SCRIPTS/install.sh" "$ia/Knot.app" "$@" >"$ia/$name.out" 2>&1 || { cat "$ia/$name.out"; return; }
+    grep -e '^install: [0-9]' "$ia/$name.out"
 }
 plain_install="$(install_run plain)"
 again_install="$(install_run again --again)"
+old_phone_install="$(KNOT_INSTALL_OLD_PHONE=1 install_run old-phone)"
+watch_only_install="$(KNOT_INSTALL_OLD_PHONE=1 install_run watch-only --device SELF-TEST-WATCH-UDID)"
+again_watch_install="$(install_run again-watch --again --device "Self-test Watch")"
+watch_install_line="$(printf '%s\t%s' SELF-TEST-WATCH "$ia/Knot.app/Watch/Knot.app")"
+pair_install_lines="$(printf '%s\t%s\n%s' SELF-TEST-DEVICE "$ia/Knot.app" "$watch_install_line")"
 mac_again="$(mkdir -p "$ia/mac.app/Contents" && cp "$ia/Knot.app/Info.plist" "$ia/mac.app/Contents/" &&
     "$KNOT_SCRIPTS/install.sh" "$ia/mac.app" --mac-folder "$ia/folder" --again 2>&1 || true)"
-if [[ $plain_install == "0 install: 0 installed, 1 already held the build, 0 missed" &&
-    $again_install == "1 install: 1 installed, 0 already held the build, 0 missed" &&
-    $(cat "$ia/again.record") == *"device install app --device SELF-TEST-DEVICE $ia/Knot.app"* &&
+if [[ $plain_install == "install: 0 installed, 2 already held the build, 0 missed" && ! -s $ia/plain.record &&
+    $again_install == "install: 2 installed, 0 already held the build, 0 missed" &&
+    $(cat "$ia/again.record") == "$pair_install_lines" &&
+    $old_phone_install == "$again_install" && $(cat "$ia/old-phone.record") == "$pair_install_lines" &&
+    $watch_only_install == "install: 0 installed, 1 already held the build, 0 missed" && ! -s $ia/watch-only.record &&
+    $again_watch_install == "install: 1 installed, 0 already held the build, 0 missed" &&
+    $(cat "$ia/again-watch.record") == "$watch_install_line" &&
+    $(cat "$ia/old-phone.out") == *"isWatchAppInstalled is yes"* &&
     $mac_again == *"--again is for devices"* && ! -e $ia/folder/mac.app ]]; then
-    pass "install.sh skips a device that holds the build, and installs there again with --again"
+    pass "install.sh installs iOS before watchOS, reinstalls the Watch after the phone, and honours --again and --device"
 else
-    fail "install.sh and --again: without it '$plain_install', with it '$again_install' ($(cat "$ia/again.out")), a Mac build with it '$mac_again'"
+    fail "install.sh: plain '$plain_install', again '$again_install', old phone '$old_phone_install', Watch only '$watch_only_install', again Watch '$again_watch_install', Mac '$mac_again'"
 fi
 
 # scripts/nightly.sh keeps each of its runs' logs in a folder of its own, .build/nightly/<run>/,

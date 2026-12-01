@@ -8,16 +8,16 @@
 #
 # For an iPhone or an iPad it installs the app, and for a Watch the Watch app embedded in
 # it. A device that already holds this build, by bundle ID, version and build number, is
-# skipped, so a rerun installs only on the devices it missed. --again installs there too:
-# a build signed again carries the same version and build number as the one it replaces.
-# It names every device it could not reach and exits non-zero when it missed one.
+# skipped unless --again is set or an iOS install in this run requires a Watch reinstall.
+# Unlock the selected devices. The script installs iOS first, then the embedded Watch app.
+# After a paired install, verify the companion session in Knot on the iPhone.
+# The script names any devices it missed and exits non-zero if it missed any.
 #
 # devicectl does not install onto a Mac. For a Mac build it copies the app to a folder the
 # owner names, and he opens it there. From the M4 milestone build on, no milestone build is
 # installed or run on the build Mac: he opens it on his other Mac.
 #
-# SP-1 and SP-2 record the procedure that worked on the iPhone and on the Watch, and the
-# orchestrator corrects this script from their reports.
+# SP-1 and SP-2 record the device install procedure and companion session check.
 
 source "$(dirname "$0")/lib/common.sh"
 
@@ -77,17 +77,20 @@ else
         "Check that Xcode $KNOT_XCODE_VERSION has finished its first launch, then rerun." "safe" "nothing"
 fi
 
-# One line per paired physical device: identifier, name, platform, connection state.
+# One line per paired physical device, with iOS before watchOS regardless of discovery order.
 python3 -I - "$work/devices.json" >"$work/devices.txt" <<'PY'
 import json, sys
+rows = []
 for d in json.load(open(sys.argv[1]))["result"]["devices"]:
     p = d.get("properties", {})
     hardware, connection = p.get("hardware", {}), p.get("connection", {})
     if hardware.get("fidelity", hardware.get("reality")) == "simulated" or connection.get("pairingState") != "paired":
         continue
     name = d.get("deviceProperties", {}).get("name") or p.get("name") or d["identifier"]
-    print("\t".join([d["identifier"], name, hardware.get("platform", "?"), connection.get("state", "?"),
-                     hardware.get("udid", "")]))
+    rows.append((d["identifier"], name, hardware.get("platform", "?"), connection.get("state", "?"),
+                 hardware.get("udid", "")))
+for row in sorted(rows, key=lambda row: row[2] != "iOS"):
+    print("\t".join(row))
 PY
 
 bundle="$(plist "$APP/Info.plist" CFBundleIdentifier)"
@@ -108,6 +111,8 @@ PY
 }
 
 installed=0
+ios_installed=0
+watch_selected=0
 skipped=0
 MATCHED=""
 missed=()
@@ -128,10 +133,13 @@ while IFS=$'\t' read -r identifier name platform state udid; do
         iOS) path=$APP id=$bundle ;;
         watchOS)
             [[ -n $watch_app ]] || { echo "install: $name is a Watch, and $APP holds no Watch app"; continue; }
+            watch_selected=1
             path=$watch_app id="$(plist "$watch_app/Info.plist" CFBundleIdentifier)" ;;
         *) echo "install: $name runs $platform, which this build is not for"; continue ;;
     esac
-    if ((AGAIN == 0)) && holds "$identifier" "$id"; then
+    # Reinstalling the phone app can clear isWatchAppInstalled even if the Watch
+    # reports the matching version. Install the embedded app again in that case.
+    if ((AGAIN == 0)) && [[ $platform != watchOS || $ios_installed == 0 ]] && holds "$identifier" "$id"; then
         echo "install: $name holds $id $version already"
         skipped=$((skipped + 1))
         continue
@@ -139,6 +147,7 @@ while IFS=$'\t' read -r identifier name platform state udid; do
     if xcrun devicectl device install app --device "$identifier" "$path" --quiet >"$work/install-$identifier.log" 2>&1; then
         echo "install: $name now holds $id $version"
         installed=$((installed + 1))
+        if [[ $platform == iOS ]]; then ios_installed=1; fi
     else
         echo "install: could not reach $name ($state): $(tail -n 1 "$work/install-$identifier.log")"
         missed+=("$name")
@@ -165,6 +174,10 @@ if ((${#unmatched[@]})); then
 fi
 if ((${#missed[@]})); then
     knot_fail "infra-install-missed" "Could not install on: ${missed[*]}." \
-        "Unlock each device, keep it near this Mac and on the same network, then rerun: devices that hold the build are skipped." \
+        "Unlock each device, keep it near this Mac and on the same network, then rerun. Use --again with --device for a Watch whose companion install needs repair." \
         "safe" "the build is installed on the $installed devices above"
+fi
+if ((watch_selected || ios_installed)) && [[ -n $watch_app ]]; then
+    echo "install: in Knot on the iPhone, verify the companion session is activated and paired and isWatchAppInstalled is yes, then send a Watch recording"
+    echo "install: if the Watch app is missing, unlock the Watch and rerun with --again --device <Watch name or UDID>"
 fi

@@ -147,11 +147,13 @@ Typed and handwritten segments use the same names. A typed segment is Ready. One
 | A "Search" control or widget | Knot opens on the stream with search focused. |
 | Inside the app | A microphone button beside the text field. |
 
-Starting a recording while the phone is locked is documented by Apple but unconfirmed in practice. Spike SP-1 tests it. If it fails, the control opens Knot after Face ID and recording starts immediately.
+After first unlock, with microphone access and Live Activities on, the Action Button can start recording while the phone is locked and Knot is closed. SP-1 also confirmed locked starts from the Lock Screen and Control Center controls with Knot already running. A locked start from a terminated app via the Lock Screen control is an M2 check. Before first unlock after a restart, iOS asks for the passcode. Press again after unlocking.
+
+If Live Activities are off or microphone access is missing, Knot explains why it needs to open and asks for a confirmed handoff. Authenticate if the phone is locked. Recording starts only once the app is active and microphone access is granted. If access is undetermined, Knot asks in the app. If access is denied, Knot explains how to turn it on in Settings. If the handoff is cancelled or refused, Knot says recording did not start. M2 verifies the confirmed handoff on hardware. [SP-1](spikes/SP-1.md#feedback-at-each-entry)
 
 Widgets are launchers. They never show note text. A widget, control or complication may show state without text: a recording with its timer, how many captures are waiting, how many failed.
 
-Notes are not indexed for Spotlight. Actions that only write, such as starting a recording, work on a locked device. Actions that read or pick a note need it unlocked.
+Notes are not indexed for Spotlight. Actions that only write may run on a locked device after first unlock. Actions that read or pick a note need it unlocked.
 
 ### iPad
 
@@ -195,13 +197,13 @@ The panel floats above other windows, including full-screen apps, on the display
 
 | Trigger | What happens |
 |---|---|
-| Complication, Smart Stack widget, Control Center control | Knot opens already recording. |
-| Action Button on an Ultra | The same. |
-| Double Tap | Starts a recording when idle. Stops and saves when recording. |
-| Siri and Shortcuts | "Start recording" opens Knot already recording. |
+| Complication | Opens the Watch app, which starts recording once active. |
+| In-app record button or Double Tap | Starts a recording when idle. Stops and saves when recording. |
+
+On watchOS 27.2, Smart Stack Double Tap selects the card, and the Ultra Action Button offered no Knot binding. The background Control Center and Siri paths could not start a recording. A plain foreground handoff for Control Center, Siri and Shortcuts still needs a device check. [SP-2](spikes/SP-2.md#complication-and-recording-intents)
 
 - Recording continues with the wrist down.
-- The watch saves the recording, then hands it to the iPhone when the phone is reachable. The iPhone transcribes it. With no phone nearby the recording waits on the watch, and nothing reaches the stream until the phone is back.
+- The watch saves the recording, then hands it to the iPhone when delivery can run. The iPhone transcribes it. With no phone nearby the recording waits on the watch, and nothing reaches the stream until the phone is back.
 - The watch is a capture device only. It shows no note content: no stream, no text of a recording and no preview of one, and there is no typing on it.
 - The watch app has one screen: the record control, with its recording states. It has no list of recordings and says nothing about a transcript. A recording that has not reached the iPhone stays on the watch and is sent again by itself, and the complication shows how many recordings wait and how many failed.
 
@@ -330,10 +332,10 @@ The spikes and WP-42 calibrate these targets.
 | Mac: the 250 ms mark of a hold to the first captured sample on built-in input | 150 ms |
 | iPhone: icon tap to accepting keystrokes, warm | 300 ms |
 | iPhone: icon tap to accepting keystrokes, cold | 1 s |
-| iPhone: Action Button to a live microphone | 1 s |
+| iPhone: physical Action Button press to first captured sample | 1 s |
 | Watch: complication tap to a live microphone, warm | 700 ms |
 | Watch: complication tap to a live microphone, cold | 1.5 s |
-| Watch: stop of a 30 s recording to its transcript on the iPhone, phone nearby | 60 s |
+| Watch: stop of a 30 s recording to its transcript on the nearby, unlocked iPhone with Knot awake and active | 60 s |
 | Typed text on disk after the last keystroke | 150 ms |
 | Audio lost if the app is killed while recording | at most 1 s |
 | Transcript ready for a 60 s recording on iPhone 17 Pro | 15 s |
@@ -344,6 +346,10 @@ The spikes and WP-42 calibrate these targets.
 | Lost on a sudden power cut | at most the last second of typing and the last two seconds of audio |
 
 Track first-buffer delivery and the visible **Listening** state separately from the first captured sample. One wired USB microphone took about 450 ms from the hold mark to the first sample in two runs. WP-42 measures wired USB input separately from built-in input. [SP-5](spikes/SP-5.md)
+
+For the iPhone Action Button, use external timing that survives lock. Measure physical press to first sample and record first-buffer and indicator latency separately. Measure ordinary relaunches separately from the first launch after reboot and unlock. SP-1 measured 425–444 ms from ordinary locked process launch to first buffer and 1,017 ms after reboot and unlock. The 1 s physical-press target remains open for WP-42. [SP-1](spikes/SP-1.md#recording-starts-and-latency)
+
+With the nearby iPhone unlocked and Knot awake and active, SP-2 measured 3.2–3.3 s from Watch stop to transcript for two 32–38 s recordings. With the phone locked and Knot terminated, delivery waited for the owner to open Knot, and the transcript finished about 1.5 s after launch. A suspended app received its file on resume. For a terminated or suspended app, expect delivery on next open and allow about 2 s once delivery can run for a short recording. Count the wait for opening in any stop-to-transcript measurement. [SP-2](spikes/SP-2.md#gate-g3-and-m3)
 
 Each target is measured over at least 20 runs and reported as a median and a 95th percentile, with the device's state written down: cold means after a restart, and warm means the app was open in the last minute. A target that starts before Knot's process exists, such as an icon tap or the Action Button, is timed from outside the app, by the test runner or from a screen recording at a sitting. The store of 10,000 notes holds 20,000 segments in the mix that a year of use would give: mostly short typed lines, a quarter recordings, a few drawings and a few notes of 200 segments. WP-42 also sets and measures first budgets for the waits a person sees: cleanup, conversion after a recording, text arriving in the Mac panel, and export.
 
