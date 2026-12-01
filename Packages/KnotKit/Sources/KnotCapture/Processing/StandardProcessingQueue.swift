@@ -173,7 +173,7 @@ public actor StandardProcessingQueue: ProcessingQueue {
         await takeLine()
         defer { releaseLine() }
         deferred = []
-        let inForeground = runner.name == "foreground"
+        let inForeground = runner is StraightThroughRunner
         do throws(KnotError) {
             try await runner.run(
                 BackgroundWork { [weak self] report throws(KnotError) in
@@ -319,11 +319,18 @@ public actor StandardProcessingQueue: ProcessingQueue {
                 if Task.isCancelled { throw KnotError.cancelled }
                 // The pieces and the resume time are saved together; the last run ends the job.
                 _ = try await notes.appendTranscript(run, to: segment, job: job.id)
-                let before = job.resumeAt
-                job = try await reread(job)
-                broadcast.send(job)
-                // A run's text and the job's resume time are saved, together.
                 log.capture(Self.capture(of: segment), "transcript_run_saved", .job(job.id))
+                let before = job.resumeAt
+                if run.resumeAt == nil {
+                    // Once the last checkpoint commits, finish the handoff even if time expires.
+                    let saved = job
+                    job = try await outsideCancellation { () async throws(KnotError) in
+                        try await self.reread(saved)
+                    }
+                } else {
+                    job = try await reread(job)
+                }
+                broadcast.send(job)
                 if job.state == .running, job.resumeAt == before {
                     // The store applied nothing: the run was not at the job's resume point, so
                     // another would add nothing either.
@@ -338,11 +345,13 @@ public actor StandardProcessingQueue: ProcessingQueue {
                 }
             }
         } catch {
-            try await stepFailed(job, error, step: .transcribe)
+            try await stepFailed(job, Task.isCancelled ? .cancelled : error, step: .transcribe)
             return
         }
         log.capture(Self.capture(of: segment), "transcribed", .job(job.id))
-        try await writeCleanJobIfMissing(for: segment)
+        try await outsideCancellation { () async throws(KnotError) in
+            try await self.writeCleanJobIfMissing(for: segment)
+        }
     }
 
     // MARK: Cleanup
@@ -364,7 +373,7 @@ public actor StandardProcessingQueue: ProcessingQueue {
             applied = try await notes.applyCleanup(result, to: segment)
             log.capture(Self.capture(of: segment), "cleanup_applied", .job(job.id))
         } catch {
-            try await stepFailed(job, error, step: .clean)
+            try await stepFailed(job, Task.isCancelled ? .cancelled : error, step: .clean)
             return
         }
         job = try Self.reduce(job, .succeeded)

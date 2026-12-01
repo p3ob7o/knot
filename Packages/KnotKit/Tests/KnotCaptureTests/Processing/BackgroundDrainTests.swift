@@ -20,7 +20,7 @@ import Testing
         #expect(waiting.state == .queued && waiting.attempts == 0)
         #expect(recogniser.recognitionCount == 0)
 
-        #expect(await LaunchQueueTests.drain(queue) == .idle)
+        #expect(await queue.drain(using: StraightThroughRunner(name: "mac")) { _ in } == .idle)
         #expect(try await RecogniseJobTests.job(rig, segment).state == .done)
         #expect(recogniser.recognitionCount == 1)
     }
@@ -48,10 +48,11 @@ import Testing
         #expect(try await rig.notes.segment(segment)?.textOrigin == .cleaned)
     }
 
-    @Test func expirationDuringSpeechPreservesTheLastSavedRun() async throws {
+    @Test(arguments: [nil, KnotError.transcriptionFailed])
+    func expirationDuringSpeechPreservesTheLastSavedRun(heldError: KnotError?) async throws {
         let rig = Rig()
         let segment = try await storedRecording(rig)
-        let transcriber = HeldTranscriber(rig.transcriber, heldRunsDie: false)
+        let transcriber = HeldTranscriber(rig.transcriber, heldRunsDie: false, heldError: heldError)
         transcriber.holds.hold(2)
         defer { transcriber.holds.releaseAll() }
         let queue = StandardProcessingQueue(
@@ -67,6 +68,7 @@ import Testing
         #expect(await SuiteWait.value("the expired drain") { await drain.value } == .yielded)
         let waiting = try await job(.transcribe, in: rig, segment: segment)
         #expect(waiting.state == .queued && waiting.attempts == 0 && waiting.deaths == 0)
+        #expect(waiting.notBefore == nil)
         #expect(waiting.resumeAt == .seconds(1))
         #expect(try await rig.notes.segment(segment)?.rawTranscript == "a scripted")
 
@@ -76,10 +78,11 @@ import Testing
         #expect(try await job(.clean, in: rig, segment: segment).state == .done)
     }
 
-    @Test func expirationDuringCleanupLeavesTheRawTranscriptAndQueuedJob() async throws {
+    @Test(arguments: [nil, KnotError.cleanupTimedOut])
+    func expirationDuringCleanupLeavesTheRawTranscriptAndQueuedJob(heldError: KnotError?) async throws {
         let rig = Rig()
         let segment = try await storedRecording(rig)
-        let cleaner = HeldCleaner(rig.cleaner)
+        let cleaner = HeldCleaner(rig.cleaner, heldError: heldError)
         cleaner.holds.hold(1)
         defer { cleaner.holds.releaseAll() }
         let queue = StandardProcessingQueue(
@@ -95,9 +98,29 @@ import Testing
         #expect(await SuiteWait.value("the expired drain") { await drain.value } == .yielded)
         let waiting = try await job(.clean, in: rig, segment: segment)
         #expect(waiting.state == .queued && waiting.attempts == 0 && waiting.deaths == 0)
+        #expect(waiting.notBefore == nil)
         #expect(try await rig.notes.segment(segment)?.textOrigin == .rawTranscript)
 
         #expect(await queue.drain(using: runner) { _ in } == .idle)
+        #expect(try await rig.notes.segment(segment)?.textOrigin == .cleaned)
+        #expect(rig.transcriber.runCount == 1)
+    }
+
+    @Test func expirationAfterTheFinalCheckpointStillQueuesCleanup() async throws {
+        let rig = Rig()
+        let segment = try await storedRecording(rig)
+        let runner = StraightThroughRunner()
+        let queue = StandardProcessingQueue(
+            notes: CancellationSensitiveStore(store: rig.notes), assets: rig.assets,
+            transcriber: rig.transcriber, cleaner: rig.cleaner, clock: rig.clock, ids: rig.ids,
+            log: KnotLog(.capture, sink: ExpireAtCheckpoint(runner: runner)))
+
+        #expect(await queue.drain(using: runner) { _ in } == .yielded)
+        #expect(try await job(.transcribe, in: rig, segment: segment).state == .done)
+        #expect(try await job(.clean, in: rig, segment: segment).state == .queued)
+
+        #expect(await queue.drain(using: runner) { _ in } == .idle)
+        #expect(try await job(.clean, in: rig, segment: segment).state == .done)
         #expect(try await rig.notes.segment(segment)?.textOrigin == .cleaned)
         #expect(rig.transcriber.runCount == 1)
     }
@@ -131,5 +154,15 @@ import Testing
 
     private func job(_ kind: JobKind, in rig: Rig, segment: SegmentID) async throws -> Job {
         try #require(try await rig.notes.jobs(for: segment).first { $0.kind == kind })
+    }
+}
+
+// The test recording transcribes in one run. This event fires synchronously after the
+// fixture store commits that checkpoint and before the queue reads the job back.
+private struct ExpireAtCheckpoint: LogSink {
+    let runner: StraightThroughRunner
+
+    func write(_ record: LogRecord) {
+        if record.event == "transcript_run_saved" { runner.endTime() }
     }
 }

@@ -71,10 +71,12 @@ final class HeldTranscriber: Transcriber {
     let holds = CallHolds()
     let heldRunsDie: Bool
     private let starts = Mutex<[Duration]>([])
+    private let heldError: KnotError?
 
-    init(_ inner: ScriptedTranscriber, heldRunsDie: Bool = true) {
+    init(_ inner: ScriptedTranscriber, heldRunsDie: Bool = true, heldError: KnotError? = nil) {
         self.inner = inner
         self.heldRunsDie = heldRunsDie
+        self.heldError = heldError
     }
 
     /// Where each run started, in the order they were asked for.
@@ -88,7 +90,7 @@ final class HeldTranscriber: Transcriber {
 
     func transcribe(file: URL, from offset: Duration, budget: Duration?) async throws(KnotError) -> TranscriptionRun {
         starts.withLock { $0.append(offset) }
-        if await holds.pass(), heldRunsDie { throw KnotError.cancelled }
+        if await holds.pass(), let error = heldError ?? (heldRunsDie ? .cancelled : nil) { throw error }
         return try await inner.transcribe(file: file, from: offset, budget: budget)
     }
 
@@ -100,13 +102,18 @@ final class HeldCleaner: Cleaner {
     let inner: ScriptedCleaner
     let holds = CallHolds()
 
-    init(_ inner: ScriptedCleaner) { self.inner = inner }
+    private let heldError: KnotError?
+
+    init(_ inner: ScriptedCleaner, heldError: KnotError? = nil) {
+        self.inner = inner
+        self.heldError = heldError
+    }
 
     func availability() async -> CleanupAvailability { await inner.availability() }
     func availabilityChanges() -> AsyncStream<CleanupAvailability> { inner.availabilityChanges() }
 
     func clean(_ rawTranscript: String, proposeTitle: Bool) async throws(KnotError) -> CleanupResult {
-        _ = await holds.pass()
+        if await holds.pass(), let heldError { throw heldError }
         return try await inner.clean(rawTranscript, proposeTitle: proposeTitle)
     }
 }
