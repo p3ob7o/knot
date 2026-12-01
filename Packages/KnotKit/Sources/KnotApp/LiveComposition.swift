@@ -287,11 +287,13 @@ public final class LiveComposition: Sendable {
     }
 
     /// iOS extensions read the app group's suite, which the build also uses for settings.
-    /// A build without that group uses the suite scoped to this store.
+    /// The Mac uses the per-store suite, as do builds without an app group.
     private static func recordingDefaults(
         _ configuration: LiveConfiguration, locations: StoreLocations, localSuite: String
     ) -> sending UserDefaults? {
-        if locations.hasAppGroup, let shared = UserDefaults(suiteName: configuration.settingsSuite) {
+        if configuration.platform != .macOS, locations.hasAppGroup,
+            let shared = UserDefaults(suiteName: configuration.settingsSuite)
+        {
             return shared
         }
         return UserDefaults(suiteName: localSuite)

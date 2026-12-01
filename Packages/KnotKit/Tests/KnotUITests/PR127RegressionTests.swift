@@ -36,7 +36,9 @@ private actor CaptureProbe: CaptureEngine {
 
     nonisolated func states() -> AsyncStream<CaptureState> { AsyncStream { $0.finish() } }
 
-    func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
         presses += 1
         throw .noInputDevice
     }

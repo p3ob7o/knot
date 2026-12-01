@@ -28,7 +28,7 @@ public struct AppEnvironment: Sendable {
     /// The Watch's link to its iPhone. Only the Watch has one.
     public var watchLink: any WatchLink = UnavailableWatchLink()
     /// The recording control for intents in the Watch app.
-    public var watchRecording: any WatchRecordingControl
+    public var watchRecording: any WatchRecordingControl = UnavailableWatchRecordingControl()
     public var player: any AudioPlayer = UnavailableAudioPlayer()
     public var fetcher: any AssetFetcher = UnavailableAssetFetcher()
     public var recordingState: any RecordingStateStore = UnavailableRecordingStateStore()
@@ -46,7 +46,7 @@ public struct AppEnvironment: Sendable {
     public init(
         notes: any NoteStore, assets: any AssetStore, recorder: any Recorder, transcriber: any Transcriber,
         cleaner: any Cleaner, clock: any WallClock, ids: any IDGenerator, engine: any CaptureEngine,
-        queue: any ProcessingQueue, watchRecording: any WatchRecordingControl = UnavailableWatchRecordingControl()
+        queue: any ProcessingQueue
     ) {
         self.notes = notes
         self.assets = assets
@@ -57,7 +57,6 @@ public struct AppEnvironment: Sendable {
         self.ids = ids
         self.engine = engine
         self.queue = queue
-        self.watchRecording = watchRecording
     }
 
     /// Every port that a package fills in reports that it is not there yet.

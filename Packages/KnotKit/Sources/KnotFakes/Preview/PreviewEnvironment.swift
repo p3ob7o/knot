@@ -31,11 +31,12 @@
             let layer = PosixFileLayer()
             let notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: deviceID, inbox: locations.inbox)
             let assets = FileAssetStore(locations: locations, layer: layer)
-            let recorder = ScriptedRecorder(locations: locations, layer: layer, clock: clock)
+            let recordingState = InMemoryRecordingStateStore()
+            let recorder = ScriptedRecorder(
+                locations: locations, layer: layer, clock: clock, recordingState: recordingState)
             let transcriber = ScriptedTranscriber()
             transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
             let cleaner = ScriptedCleaner()
-            let recordingState = InMemoryRecordingStateStore()
             let watchRecording = FakeWatchRecordingControl(clock: clock, ids: ids, recordingState: recordingState)
             var environment: AppEnvironment
             #if os(iOS) || os(macOS)
@@ -52,15 +53,15 @@
                     recordingState: recordingState)
                 environment = AppEnvironment(
                     notes: notes, assets: assets, recorder: recorder, transcriber: transcriber, cleaner: cleaner,
-                    clock: clock, ids: ids, engine: engine, queue: queue, watchRecording: watchRecording)
+                    clock: clock, ids: ids, engine: engine, queue: queue)
             #else
                 // The Watch composes no engine (docs/architecture.md §3).
                 environment = AppEnvironment(
                     notes: notes, assets: assets, recorder: recorder, transcriber: transcriber, cleaner: cleaner,
-                    clock: clock, ids: ids, engine: UnavailableCaptureEngine(), queue: UnavailableProcessingQueue(),
-                    watchRecording: watchRecording)
+                    clock: clock, ids: ids, engine: UnavailableCaptureEngine(), queue: UnavailableProcessingQueue())
             #endif
             environment.recordingState = recordingState
+            environment.watchRecording = watchRecording
             return environment
         }
     }

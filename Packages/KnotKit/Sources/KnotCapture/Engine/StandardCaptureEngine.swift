@@ -255,18 +255,17 @@ public actor StandardCaptureEngine: CaptureEngine {
         -> RecordingPressOutcome
     {
         let (activity, open) = recorderActivity()
-        let decision: PressDecision
-        switch (action, activity) {
-        case (.toggle, _):
-            let saved = recordingState.flatMap { SavedRecordingState($0.read()) }
-            decision = RecordingPressRule.decide(press, recorder: activity, saved: saved)
-        case (.start, .idle):
-            let saved = recordingState.flatMap { SavedRecordingState($0.read()) }
-            decision = saved.map { .recoverOrphanThenStart($0.captureID) } ?? .start
-        case (.stop, .recording(let start)):
-            decision = RecordingPressRule.isAccidental(start: start, stop: press) ? .stopAndDiscard : .stopAndKeep
-        case (.start, _), (.stop, _):
-            decision = .ignore
+        let saved =
+            activity == .idle && action != .stop
+            ? recordingState.flatMap { SavedRecordingState($0.read()) } : nil
+        let decision = RecordingPressRule.decide(press, recorder: activity, saved: saved)
+        switch (action, decision) {
+        case (.toggle, _), (.start, .start), (.start, .recoverOrphanThenStart),
+            (.stop, .stopAndKeep), (.stop, .stopAndDiscard):
+            break
+        default:
+            if let open { log.capture(open, "press_ignored") }
+            return .ignored
         }
         switch decision {
         case .ignore:

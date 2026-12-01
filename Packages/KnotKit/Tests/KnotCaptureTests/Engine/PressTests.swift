@@ -146,6 +146,21 @@ import Testing
         #expect(try await p.r.notes.openCaptures().isEmpty)
     }
 
+    @Test func directionalStartIgnoresAReleaseWhileIdle() async throws {
+        let p = Self.parts()
+        #expect(try await p.engine.press(p.r.press(.holdRelease), action: .start) == .ignored)
+        #expect(try await p.r.notes.openCaptures().isEmpty)
+        #expect(p.cues.cues.isEmpty)
+    }
+
+    @Test func directionalStopIgnoresAReleaseAfterATapStart() async throws {
+        let p = Self.parts()
+        let started = try #require(try await p.engine.press(p.r.press(.tap), action: .start).started)
+        #expect(try await p.engine.press(p.r.press(.holdRelease), action: .stop) == .ignored)
+        #expect(try await p.r.notes.openCaptures().map(\.id) == [started.captureID])
+        #expect(p.cues.cues.isEmpty)
+    }
+
     @Test func explicitToggleStillStartsAndStopsARecording() async throws {
         let p = Self.parts()
         let states = p.engine.states()

@@ -98,6 +98,58 @@ struct EngineForwardingTests {
         #expect(try JSONDecoder().decode(RecordingStateSnapshot.self, from: data) == state)
     }
 
+    @Test func macDevelopmentStoresInOneAppGroupKeepRecordingStateSeparate() throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        var configuration = folder.configuration()
+        configuration.appGroup = .present(container: folder.container.appending(path: "group"))
+        configuration.devStoreFolder = "first"
+        let first = LiveComposition(configuration: configuration, seams: .forTests)
+        configuration.devStoreFolder = "second"
+        let second = LiveComposition(configuration: configuration, seams: .forTests)
+        defer {
+            let defaults = UserDefaults()
+            for suite in [first.launchStateSuite, second.launchStateSuite, configuration.settingsSuite] {
+                defaults.removePersistentDomain(forName: suite)
+            }
+        }
+        let firstState = RecordingStateSnapshot(phase: .recording, captureID: CaptureID(uuid: UUID()))
+        let secondState = RecordingStateSnapshot(phase: .recording, captureID: CaptureID(uuid: UUID()))
+        first.environment.recordingState.write(firstState)
+        #expect(second.environment.recordingState.read() == .idle)
+        second.environment.recordingState.write(secondState)
+        #expect(first.environment.recordingState.read() == firstState)
+        #expect(second.environment.recordingState.read() == secondState)
+    }
+
+    @Test(arguments: [PressKind.tap, .holdStart])
+    func previewEnginePublishesRecordingState(startKind: PressKind) async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let environment = AppEnvironment.makePreview(root: folder.container)
+        let request = CaptureRequest(kind: .voice, surface: .intent)
+        let at = Date()
+        #expect(environment.recordingState.read() == .idle)
+        guard
+            case .started(let started) = try await environment.engine.press(
+                Press(startKind, at: at), recording: request, action: .start)
+        else {
+            Issue.record("The preview engine should start a recording.")
+            return
+        }
+        let live = environment.recordingState.read()
+        #expect(live.phase == .recording && live.captureID == started.captureID)
+        guard
+            case .stopped(let stopped) = try await environment.engine.press(
+                Press(.tap, at: at), recording: request, action: .stop)
+        else {
+            Issue.record("The preview engine should stop its recording.")
+            return
+        }
+        #expect(stopped.captureID == started.captureID)
+        #expect(environment.recordingState.read() == .idle)
+    }
+
     @Test func previewWatchRecordingPublishesItsState() async throws {
         let folder = LiveFolder()
         defer { folder.remove() }
