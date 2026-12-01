@@ -21,7 +21,7 @@
 
 source "$(dirname "$0")/lib/common.sh"
 
-usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
 usage_fail() { knot_fail "install-usage" "$1" "Run scripts/install.sh --help." "safe" "nothing"; }
 
 APP=""
@@ -87,7 +87,11 @@ for d in json.load(open(sys.argv[1]))["result"]["devices"]:
     if hardware.get("fidelity", hardware.get("reality")) == "simulated" or connection.get("pairingState") != "paired":
         continue
     name = d.get("deviceProperties", {}).get("name") or p.get("name") or d["identifier"]
+    device_hardware = d.get("hardwareProperties") or hardware
+    model = device_hardware.get("deviceType") or device_hardware.get("productType")
+    is_iphone = model.lower().startswith("iphone") if model else "iphone" in name.lower()
     rows.append((d["identifier"], name, hardware.get("platform", "?"), connection.get("state", "?"),
+                 "1" if is_iphone else "0",
                  hardware.get("udid", "")))
 for row in sorted(rows, key=lambda row: row[2] != "iOS"):
     print("\t".join(row))
@@ -112,12 +116,13 @@ PY
 
 installed=0
 ios_installed=0
+iphone_installed=0
 watch_selected=0
 skipped=0
 MATCHED=""
 missed=()
 count=0
-while IFS=$'\t' read -r identifier name platform state udid; do
+while IFS=$'\t' read -r identifier name platform state is_iphone udid; do
     if ((${#WANTED[@]})); then
         keep=0
         for want in "${WANTED[@]}"; do
@@ -147,7 +152,10 @@ while IFS=$'\t' read -r identifier name platform state udid; do
     if xcrun devicectl device install app --device "$identifier" "$path" --quiet >"$work/install-$identifier.log" 2>&1; then
         echo "install: $name now holds $id $version"
         installed=$((installed + 1))
-        if [[ $platform == iOS ]]; then ios_installed=1; fi
+        if [[ $platform == iOS ]]; then
+            ios_installed=1
+            if ((is_iphone)); then iphone_installed=1; fi
+        fi
     else
         echo "install: could not reach $name ($state): $(tail -n 1 "$work/install-$identifier.log")"
         missed+=("$name")
@@ -177,7 +185,7 @@ if ((${#missed[@]})); then
         "Unlock each device, keep it near this Mac and on the same network, then rerun. Use --again with --device for a Watch whose companion install needs repair." \
         "safe" "the build is installed on the $installed devices above"
 fi
-if ((watch_selected || ios_installed)) && [[ -n $watch_app ]]; then
+if ((watch_selected || iphone_installed)) && [[ -n $watch_app ]]; then
     echo "install: in Knot on the iPhone, verify the companion session is activated and paired and isWatchAppInstalled is yes, then send a Watch recording"
     echo "install: if the Watch app is missing, unlock the Watch and rerun with --again --device <Watch name or UDID>"
 fi

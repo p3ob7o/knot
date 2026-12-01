@@ -199,8 +199,12 @@ The panel floats above other windows, including full-screen apps, on the display
 |---|---|
 | Complication | Opens the Watch app, which starts recording once active. |
 | In-app record button or Double Tap | Starts a recording when idle. Stops and saves when recording. |
+| Smart Stack widget tap | Opens Knot and starts recording. SP-2's foreground recording intent produced no saved recording. Double Tap in the Smart Stack selects the card. Any change to the tap promise needs an explicit owner decision. |
+| Control Center control | Opens Knot and starts recording. SP-2's background control did not run the intent on watchOS 27.2. The control remains an M3 requirement. Any scope change needs an explicit owner decision. |
+| Action Button on an Ultra | Opens Knot and starts recording. SP-2's controls did not appear in the Action Button bindings. Any change to the promise needs an explicit owner decision. |
+| Siri and Shortcuts | "Start recording" opens Knot and starts recording. SP-2's background Siri request did not run the intent on watchOS 27.2. |
 
-On watchOS 27.2, Smart Stack Double Tap selects the card, and the Ultra Action Button offered no Knot binding. The background Control Center and Siri paths could not start a recording. A plain foreground handoff for Control Center, Siri and Shortcuts still needs a device check. [SP-2](spikes/SP-2.md#complication-and-recording-intents)
+Use the foreground Watch app to start recording. WP-19 PR 3 still needs to verify a plain foreground handoff for Control Center, Siri and Shortcuts on hardware. The Watch recording path excludes `AudioRecordingIntent`. [SP-2](spikes/SP-2.md#decision-for-wp-17-pr-2-wp-19-pr-3-and-wp-32-pr-2)
 
 - Recording continues with the wrist down.
 - The watch saves the recording, then hands it to the iPhone when delivery can run. The iPhone transcribes it. With no phone nearby the recording waits on the watch, and nothing reaches the stream until the phone is back.

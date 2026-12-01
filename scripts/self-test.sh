@@ -2451,8 +2451,13 @@ cat >"$ia/devices.json" <<'JSON'
  {"identifier": "SELF-TEST-WATCH", "deviceProperties": {"name": "Self-test Watch"},
   "properties": {"hardware": {"platform": "watchOS", "reality": "physical", "udid": "SELF-TEST-WATCH-UDID"},
                  "connection": {"pairingState": "paired", "state": "connected"}}},
- {"identifier": "SELF-TEST-DEVICE", "deviceProperties": {"name": "Self-test iPhone"},
+ {"identifier": "SELF-TEST-DEVICE", "deviceProperties": {"name": "Self-test handset"},
+  "hardwareProperties": {"deviceType": "iPhone", "productType": "iPhone18,1"},
   "properties": {"hardware": {"platform": "iOS", "reality": "physical", "udid": "SELF-TEST-UDID"},
+                 "connection": {"pairingState": "paired", "state": "connected"}}},
+ {"identifier": "SELF-TEST-IPAD", "deviceProperties": {"name": "iPad"},
+  "hardwareProperties": {"deviceType": "iPad", "productType": "iPad17,4"},
+  "properties": {"hardware": {"platform": "iOS", "reality": "physical", "udid": "SELF-TEST-IPAD-UDID"},
                  "connection": {"pairingState": "paired", "state": "connected"}}}]}}
 JSON
 for key in "CFBundleIdentifier string com.p3ob7o.knot.dev" "CFBundleShortVersionString string 0.3.0" "CFBundleVersion string 1"; do
@@ -2488,14 +2493,19 @@ again_install="$(install_run again --again)"
 old_phone_install="$(KNOT_INSTALL_OLD_PHONE=1 install_run old-phone)"
 watch_only_install="$(KNOT_INSTALL_OLD_PHONE=1 install_run watch-only --device SELF-TEST-WATCH-UDID)"
 again_watch_install="$(install_run again-watch --again --device "Self-test Watch")"
+again_ipad_install="$(install_run again-ipad --again --device iPad)"
+again_phone_install="$(install_run again-phone --again --device SELF-TEST-UDID)"
 watch_install_line="$(printf '%s\t%s' SELF-TEST-WATCH "$ia/Knot.app/Watch/Knot.app")"
-pair_install_lines="$(printf '%s\t%s\n%s' SELF-TEST-DEVICE "$ia/Knot.app" "$watch_install_line")"
+phone_install_line="$(printf '%s\t%s' SELF-TEST-DEVICE "$ia/Knot.app")"
+ipad_install_line="$(printf '%s\t%s' SELF-TEST-IPAD "$ia/Knot.app")"
+pair_install_lines="$(printf '%s\n%s' "$phone_install_line" "$watch_install_line")"
 mac_again="$(mkdir -p "$ia/mac.app/Contents" && cp "$ia/Knot.app/Info.plist" "$ia/mac.app/Contents/" &&
     "$KNOT_SCRIPTS/install.sh" "$ia/mac.app" --mac-folder "$ia/folder" --again 2>&1 || true)"
-if [[ $plain_install == "install: 0 installed, 2 already held the build, 0 missed" && ! -s $ia/plain.record &&
-    $again_install == "install: 2 installed, 0 already held the build, 0 missed" &&
-    $(cat "$ia/again.record") == "$pair_install_lines" &&
-    $old_phone_install == "$again_install" && $(cat "$ia/old-phone.record") == "$pair_install_lines" &&
+if [[ $plain_install == "install: 0 installed, 3 already held the build, 0 missed" && ! -s $ia/plain.record &&
+    $again_install == "install: 3 installed, 0 already held the build, 0 missed" &&
+    $(cat "$ia/again.record") == "$phone_install_line"$'\n'"$ipad_install_line"$'\n'"$watch_install_line" &&
+    $old_phone_install == "install: 2 installed, 1 already held the build, 0 missed" &&
+    $(cat "$ia/old-phone.record") == "$pair_install_lines" &&
     $watch_only_install == "install: 0 installed, 1 already held the build, 0 missed" && ! -s $ia/watch-only.record &&
     $again_watch_install == "install: 1 installed, 0 already held the build, 0 missed" &&
     $(cat "$ia/again-watch.record") == "$watch_install_line" &&
@@ -2504,6 +2514,16 @@ if [[ $plain_install == "install: 0 installed, 2 already held the build, 0 misse
     pass "install.sh installs iOS before watchOS, reinstalls the Watch after the phone, and honours --again and --device"
 else
     fail "install.sh: plain '$plain_install', again '$again_install', old phone '$old_phone_install', Watch only '$watch_only_install', again Watch '$again_watch_install', Mac '$mac_again'"
+fi
+if [[ $again_ipad_install == "install: 1 installed, 0 already held the build, 0 missed" &&
+    $again_phone_install == "$again_ipad_install" &&
+    $(cat "$ia/again-ipad.record") == "$ipad_install_line" &&
+    $(cat "$ia/again-phone.record") == "$phone_install_line" &&
+    $(cat "$ia/again-ipad.out") != *"companion session"* &&
+    $(cat "$ia/again-phone.out") == *"isWatchAppInstalled is yes"* ]]; then
+    pass "install.sh prints the companion reminder for an iPhone install and skips it for an iPad-only install"
+else
+    fail "install.sh companion reminder: iPad '$(cat "$ia/again-ipad.out")', iPhone '$(cat "$ia/again-phone.out")'"
 fi
 
 # scripts/nightly.sh keeps each of its runs' logs in a folder of its own, .build/nightly/<run>/,
