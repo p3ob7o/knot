@@ -214,11 +214,9 @@ public final class LiveComposition: Sendable {
         environment.settings = GatedSettingsStore(gate: gate)
         environment.fetcher = GatedAssetFetcher(gate: gate)
         seams.wiring?("KnotAudio", environment)
-        if let input = seams.input {
-            environment = KnotAudioLive.wire(environment, locations: locations, input: input)
-        } else {
-            environment = KnotAudioLive.wire(environment, locations: locations)
-        }
+        environment = KnotAudioLive.wire(
+            environment, locations: locations, input: seams.input ?? MicrophoneInput(),
+            recordingState: Self.recordingDefaults(configuration, locations: locations, localSuite: launchStateSuite))
         if let recorder = seams.recorder { environment.recorder = recorder }
         seams.wiring?("KnotSpeech", environment)
         environment = KnotSpeechLive.wire(environment)
@@ -286,6 +284,17 @@ public final class LiveComposition: Sendable {
         #endif
         wire("KnotIntents", KnotIntentsLive.wire)
         return environment
+    }
+
+    /// iOS extensions read the app group's suite, which the build also uses for settings.
+    /// A build without that group uses the suite scoped to this store.
+    private static func recordingDefaults(
+        _ configuration: LiveConfiguration, locations: StoreLocations, localSuite: String
+    ) -> sending UserDefaults? {
+        if locations.hasAppGroup, let shared = UserDefaults(suiteName: configuration.settingsSuite) {
+            return shared
+        }
+        return UserDefaults(suiteName: localSuite)
     }
 
     /// The suite of the launch state of the store at `storeRoot`: the app-local prefix, then
@@ -358,7 +367,9 @@ struct RefusingCaptureEngine: CaptureEngine {
 
     func live(_ capture: CaptureID) -> AsyncStream<LiveCaptureEvent> { AsyncStream { $0.finish() } }
 
-    func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
         throw error
     }
 }

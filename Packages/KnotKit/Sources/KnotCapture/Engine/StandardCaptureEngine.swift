@@ -240,8 +240,8 @@ public actor StandardCaptureEngine: CaptureEngine {
         return feed.stream()
     }
 
-    /// A press of a record control in this process, decided by `RecordingPressRule` against this
-    /// engine's own recordings, which are the truth here, and the saved state, and carried out.
+    /// A press of a record control, decided against this engine's own recordings.
+    /// A toggle uses `RecordingPressRule`. A directional press only takes the requested path.
     ///
     /// The decision is made and its first step taken with no suspension between, so a second
     /// press that arrives at once finds the recording starting or stopping, and is ignored. A
@@ -251,12 +251,24 @@ public actor StandardCaptureEngine: CaptureEngine {
     /// it. The engine gives the cues that are the recorder's caller's: `saved` after a stop whose
     /// recording it keeps, `discarded` after one that keeps nothing, and `couldNotStart` only for
     /// a start that failed before the recorder's `start` was called.
-    public func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError)
+    public func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
         -> RecordingPressOutcome
     {
         let (activity, open) = recorderActivity()
-        let saved = recordingState.flatMap { SavedRecordingState($0.read()) }
-        switch RecordingPressRule.decide(press, recorder: activity, saved: saved) {
+        let decision: PressDecision
+        switch (action, activity) {
+        case (.toggle, _):
+            let saved = recordingState.flatMap { SavedRecordingState($0.read()) }
+            decision = RecordingPressRule.decide(press, recorder: activity, saved: saved)
+        case (.start, .idle):
+            let saved = recordingState.flatMap { SavedRecordingState($0.read()) }
+            decision = saved.map { .recoverOrphanThenStart($0.captureID) } ?? .start
+        case (.stop, .recording(let start)):
+            decision = RecordingPressRule.isAccidental(start: start, stop: press) ? .stopAndDiscard : .stopAndKeep
+        case (.start, _), (.stop, _):
+            decision = .ignore
+        }
+        switch decision {
         case .ignore:
             if let open { log.capture(open, "press_ignored") }
             return .ignored

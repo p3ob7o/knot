@@ -9,10 +9,11 @@ import Testing
 extension BoundedEngine {
     func press(
         _ press: Press, recording request: CaptureRequest = CaptureRequest(kind: .voice, surface: .app),
-        sourceLocation: SourceLocation = #_sourceLocation
+        action: PressAction? = nil, sourceLocation: SourceLocation = #_sourceLocation
     ) async throws(KnotError) -> RecordingPressOutcome {
         try await bounded("a press", sourceLocation: sourceLocation) { [engine] () async throws(KnotError) in
-            try await engine.press(press, recording: request)
+            if let action { return try await engine.press(press, recording: request, action: action) }
+            return try await engine.press(press, recording: request)
         }
     }
 

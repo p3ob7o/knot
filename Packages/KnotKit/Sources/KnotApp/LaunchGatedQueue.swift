@@ -122,4 +122,10 @@ struct TimedCaptureEngine: CaptureEngine {
     func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
         try await inner.press(press, recording: request)
     }
+
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
+        try await inner.press(press, recording: request, action: action)
+    }
 }

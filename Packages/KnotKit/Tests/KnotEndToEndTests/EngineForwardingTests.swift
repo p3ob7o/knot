@@ -1,4 +1,5 @@
 import Foundation
+import KnotAudio
 import KnotCapture
 import KnotFakes
 import KnotTestSupport
@@ -48,6 +49,75 @@ struct EngineForwardingTests {
         _ = await SuiteWait.value("the discard") { try? await engine.discard(state.captureID) }
     }
 
+    @Test func liveEnvironmentForwardsDirectionalPresses() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        var seams = LiveComposition.Seams.forTests
+        seams.recorder = ScriptedRecorder(
+            locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock())
+        let composition = folder.compose(seams: seams)
+        _ = try #require(await launch(composition))
+        let engine = composition.environment.engine
+        let request = CaptureRequest(kind: .voice, surface: .intent)
+        let press = Press(.tap, at: Date())
+        #expect(try await engine.press(press, recording: request, action: .stop) == .ignored)
+        guard case .started(let first) = try await engine.press(press, recording: request, action: .start) else {
+            Issue.record("Start should begin a recording.")
+            return
+        }
+        #expect(try await engine.press(press, recording: request, action: .start) == .ignored)
+        guard case .stopped(let toggled) = try await engine.press(press, recording: request, action: .toggle) else {
+            Issue.record("Toggle should stop a live recording.")
+            return
+        }
+        #expect(toggled.captureID == first.captureID)
+        guard case .started(let second) = try await engine.press(press, recording: request, action: .toggle) else {
+            Issue.record("Toggle should begin a recording when idle.")
+            return
+        }
+        guard case .stopped(let stopped) = try await engine.press(press, recording: request, action: .stop) else {
+            Issue.record("Stop should end a live recording.")
+            return
+        }
+        #expect(stopped.captureID == second.captureID)
+    }
+
+    @Test(arguments: [false, true])
+    func liveRecordingStateUsesTheConfiguredSuite(hasGroup: Bool) throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        var configuration = folder.configuration(platform: .iOS)
+        if hasGroup { configuration.appGroup = .present(container: folder.container.appending(path: "group")) }
+        let composition = LiveComposition(configuration: configuration, seams: .forTests)
+        let suite = hasGroup ? configuration.settingsSuite : composition.launchStateSuite
+        let reader = try #require(UserDefaults(suiteName: suite))
+        defer { reader.removeObject(forKey: DefaultsRecordingStateStore.key) }
+        let state = RecordingStateSnapshot(phase: .recording, captureID: CaptureID(uuid: UUID()))
+        composition.environment.recordingState.write(state)
+        let data = try #require(reader.data(forKey: DefaultsRecordingStateStore.key))
+        #expect(try JSONDecoder().decode(RecordingStateSnapshot.self, from: data) == state)
+    }
+
+    @Test func previewWatchRecordingPublishesItsState() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let environment = AppEnvironment.makePreview(root: folder.container)
+        let watch = environment.watchRecording
+        #expect(try await watch.stopRecording() == .ignored)
+        guard case .started(let started) = try await watch.startRecording() else {
+            Issue.record("The preview Watch control should start a recording.")
+            return
+        }
+        #expect(environment.recordingState.read().captureID == started.captureID)
+        #expect(try await watch.startRecording() == .ignored)
+        guard case .stopped(let stopped) = try await watch.stopRecording() else {
+            Issue.record("The preview Watch control should stop its recording.")
+            return
+        }
+        #expect(stopped.captureID == started.captureID)
+        #expect(environment.recordingState.read() == .idle)
+    }
+
     @Test("The engine of a build with no store place answers a press with the place's code")
     func noStorePlaceAnswersAPressWithItsCode() async throws {
         let folder = LiveFolder()
@@ -58,6 +128,12 @@ struct EngineForwardingTests {
         let engine = composition.environment.engine
         await #expect(throws: KnotError.devStoreFolderInvalid) {
             try await engine.press(Press(.tap, at: Date()), recording: CaptureRequest(kind: .voice, surface: .app))
+        }
+        for action in PressAction.allCases {
+            await #expect(throws: KnotError.devStoreFolderInvalid) {
+                try await engine.press(
+                    Press(.tap, at: Date()), recording: CaptureRequest(kind: .voice, surface: .app), action: action)
+            }
         }
         var live = engine.live(CaptureID(uuid: UUID())).makeAsyncIterator()
         #expect(await live.next() == nil)
