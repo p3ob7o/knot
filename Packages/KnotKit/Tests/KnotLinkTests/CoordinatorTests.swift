@@ -76,6 +76,33 @@ import Testing
         await SuiteWait.until("the capture acknowledged") { !harness.inOutbox(capture) }
     }
 
+    @Test(arguments: [true, false])
+    func aPressRecoversTheRecordingNamedBySavedStateBeforeStarting(_ fresh: Bool) async throws {
+        let subject = makeSubject()
+        let harness = subject.harness
+        let saved = InMemoryRecordingStateStore()
+        let orphan: CaptureID = harness.ids.make()
+        let earlier: LaunchID = harness.ids.make()
+        try subject.recorder.leaveOrphan(orphan, launch: earlier, frames: 16_000)
+        let now = harness.clock.now()
+        saved.write(
+            RecordingStateSnapshot(
+                phase: .recording, captureID: orphan, heartbeat: now.addingTimeInterval(fresh ? 0 : -20),
+                ownerLaunch: earlier))
+        let coordinator = WatchCoordinator(
+            recorder: subject.recorder, link: subject.link, ids: harness.ids, clock: harness.clock,
+            launchID: subject.launch, device: subject.device, recordingState: saved)
+
+        let outcome = await coordinator.press(Press(.tap, at: now))
+        guard case .started(let capture) = outcome else {
+            Issue.record("Expected a new recording after recovery, got \(outcome).")
+            return
+        }
+        #expect(capture != orphan)
+        #expect(harness.outbox.entry(orphan)?.isSendable == true)
+        _ = await coordinator.discard()
+    }
+
     /// docs/product-spec.md §4.2: a recording also stops after 30 minutes, when a call takes
     /// the audio, or when the disk fills. It is kept and sent like any other, and the next
     /// press starts a new recording.

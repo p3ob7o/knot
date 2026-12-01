@@ -49,6 +49,31 @@ import Testing
         #expect(inOutbox, "Reported once the recording is where it will stay.")
     }
 
+    @Test func aSelfStopIsReportedWhileConversionIsStillHeld() async throws {
+        let harness = LinkHarness()
+        let inner = ScriptedRecorder(
+            locations: harness.locations, layer: PosixFileLayer(), clock: harness.clock,
+            script: .init(endsBySelf: .inputLost))
+        let recorder = GatedRecorder(inner: inner)
+        recorder.holdEvery()
+        let coordinator = makeCoordinator(harness, recorder)
+        let stops = coordinator.selfStops()
+        let fates = Listener(coordinator.endings(), outbox: harness.outbox)
+        let capture = try await coordinator.start()
+        defer { recorder.release(capture) }
+        await SuiteWait.until("conversion held") { recorder.inFlight(capture) == 1 }
+        let stopped = await SuiteWait.value("stop report") {
+            var iterator = stops.makeAsyncIterator()
+            return await iterator.next()
+        }
+        #expect(stopped??.captureID == capture)
+        #expect(stopped??.ending == .inputLost)
+        #expect(fates.reports.value.isEmpty)
+        recorder.release(capture)
+        await SuiteWait.until("fate report") { fates.captures == [capture] }
+        #expect(fates.reports.value.first?.report.outcome == .sent(capture))
+    }
+
     @Test func aRecordingKeptAfterItEndedByItselfIsReportedAsKept() async throws {
         let harness = LinkHarness()
         let recorder = ScriptedRecorder(

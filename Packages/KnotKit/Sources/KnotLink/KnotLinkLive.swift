@@ -1,24 +1,47 @@
+import Foundation
 import KnotCore
 
-/// The live entry point of KnotLink. It provides `WatchLink`, and the Watch's coordinator.
-///
-/// KnotApp calls `wire(_:)` when it builds `.live` on the iPhone, and the Watch app calls it
-/// too, so that this package wires itself in without editing `Sources/KnotApp/`.
+#if os(iOS) || os(watchOS)
+    import WatchConnectivity
+#endif
+
+/// Live entry points for the Watch outbox, coordinator and iPhone inbox.
 public enum KnotLinkLive {
-    /// Leaves the environment's `WatchLink` as it is. Only the Watch has a link, so on the
-    /// iPhone it stays the unavailable one. The Watch app calls `wire(_:locations:)`.
+    /// KnotApp's existing environment-only hook. The iPhone endpoint needs the resolved
+    /// locations and the recovery-aware ingest trigger, which the environment does not carry.
     public static func wire(_ environment: AppEnvironment) -> AppEnvironment {
         environment
     }
 
-    /// The Watch's link, which the Watch app calls in every build. Its signature stays when
-    /// WP-17's second pull request brings the real session. Until then the link runs over
-    /// `UnreachableIPhoneTransport`, which reaches no iPhone: a recording is recorded, converted
-    /// and kept in the outbox, and waits there; nothing is acknowledged, so nothing leaves the
-    /// outbox; and nothing is retried in a loop.
+    #if os(iOS)
+        /// Creates the retained iPhone endpoint using the composition's resolved inbox and ingest.
+        public static func wire(
+            locations: StoreLocations, layer: any FileLayer,
+            ingest: @escaping @Sendable (CaptureID) async -> Void
+        ) -> PhoneWatchLink? {
+            guard canUseSession else { return nil }
+            return PhoneWatchLink(
+                transport: WCSessionLinkTransport(), locations: locations, layer: layer, ingest: ingest)
+        }
+    #endif
+
+    /// The Watch app's link. Tests, previews and simulators use an unreachable counterpart.
     public static func wire(_ environment: AppEnvironment, locations: StoreLocations) -> AppEnvironment {
-        wire(environment, locations: locations, transport: UnreachableIPhoneTransport())
+        #if os(watchOS)
+            if canUseSession {
+                return wire(environment, locations: locations, transport: WCSessionLinkTransport())
+            }
+        #endif
+        return wire(environment, locations: locations, transport: UnreachableIPhoneTransport())
     }
+
+    #if os(iOS) || os(watchOS)
+        private static var canUseSession: Bool {
+            let process = ProcessSigns.current
+            return !process.holds(.test) && !process.holds(.simulator)
+                && process.environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" && WCSession.isSupported()
+        }
+    #endif
 
     /// The Watch's link: an `OutboxLink` over `transport`, with its outbox in `locations`
     /// (`StoreLocations.outbox`, in the Watch app's own container), on the environment's clock.
@@ -41,6 +64,6 @@ public enum KnotLinkLive {
         guard let link = environment.watchLink as? OutboxLink else { return nil }
         return WatchCoordinator(
             recorder: environment.recorder, link: link, ids: environment.ids, clock: environment.clock,
-            launchID: launchID, device: device)
+            launchID: launchID, device: device, recordingState: environment.recordingState)
     }
 }
