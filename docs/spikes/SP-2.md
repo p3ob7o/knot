@@ -101,7 +101,7 @@ The code half and report used the pinned iOS and watchOS 27.2 SDKs through `scri
 
 With the nearby phone unlocked and Knot active, the two 32–38 s recordings reached it in 1.702–1.924 s from queueing and transcribed in 1.334–1.487 s. Stop to transcript was 3.226–3.292 s. Keep the 60 s estimate for a 30 s Watch recording **with the nearby iPhone unlocked and Knot awake and active**. The clean locked trial waited for the owner to open Knot, then finished about 1.5 s after process start. If Knot is closed or suspended, the estimate applies after the app is opened, with about 2 s allowed for a short recording once delivery can run. The stopwatch from Watch stop includes the wait for that open.
 
-M3 measures the active-phone target and repeats the locked, terminated case for delivery and transcription on open. The owner's G3 confirmation is pending. WP-42 still needs at least 20 measurements per speed target and external timing for the complication tap. [SP-2 brief](../plan/SP-2.md) · [M3 checklist](../checklists/M3.md) · [Speed targets](../product-spec.md#14-speed-and-durability-targets)
+M3 measures the active-phone target and repeats the locked, terminated case for delivery and transcription on open. The owner confirmed Gate G3 on 2026-12-01, keeping external complication tap-to-live timing for WP-42 and the plain foreground intent hardware check for WP-19 PR 3. WP-42 still needs at least 20 measurements per speed target. [SP-2 brief](../plan/SP-2.md) · [M3 checklist](../checklists/M3.md) · [Speed targets](../product-spec.md#14-speed-and-durability-targets)
 
 ## Decision for WP-17 PR 2, WP-19 PR 3, and WP-32 PR 2
 
