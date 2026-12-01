@@ -117,6 +117,7 @@ PY
 installed=0
 ios_installed=0
 iphone_installed=0
+iphone_selected=0
 watch_selected=0
 skipped=0
 MATCHED=""
@@ -135,7 +136,9 @@ while IFS=$'\t' read -r identifier name platform state is_iphone udid; do
     fi
     count=$((count + 1))
     case $platform in
-        iOS) path=$APP id=$bundle ;;
+        iOS)
+            path=$APP id=$bundle
+            if ((is_iphone)); then iphone_selected=1; fi ;;
         watchOS)
             [[ -n $watch_app ]] || { echo "install: $name is a Watch, and $APP holds no Watch app"; continue; }
             watch_selected=1
@@ -181,8 +184,12 @@ if ((${#unmatched[@]})); then
         "the build is installed on the $installed devices above"
 fi
 if ((${#missed[@]})); then
+    advice="Unlock each device, keep it near this Mac and on the same network, then rerun."
+    if ((watch_selected || iphone_selected)) && [[ -n $watch_app ]]; then
+        advice+=" Use --again with --device for a Watch whose companion install needs repair."
+    fi
     knot_fail "infra-install-missed" "Could not install on: ${missed[*]}." \
-        "Unlock each device, keep it near this Mac and on the same network, then rerun. Use --again with --device for a Watch whose companion install needs repair." \
+        "$advice" \
         "safe" "the build is installed on the $installed devices above"
 fi
 if ((watch_selected || iphone_installed)) && [[ -n $watch_app ]]; then

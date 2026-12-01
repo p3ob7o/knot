@@ -2474,8 +2474,14 @@ case "$2 $3 $4" in
     "device info apps")
         build=1
         if [[ $6 == SELF-TEST-DEVICE && ${KNOT_INSTALL_OLD_PHONE:-0} == 1 ]]; then build=0; fi
+        if [[ $6 == "${KNOT_INSTALL_FAIL_DEVICE:-}" ]]; then build=0; fi
         printf '{"result": {"apps": [{"version": "0.3.0", "bundleVersion": "%s"}]}}\n' "$build" >"$out" ;;
-    "device install app") printf '%s\t%s\n' "$6" "$7" >>"$KNOT_INSTALL_RECORD" ;;
+    "device install app")
+        printf '%s\t%s\n' "$6" "$7" >>"$KNOT_INSTALL_RECORD"
+        if [[ $6 == "${KNOT_INSTALL_FAIL_DEVICE:-}" ]]; then
+            echo "synthetic install failure" >&2
+            exit 1
+        fi ;;
     *) exit 1 ;;
 esac
 SH
@@ -2485,7 +2491,7 @@ install_run() { # install_run <name> <options…>: print the summary or the fail
     shift
     : >"$ia/$name.record"
     env PATH="$ia/stub:$PATH" KNOT_DEVICECTL_JSON="$ia/devices.json" KNOT_INSTALL_RECORD="$ia/$name.record" \
-        "$KNOT_SCRIPTS/install.sh" "$ia/Knot.app" "$@" >"$ia/$name.out" 2>&1 || { cat "$ia/$name.out"; return; }
+        "$KNOT_SCRIPTS/install.sh" "$ia/Knot.app" "$@" >"$ia/$name.out" 2>&1 || { printf 'status %s\n' "$?"; cat "$ia/$name.out"; return; }
     grep -e '^install: [0-9]' "$ia/$name.out"
 }
 plain_install="$(install_run plain)"
@@ -2495,6 +2501,8 @@ watch_only_install="$(KNOT_INSTALL_OLD_PHONE=1 install_run watch-only --device S
 again_watch_install="$(install_run again-watch --again --device "Self-test Watch")"
 again_ipad_install="$(install_run again-ipad --again --device iPad)"
 again_phone_install="$(install_run again-phone --again --device SELF-TEST-UDID)"
+failed_ipad_install="$(KNOT_INSTALL_FAIL_DEVICE=SELF-TEST-IPAD install_run failed-ipad --device iPad)"
+failed_phone_install="$(KNOT_INSTALL_FAIL_DEVICE=SELF-TEST-DEVICE install_run failed-phone --device SELF-TEST-UDID)"
 watch_install_line="$(printf '%s\t%s' SELF-TEST-WATCH "$ia/Knot.app/Watch/Knot.app")"
 phone_install_line="$(printf '%s\t%s' SELF-TEST-DEVICE "$ia/Knot.app")"
 ipad_install_line="$(printf '%s\t%s' SELF-TEST-IPAD "$ia/Knot.app")"
@@ -2524,6 +2532,16 @@ if [[ $again_ipad_install == "install: 1 installed, 0 already held the build, 0 
     pass "install.sh prints the companion reminder for an iPhone install and skips it for an iPad-only install"
 else
     fail "install.sh companion reminder: iPad '$(cat "$ia/again-ipad.out")', iPhone '$(cat "$ia/again-phone.out")'"
+fi
+watch_repair="Use --again with --device for a Watch"
+if [[ $failed_ipad_install == "status 1"$'\n'*"FAIL infra-install-missed"* &&
+    $failed_phone_install == "status 1"$'\n'*"FAIL infra-install-missed"* &&
+    $(cat "$ia/failed-ipad.record") == "$ipad_install_line" &&
+    $(cat "$ia/failed-phone.record") == "$phone_install_line" &&
+    $failed_ipad_install != *"$watch_repair"* && $failed_phone_install == *"$watch_repair"* ]]; then
+    pass "install.sh gives Watch repair advice after a failed iPhone install and skips it after a failed iPad-only install"
+else
+    fail "install.sh missed devices: iPad '$failed_ipad_install', iPhone '$failed_phone_install'"
 fi
 
 # scripts/nightly.sh keeps each of its runs' logs in a folder of its own, .build/nightly/<run>/,
