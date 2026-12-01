@@ -77,7 +77,7 @@ import Testing
     }
 
     @Test(arguments: [true, false])
-    func aPressRecoversTheRecordingNamedBySavedStateBeforeStarting(_ fresh: Bool) async throws {
+    func aPressStartsWhileTheRecordingNamedBySavedStateIsStillConverting(_ fresh: Bool) async throws {
         let subject = makeSubject()
         let harness = subject.harness
         let saved = InMemoryRecordingStateStore()
@@ -89,17 +89,27 @@ import Testing
             RecordingStateSnapshot(
                 phase: .recording, captureID: orphan, heartbeat: now.addingTimeInterval(fresh ? 0 : -20),
                 ownerLaunch: earlier))
+        let gated = GatedRecorder(inner: subject.recorder)
+        gated.gate(orphan)
+        defer { gated.open() }
         let coordinator = WatchCoordinator(
-            recorder: subject.recorder, link: subject.link, ids: harness.ids, clock: harness.clock,
+            recorder: gated, link: subject.link, ids: harness.ids, clock: harness.clock,
             launchID: subject.launch, device: subject.device, recordingState: saved)
 
-        let outcome = await coordinator.press(Press(.tap, at: now))
+        let outcome = await SuiteWait.value("press starts without waiting for conversion") {
+            await coordinator.press(Press(.tap, at: now))
+        }
         guard case .started(let capture) = outcome else {
-            Issue.record("Expected a new recording after recovery, got \(outcome).")
+            Issue.record("Expected a new recording while converting the orphan.")
             return
         }
         #expect(capture != orphan)
-        #expect(harness.outbox.entry(orphan)?.isSendable == true)
+        #expect(saved.read() == .idle)
+        await SuiteWait.until("orphan conversion held") { gated.inFlight(orphan) == 1 }
+        #expect(await coordinator.isRecording)
+        #expect(!harness.inOutbox(orphan))
+        gated.release(orphan)
+        await SuiteWait.until("orphan admitted") { harness.outbox.entry(orphan)?.isSendable == true }
         _ = await coordinator.discard()
     }
 

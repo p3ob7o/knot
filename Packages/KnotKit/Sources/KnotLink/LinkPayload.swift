@@ -1,6 +1,10 @@
 import Foundation
 import KnotCore
 
+#if canImport(WatchConnectivity)
+    import WatchConnectivity
+#endif
+
 /// Property-list values exchanged by the session. Decode them on the delegate queue.
 enum LinkPayload {
     static func context(_ context: LinkContext) -> [String: Any] {
@@ -22,12 +26,27 @@ enum LinkPayload {
     /// and domains as a retryable transfer attempt, including an interrupted XPC connection.
     static func failure(domain: String, watchDomain: String, code: Int) -> LinkFailure {
         guard domain == watchDomain else { return .deliveryFailed }
-        switch code {
-        case 7004, 7016: return .linkNotReady
-        case 7005, 7006, 7018: return .counterpartMissing
-        case 7015: return .counterpartFull
-        case 7013: return .outboxFileMissing
-        default: return .deliveryFailed
-        }
+        #if canImport(WatchConnectivity)
+            guard let code = WCError.Code(rawValue: code) else { return .deliveryFailed }
+            switch code {
+            case .sessionNotActivated, .sessionInactive: return .linkNotReady
+            case .deviceNotPaired, .watchAppNotInstalled, .companionAppNotInstalled: return .counterpartMissing
+            case .insufficientSpace: return .counterpartFull
+            case .fileAccessDenied: return .outboxFileMissing
+            case .genericError, .sessionNotSupported, .sessionMissingDelegate, .notReachable, .invalidParameter,
+                .payloadTooLarge, .payloadUnsupportedTypes, .messageReplyFailed, .messageReplyTimedOut,
+                .deliveryFailed, .transferTimedOut, .watchOnlyApp:
+                return .deliveryFailed
+            @unknown default: return .deliveryFailed
+            }
+        #else
+            switch code {
+            case 7004, 7016: return .linkNotReady
+            case 7005, 7006, 7018: return .counterpartMissing
+            case 7015: return .counterpartFull
+            case 7013: return .outboxFileMissing
+            default: return .deliveryFailed
+            }
+        #endif
     }
 }

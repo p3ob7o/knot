@@ -13,7 +13,7 @@ final class WatchInboxReceiver: Sendable {
     private let locations: StoreLocations
     private let layer: any FileLayer
     private let files: DurableFile
-    private let mismatches = Mutex<[CaptureID: Int]>([:])
+    private let receiptLock = Mutex(())
     private let log = KnotLog(.link)
 
     init(locations: StoreLocations, layer: any FileLayer) {
@@ -23,6 +23,10 @@ final class WatchInboxReceiver: Sendable {
     }
 
     func receive(_ file: ReceivedFile) -> Receipt {
+        receiptLock.withLock { _ in receiveSerially(file) }
+    }
+
+    private func receiveSerially(_ file: ReceivedFile) -> Receipt {
         let manifest: CaptureManifest
         do {
             manifest = try CaptureManifest.decode(file.manifest)
@@ -36,39 +40,73 @@ final class WatchInboxReceiver: Sendable {
         guard manifest.kind == .voice, manifest.origin.surface == .watch, manifest.endedAt != nil,
             let expected = manifest.payloadSHA256
         else { return .rejected }
-        do {
+        let counter = locations.sharedRoot.appending(path: "WatchMismatchCounts", directoryHint: .isDirectory)
+            .appending(path: capture.description, directoryHint: .notDirectory)
+        do throws(KnotError) {
             let digest = try WatchOutbox.digest(of: file.url, capture: capture)
             if digest.sha256 == expected {
                 guard manifest.payloadByteCount == nil || manifest.payloadByteCount == digest.byteCount
                 else { return .rejected }
                 let receipt = preserve(file, capture: capture, verified: true)
-                if case .verified = receipt { mismatches.withLock { $0[capture] = nil } }
+                if case .verified = receipt { clearCounter(counter, capture: capture) }
                 return receipt
             }
-            let count = mismatches.withLock { counts in
-                let count = min((counts[capture] ?? 0) + 1, 3)
-                counts[capture] = count
-                return count
+            if layer.entryKind(locations.inboxPayload(capture, kind: .voice)) != nil,
+                layer.entryKind(locations.inboxManifest(capture)) != nil
+            {
+                clearCounter(counter, capture: capture)
+                return .rejected
             }
-            log.capture(capture, "watch_inbox_checksum_mismatch", .number("count", count))
-            return count == 3 ? preserve(file, capture: capture, verified: false) : .rejected
+            let previous: UInt8
+            if layer.entryKind(counter) == nil {
+                previous = 0
+            } else {
+                let bytes = try layer.read(counter)
+                guard bytes.count == 1, let value = bytes.first, value <= 3 else {
+                    throw KnotError.inboxItemUnreadable
+                }
+                previous = value
+            }
+            let count = min(previous + 1, 3)
+            try files.place(Data([count]), at: counter)
+            log.capture(capture, "watch_inbox_checksum_mismatch", .number("count", Int(count)))
+            guard count == 3 else { return .rejected }
+            let receipt = preserve(file, capture: capture, verified: false)
+            if case .kept = receipt { clearCounter(counter, capture: capture) }
+            return receipt
         } catch {
             log.failure(error.about(capture: capture), "watch_inbox_read_failed")
             return .rejected
         }
     }
 
+    private func clearCounter(_ url: URL, capture: CaptureID) {
+        do {
+            try files.remove(url)
+        } catch {
+            log.failure(error.about(capture: capture), "watch_inbox_counter_remove_failed")
+        }
+    }
+
     private func preserve(_ file: ReceivedFile, capture: CaptureID, verified: Bool) -> Receipt {
         let payload = locations.inboxPayload(capture, kind: .voice)
         let manifest = locations.inboxManifest(capture)
-        do {
+        do throws(any Error) {
             // Keep the first damaged copy, and never replace good bytes with a damaged retry.
             if !verified, layer.entryKind(payload) != nil, layer.entryKind(manifest) != nil { return .rejected }
+            #if os(iOS)
+                // A rename keeps the source's protection class. Set Class C before the
+                // atomic move publishes the file for ingest, and let the move sync it.
+                try FileManager.default.setAttributes(
+                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                    ofItemAtPath: file.url.path)
+            #endif
             try files.move(file.url, to: payload)
             try files.place(file.manifest, at: manifest)
             return verified ? .verified(capture) : .kept(capture)
         } catch {
-            log.failure(error.about(capture: capture), "watch_inbox_place_failed")
+            let failure = error as? KnotError ?? .writeFailed
+            log.failure(failure.about(capture: capture), "watch_inbox_place_failed")
             return .rejected
         }
     }

@@ -10,6 +10,7 @@
         private struct State {
             var session = LinkSessionState.inactive
             var activating = false
+            var switchingWatch = false
             var waiters: [CheckedContinuation<LinkSessionState, Never>] = []
             var context: LinkContext?
             var receive: (@Sendable (ReceivedFile) -> LinkMessage?)?
@@ -19,8 +20,9 @@
         let events: AsyncStream<LinkEvent>
         private let continuation: AsyncStream<LinkEvent>.Continuation
 
-        override init() {
-            (events, continuation) = AsyncStream.makeStream(of: LinkEvent.self)
+        init(buffersEvents: Bool = true) {
+            (events, continuation) = AsyncStream.makeStream(
+                of: LinkEvent.self, bufferingPolicy: buffersEvents ? .unbounded : .bufferingNewest(0))
             super.init()
         }
 
@@ -38,17 +40,16 @@
 
         func activate() async -> LinkSessionState {
             await withCheckedContinuation { waiter in
-                let start = storage.withLock { state in
-                    if state.session.isActivated {
-                        waiter.resume(returning: state.session)
-                        return false
-                    }
+                let (ready, start) = storage.withLock { state -> (LinkSessionState?, Bool) in
+                    if state.session.isActivated { return (state.session, false) }
                     state.waiters.append(waiter)
-                    guard !state.activating else { return false }
+                    guard !state.activating, !state.switchingWatch else { return (nil, false) }
                     state.activating = true
-                    return true
+                    return (nil, true)
                 }
-                if start {
+                if let ready {
+                    waiter.resume(returning: ready)
+                } else if start {
                     let session = WCSession.default
                     session.delegate = self
                     session.activate()
@@ -91,7 +92,7 @@
             guard state.isActivated else { return }
             for transfer in WCSession.default.outstandingFileTransfers {
                 guard let (capture, queued) = Self.identity(transfer.file.metadata),
-                    capture == captureID, queued == attempt
+                    capture == captureID, (queued.launch, queued.number) == (attempt.launch, attempt.number)
                 else { continue }
                 transfer.cancel()
                 continuation.yield(.fileCancelled(captureID: captureID, attempt: attempt))
@@ -133,15 +134,17 @@
             let active = activationState == .activated
             let snapshot = Self.snapshot(session, active: active)
             let context = active ? LinkPayload.context(session.receivedApplicationContext) : nil
-            storage.withLock { state in
+            let waiters = storage.withLock { state in
                 state.session = snapshot
                 state.activating = false
                 state.context = context
                 continuation.yield(.stateChanged(snapshot))
                 if let context { continuation.yield(.context(context)) }
-                for waiter in state.waiters { waiter.resume(returning: snapshot) }
+                let waiters = state.waiters
                 state.waiters.removeAll()
+                return waiters
             }
+            for waiter in waiters { waiter.resume(returning: snapshot) }
         }
 
         func sessionReachabilityDidChange(_ session: WCSession) {
@@ -151,12 +154,29 @@
         #if os(iOS)
             func sessionWatchStateDidChange(_ session: WCSession) { refresh(session) }
 
-            func sessionDidBecomeInactive(_ session: WCSession) { refresh(session, inactive: true) }
+            func sessionDidBecomeInactive(_ session: WCSession) {
+                storage.withLock { state in
+                    state.switchingWatch = true
+                    markInactive(&state)
+                }
+            }
 
             func sessionDidDeactivate(_ session: WCSession) {
-                refresh(session, inactive: true)
-                storage.withLock { $0.activating = true }
-                session.activate()
+                let start = storage.withLock { state in
+                    markInactive(&state)
+                    state.switchingWatch = false
+                    guard !state.activating else { return false }
+                    state.activating = true
+                    return true
+                }
+                if start { session.activate() }
+            }
+
+            private func markInactive(_ state: inout State) {
+                state.context = nil
+                guard state.session != .inactive else { return }
+                state.session = .inactive
+                continuation.yield(.stateChanged(.inactive))
             }
 
             func session(_ session: WCSession, didReceive file: WCSessionFile) {
@@ -193,9 +213,9 @@
             refresh(session)
         }
 
-        private func refresh(_ session: WCSession, inactive: Bool = false) {
+        private func refresh(_ session: WCSession) {
             storage.withLock { state in
-                let next = Self.snapshot(session, active: state.session.isActivated && !inactive)
+                let next = Self.snapshot(session, active: state.session.isActivated)
                 guard next != state.session else { return }
                 state.session = next
                 continuation.yield(.stateChanged(next))

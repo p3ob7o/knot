@@ -88,6 +88,11 @@ public actor WatchCoordinator {
     public struct SelfStop: Hashable, Sendable {
         public let captureID: CaptureID
         public let ending: RecordingEnding
+
+        public init(captureID: CaptureID, ending: RecordingEnding) {
+            self.captureID = captureID
+            self.ending = ending
+        }
     }
 
     private enum Activity {
@@ -200,14 +205,16 @@ public actor WatchCoordinator {
             case .recording(_, let start): .recording(startedBy: start)
             case .stopping: .stopping
             }
-        let decision = RecordingPressRule.decide(
-            press, recorder: state, saved: SavedRecordingState(recordingState.read()))
+        let snapshot = recordingState.read()
+        let decision = RecordingPressRule.decide(press, recorder: state, saved: SavedRecordingState(snapshot))
         switch decision {
         case .start, .recoverOrphanThenStart:
-            let recovering =
-                if case .recoverOrphanThenStart = decision { true } else { false }
+            if case .recoverOrphanThenStart = decision {
+                if recordingState.read() == snapshot { recordingState.write(.idle) }
+                Task { await recoverOrphans() }
+            }
             do {
-                return .started(try await start(press, placement: placement, recovering: recovering))
+                return .started(try await start(press, placement: placement))
             } catch {
                 return .failedToStart(error)
             }
@@ -226,15 +233,8 @@ public actor WatchCoordinator {
     public func start(_ press: Press = Press(.tap, at: Date()), placement: CapturePlacement = .window)
         async throws(KnotError) -> CaptureID
     {
-        try await start(press, placement: placement, recovering: false)
-    }
-
-    private func start(_ press: Press, placement: CapturePlacement, recovering: Bool)
-        async throws(KnotError) -> CaptureID
-    {
         guard case .idle = activity else { throw KnotError.captureBlockedByRecording }
         activity = .starting
-        if recovering { await recoverOrphans() }
         let capture: CaptureID = ids.make()
         let request = RecordingRequest(
             captureID: capture, launchID: launchID, origin: CaptureOrigin(source: .device(device), surface: .watch),
@@ -262,13 +262,7 @@ public actor WatchCoordinator {
         activity = .stopping
         let recorded = await session.stop()
         activity = .idle
-        log.capture(recorded.captureID, "watch_recording_saved", .duration("length", recorded.duration))
-        killPoint(.stopped)
-        let outcome = await finish(recorded)
-        await finishUnfinished(except: recorded.captureID)
-        // A recording that has just stopped is finished by nobody else, so there is always an
-        // outcome; were there none, the recording stays in Recording/ for the next launch.
-        return outcome ?? .kept(recorded.captureID, KnotError.illegalTransition.about(capture: recorded.captureID))
+        return await completeStop(recorded)
     }
 
     /// The coordinator is the one consumer of a session's events. A recording that ends by
@@ -290,13 +284,19 @@ public actor WatchCoordinator {
     private func ended(_ recorded: RecordedAudio) async {
         guard case .recording(let session, _) = activity, session.captureID == recorded.captureID else { return }
         activity = .idle
-        log.capture(
-            recorded.captureID, "watch_recording_ended_by_itself", .duration("length", recorded.duration),
-            .flag("disk_full", recorded.ending == .diskFull), .flag("limit", recorded.ending == .limitReached))
+        _ = await completeStop(recorded)
+    }
+
+    private func completeStop(_ recorded: RecordedAudio) async -> StopOutcome {
         let capture = recorded.captureID
         if recorded.ending.endedByItself {
+            log.capture(
+                capture, "watch_recording_ended_by_itself", .duration("length", recorded.duration),
+                .flag("disk_full", recorded.ending == .diskFull), .flag("limit", recorded.ending == .limitReached))
             stopSubscribers.yield(SelfStop(captureID: capture, ending: recorded.ending))
             endingsInOrder.append((capture, recorded.ending, nil))
+        } else {
+            log.capture(capture, "watch_recording_saved", .duration("length", recorded.duration))
         }
         killPoint(.stopped)
         let outcome =
@@ -306,6 +306,7 @@ public actor WatchCoordinator {
         }
         reportEndings()
         await finishUnfinished(except: capture)
+        return outcome
     }
 
     /// Reports, from the front, every recording that ended by itself and has reached where it

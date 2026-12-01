@@ -20,10 +20,19 @@ public enum KnotLinkLive {
             ingest: @escaping @Sendable (CaptureID) async -> Void
         ) -> PhoneWatchLink? {
             guard canUseSession else { return nil }
-            return PhoneWatchLink(
-                transport: WCSessionLinkTransport(), locations: locations, layer: layer, ingest: ingest)
+            return wire(
+                locations: locations, layer: layer, transport: WCSessionLinkTransport(buffersEvents: false),
+                ingest: ingest)
         }
     #endif
+
+    /// Creates the iPhone endpoint with a caller-provided transport.
+    public static func wire(
+        locations: StoreLocations, layer: any FileLayer, transport: any LinkTransport,
+        ingest: @escaping @Sendable (CaptureID) async -> Void
+    ) -> PhoneWatchLink {
+        PhoneWatchLink(transport: transport, locations: locations, layer: layer, ingest: ingest)
+    }
 
     /// The Watch app's link. Tests, previews and simulators use an unreachable counterpart.
     public static func wire(_ environment: AppEnvironment, locations: StoreLocations) -> AppEnvironment {

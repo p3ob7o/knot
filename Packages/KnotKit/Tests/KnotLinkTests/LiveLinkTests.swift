@@ -96,6 +96,93 @@ import Testing
         #expect(harness.outstanding(capture).count == 1)
     }
 
+    @Test func checksumMismatchesSurviveAReceiverRelaunch() throws {
+        let harness = LinkHarness()
+        let layer = PosixFileLayer()
+        let (fixture, url) = try harness.convertedRecording()
+        var manifest = fixture
+        let intact = try Data(contentsOf: url)
+        manifest.payloadSHA256 = sha256(intact)
+        manifest.payloadByteCount = Int64(intact.count)
+        let bytes = try manifest.encoded()
+        var damaged = intact
+        damaged[damaged.startIndex] ^= 0xFF
+        let payload = harness.locations.inboxPayload(manifest.captureID, kind: .voice)
+        let savedManifest = harness.locations.inboxManifest(manifest.captureID)
+
+        do {
+            let first = WatchInboxReceiver(locations: harness.locations, layer: layer)
+            for _ in 1...2 {
+                try damaged.write(to: url)
+                #expect(first.receive(ReceivedFile(url: url, manifest: bytes)) == .rejected)
+                #expect(!layer.exists(payload))
+            }
+        }
+
+        let relaunched = WatchInboxReceiver(locations: harness.locations, layer: layer)
+        try damaged.write(to: url)
+        #expect(relaunched.receive(ReceivedFile(url: url, manifest: bytes)) == .kept(manifest.captureID))
+        #expect(try layer.read(payload) == damaged)
+        #expect(try layer.read(savedManifest) == bytes)
+        #expect(!layer.exists(url))
+
+        let counters = harness.locations.sharedRoot.appending(path: "WatchMismatchCounts", directoryHint: .isDirectory)
+        #expect(try layer.contents(of: counters).isEmpty)
+        try intact.write(to: url)
+        #expect(relaunched.receive(ReceivedFile(url: url, manifest: bytes)) == .verified(manifest.captureID))
+        #expect(try layer.read(payload) == intact)
+    }
+
+    private struct ForecastSettings: SettingsStore {
+        let settings: Settings
+        let loads = Box(0)
+
+        func load() async throws(KnotError) -> Settings {
+            loads.update { $0 += 1 }
+            return settings
+        }
+
+        func save(_ settings: Settings) async throws(KnotError) { throw .portUnavailable }
+
+        func changes() -> AsyncStream<Settings> { AsyncStream { $0.finish() } }
+    }
+
+    @Test func thePhonePublishesTheForecastAnchorAndClearsItWhenTheNoteIsDeleted() async throws {
+        let harness = LinkHarness()
+        let (_, watch) = harness.launchWatch()
+        let transport = harness.system.launch(.phone)
+        let phone = KnotLinkLive.wire(locations: harness.locations, layer: PosixFileLayer(), transport: transport) {
+            _ in
+        }
+        await phone.activate()
+
+        let device: DeviceID = harness.ids.make()
+        let source = SegmentOrigin.device(device)
+        let window = try AppendWindow(minutes: 8)
+        let notes = InMemoryNoteStore(clock: harness.clock, ids: harness.ids, deviceID: device, window: window)
+        var environment = AppEnvironment.unavailable
+        environment.notes = notes
+        environment.clock = harness.clock
+        let settings = ForecastSettings(settings: Settings(appendWindow: window))
+        environment.settings = settings
+
+        let ended = harness.clock.now()
+        let receipt = try await notes.record(
+            NewCapture(
+                id: harness.ids.make(), kind: .typed, origin: CaptureOrigin(source: source, surface: .app),
+                launchID: harness.ids.make(), placement: .window, startedAt: ended.addingTimeInterval(-1),
+                endedAt: ended, body: .text("Synthetic")))
+        harness.clock.advance(by: 1)
+        try await phone.publishForecast(environment: environment, source: source)
+        #expect(watch.receivedContext == LinkContext(joinableCaptureEndedAt: ended, window: window))
+        #expect(settings.loads.value == 1)
+
+        _ = try await notes.delete(.note(receipt.noteID))
+        try await phone.publishForecast(environment: environment, source: source)
+        #expect(watch.receivedContext == LinkContext(joinableCaptureEndedAt: nil, window: window))
+        #expect(settings.loads.value == 2)
+    }
+
     @Test func theThirdDamagedDeliveryIsKeptAndAnIntactDeliveryIsAcknowledgedBeforeIngest() async throws {
         let harness = LinkHarness()
         let (link, _) = harness.launchWatch()
@@ -106,7 +193,8 @@ import Testing
         let payload = harness.locations.inboxPayload(capture, kind: .voice)
         let savedManifest = harness.locations.inboxManifest(capture)
         let ingested = Box<[(CaptureID, Bool)]>([])
-        let phone = PhoneWatchLink(transport: transport, locations: harness.locations, layer: PosixFileLayer()) { id in
+        let phone = KnotLinkLive.wire(locations: harness.locations, layer: PosixFileLayer(), transport: transport) {
+            id in
             let ackWasQueued = harness.system.held().contains(.message(.acknowledgement(id)))
             ingested.update { $0.append((id, ackWasQueued)) }
         }
