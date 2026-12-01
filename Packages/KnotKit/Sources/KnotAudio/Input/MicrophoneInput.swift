@@ -154,7 +154,8 @@ struct SystemHardwareAudio: HardwareAudio {
         #if os(iOS) || os(watchOS)
             let session = AVAudioSession.sharedInstance()
             do {
-                try session.setCategory(.record, mode: .default, options: [])
+                let configuration = Self.sessionConfiguration
+                try session.setCategory(configuration.category, mode: .default, options: configuration.options)
                 // Haptics and system sounds are held back while the session takes input unless it
                 // allows them, and by default it does not (AVAudioSession.h,
                 // allowHapticsAndSystemSoundsDuringRecording): without this, the live cue's
@@ -171,6 +172,17 @@ struct SystemHardwareAudio: HardwareAudio {
             }
         #endif
     }
+
+    #if os(iOS) || os(watchOS)
+        static var sessionConfiguration: (category: AVAudioSession.Category, options: AVAudioSession.CategoryOptions) {
+            #if os(iOS)
+                // SP-1: a background recording intent needs a mixable session, even when no other audio is playing.
+                (.playAndRecord, [.mixWithOthers])
+            #elseif os(watchOS)
+                (.record, [])
+            #endif
+        }
+    #endif
 
     func deactivateSession() {
         #if os(iOS) || os(watchOS)

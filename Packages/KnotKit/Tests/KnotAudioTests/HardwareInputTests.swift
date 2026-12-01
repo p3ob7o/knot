@@ -305,11 +305,27 @@ extension AudioBufferTests.HardwareInputTests {
         #expect(hardware.uses == ["permission", "activate", "engine", "deactivate"], "\(hardware.uses)")
     }
 
+    #if os(iOS) || os(watchOS)
+        @Test func theRecordingSessionUsesItsPlatformConfiguration() {
+            let configuration = SystemHardwareAudio.sessionConfiguration
+            #if os(iOS)
+                #expect(configuration.category == .playAndRecord)
+                #expect(configuration.options == [.mixWithOthers])
+            #elseif os(watchOS)
+                #expect(configuration.category == .record)
+                #expect(configuration.options.isEmpty)
+            #endif
+        }
+    #endif
+
     /// The session's errors are told by what they say: no input hardware is `no_input_device`,
     /// and the rest, a call holding the audio among them, `audio_session_busy`, with the code.
     @Test func theSessionsErrorsAreToldApart() {
         let noInput = SessionError.knotError(code: 0x2172_6573)  // '!res'
         #expect(noInput.code == KnotError.noInputDevice.code && noInput.context.engineCode == 0x2172_6573)
+        let cannotInterrupt = SessionError.knotError(code: 0x2169_6e74)  // '!int'
+        #expect(cannotInterrupt.code == KnotError.audioSessionBusy.code)
+        #expect(cannotInterrupt.context.engineCode == 560_557_684)
         for code in [0x2170_7269, 0x7768_6174, 0x2172_6563, -50] {  // '!pri', 'what', '!rec', bad parameter
             #expect(SessionError.knotError(code: code).code == KnotError.audioSessionBusy.code)
         }
