@@ -47,6 +47,20 @@ import Testing
         find.query = "synthetic"
         await #expect(throws: unavailable) { _ = try await find(donate: false) }
 
+        #if os(iOS) || os(macOS)
+            await #expect(throws: unavailable) { try await performWithoutDonation(OpenCaptureIntent(manager: empty)) }
+            await #expect(throws: unavailable) { try await performWithoutDonation(OpenSearchIntent(manager: empty)) }
+            await #expect(throws: unavailable) {
+                try await performWithoutDonation(StartRecordingIntent(manager: empty))
+            }
+            await #expect(throws: unavailable) { try await performWithoutDonation(StopRecordingIntent(manager: empty)) }
+        #endif
+        #if os(iOS)
+            let toggle = ToggleRecordingIntent(manager: empty)
+            toggle.value = false
+            await #expect(throws: unavailable) { try await performWithoutDonation(toggle) }
+        #endif
+
         // The note query, given the default as the flow gives it.
         await #expect(throws: unavailable) { _ = try await NoteQuery.find(nil, from: .unavailable) }
         await #expect(throws: unavailable) {
@@ -79,15 +93,16 @@ import Testing
         #expect(try await find(donate: false).map(\.id) == [note.description])
     }
 
-    /// The live entry point registers the environment it is given with the shared manager, which
-    /// the system's intents read, and returns it unchanged. No other test uses `.shared`.
-    @Test func liveEntryPointRegistersWithTheSharedManager() async throws {
+    /// Exercise the live entry point with a private manager. Other live compositions in the
+    /// same process can replace the registration in the shared manager at any time.
+    @Test func liveEntryPointRegistersTheEnvironmentItReturns() async throws {
         let rig = IntentRig()
         defer { rig.remove() }
         let note = try await rig.typeNote("synthetic wired")
-        let wired = KnotIntentsLive.wire(rig.environment)
+        let manager = AppDependencyManager()
+        let wired = KnotIntentsLive.wire(rig.environment, manager: manager)
         #expect((wired.notes as? WitnessStore)?.store === rig.store)
-        let find = FindNotesIntent()
+        let find = FindNotesIntent(manager: manager)
         find.query = nil
         #expect(try await find(donate: false).map(\.id) == [note.description])
     }

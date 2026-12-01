@@ -20,24 +20,49 @@ import Testing
         var testDescription: String { name }
     }
 
-    static let intents: [IntentPolicy] = [
-        // Only writes: it may run on a locked device, in the app only.
-        IntentPolicy(
-            name: "CreateNoteIntent", authentication: .alwaysAllowed, targets: [.main],
-            declared: (CreateNoteIntent.authenticationPolicy, CreateNoteIntent.allowedExecutionTargets)),
-        // Picks a note and writes: unlocked, in the app only.
-        IntentPolicy(
-            name: "AppendTextIntent", authentication: .requiresAuthentication, targets: [.main],
-            declared: (AppendTextIntent.authenticationPolicy, AppendTextIntent.allowedExecutionTargets)),
-        // Reads notes: unlocked, in the app, which alone opens the store.
-        IntentPolicy(
-            name: "FindNotesIntent", authentication: .requiresAuthentication, targets: [.main],
-            declared: (FindNotesIntent.authenticationPolicy, FindNotesIntent.allowedExecutionTargets)),
-        // WP-01's packaging proof, which does nothing and is not discoverable: the defaults.
-        IntentPolicy(
-            name: "KnotPlaceholderIntent", authentication: .alwaysAllowed, targets: .default,
-            declared: (KnotPlaceholderIntent.authenticationPolicy, KnotPlaceholderIntent.allowedExecutionTargets)),
-    ]
+    static let intents: [IntentPolicy] = {
+        let policies: [IntentPolicy] = [
+            // Only writes: it may run on a locked device, in the app only.
+            IntentPolicy(
+                name: "CreateNoteIntent", authentication: .alwaysAllowed, targets: [.main],
+                declared: (CreateNoteIntent.authenticationPolicy, CreateNoteIntent.allowedExecutionTargets)),
+            // Picks a note and writes: unlocked, in the app only.
+            IntentPolicy(
+                name: "AppendTextIntent", authentication: .requiresAuthentication, targets: [.main],
+                declared: (AppendTextIntent.authenticationPolicy, AppendTextIntent.allowedExecutionTargets)),
+            // Reads notes: unlocked, in the app, which alone opens the store.
+            IntentPolicy(
+                name: "FindNotesIntent", authentication: .requiresAuthentication, targets: [.main],
+                declared: (FindNotesIntent.authenticationPolicy, FindNotesIntent.allowedExecutionTargets)),
+            // WP-01's packaging proof, which does nothing and is not discoverable: the defaults.
+            IntentPolicy(
+                name: "KnotPlaceholderIntent", authentication: .alwaysAllowed, targets: .default,
+                declared: (KnotPlaceholderIntent.authenticationPolicy, KnotPlaceholderIntent.allowedExecutionTargets)),
+            IntentPolicy(
+                name: "StartRecordingIntent", authentication: .alwaysAllowed, targets: [.main],
+                declared: (StartRecordingIntent.authenticationPolicy, StartRecordingIntent.allowedExecutionTargets)),
+            IntentPolicy(
+                name: "StopRecordingIntent", authentication: .alwaysAllowed, targets: [.main],
+                declared: (StopRecordingIntent.authenticationPolicy, StopRecordingIntent.allowedExecutionTargets)),
+            IntentPolicy(
+                name: "OpenCaptureIntent", authentication: .alwaysAllowed, targets: [.main],
+                declared: (OpenCaptureIntent.authenticationPolicy, OpenCaptureIntent.allowedExecutionTargets)),
+            IntentPolicy(
+                name: "OpenSearchIntent", authentication: .requiresAuthentication, targets: [.main],
+                declared: (OpenSearchIntent.authenticationPolicy, OpenSearchIntent.allowedExecutionTargets)),
+        ]
+        #if os(iOS)
+            return policies + [
+                IntentPolicy(
+                    name: "ToggleRecordingIntent", authentication: .alwaysAllowed, targets: [.main],
+                    declared: (
+                        ToggleRecordingIntent.authenticationPolicy, ToggleRecordingIntent.allowedExecutionTargets
+                    ))
+            ]
+        #else
+            return policies
+        #endif
+    }()
 
     static let queries: [(name: String, targets: IntentExecutionTargets)] = [
         ("NoteQuery", NoteQuery.allowedExecutionTargets),
@@ -74,7 +99,13 @@ import Testing
             .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
         #expect(!files.isEmpty)
         let scan = DeclarationScan(try files.map { try String(contentsOf: $0, encoding: .utf8) })
-        #expect(scan.intents == Set(Self.intents.map(\.name)))
+        let names = Set(Self.intents.map(\.name))
+        #if os(macOS)
+            // The source scan also reads the iOS-only declaration.
+            #expect(scan.intents == names.union(["ToggleRecordingIntent"]))
+        #else
+            #expect(scan.intents == names)
+        #endif
         #expect(scan.queries == Set(Self.queries.map(\.name)))
     }
 
