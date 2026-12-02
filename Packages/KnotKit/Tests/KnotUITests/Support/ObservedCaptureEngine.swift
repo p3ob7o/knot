@@ -30,7 +30,9 @@ final class ObservedCaptureEngine: CaptureEngine {
 
     func live(_ capture: CaptureID) -> AsyncStream<LiveCaptureEvent> { base.live(capture) }
 
-    func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
-        try await base.press(press, recording: request)
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
+        try await base.press(press, recording: request, action: action)
     }
 }

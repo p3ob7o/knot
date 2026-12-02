@@ -388,4 +388,10 @@ final class HeldEndEngine: CaptureEngine {
     func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState { try await base.discard(capture) }
 
     func states() -> AsyncStream<CaptureState> { base.states() }
+
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
+        try await base.press(press, recording: request, action: action)
+    }
 }

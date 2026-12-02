@@ -34,7 +34,7 @@ struct EnvironmentTests {
         )
         // What M1 needs is there.
         for port: EnvironmentPort in [
-            .notes, .assets, .settings, .fetcher, .recorder, .transcriber, .engine, .queue, .gates,
+            .notes, .assets, .settings, .fetcher, .recorder, .transcriber, .engine, .queue, .gates, .recordingState,
         ] {
             #expect(!unavailable.contains(port), "\(port) is unavailable")
         }
@@ -44,9 +44,9 @@ struct EnvironmentTests {
     /// gives it: a change to it changes this table too.
     @Test("The allowed list, level by level, on iOS and on the Mac")
     func allowedListByLevel() {
-        let always: Set<EnvironmentPort> = [.watchLink]
+        let always: Set<EnvironmentPort> = [.watchLink, .watchRecording]
         let ink: Set<EnvironmentPort> = [.inkRecogniser, .drawingImages]
-        let beforeM2: Set<EnvironmentPort> = [.recordingState, .installIdentity, .recordingActivity]
+        let beforeM2: Set<EnvironmentPort> = [.installIdentity, .recordingActivity]
         let iOS: [MilestoneLevel: Set<EnvironmentPort>] = [
             .m1: always.union(ink).union(beforeM2).union([.notifier, .sync, .surfaces, .cues]),
             .m2: always.union(ink).union([.notifier, .sync]),
@@ -69,7 +69,7 @@ struct EnvironmentTests {
     }
 
     @Test(
-        "The allowed list only shrinks from one milestone to the next, and holds only the Watch's link and the Mac's Live Activity at M7"
+        "The allowed list only shrinks from one milestone to the next, and holds only the Watch ports and the Mac's Live Activity at M7"
     )
     func allowedListShrinks() {
         for platform: StoreLocations.Platform in [.iOS, .macOS] {
@@ -81,7 +81,8 @@ struct EnvironmentTests {
                 previous = allowed
             }
             let last = UnavailablePorts.allowed(at: .m7, on: platform)
-            #expect(last == (platform == .macOS ? [.watchLink, .recordingActivity] : [.watchLink]))
+            let watchOnly: Set<EnvironmentPort> = [.watchLink, .watchRecording]
+            #expect(last == (platform == .macOS ? watchOnly.union([.recordingActivity]) : watchOnly))
         }
     }
 

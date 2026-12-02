@@ -1,5 +1,11 @@
 import Foundation
 
+/// Starts and stops recording in the Watch app, which has no capture engine.
+public protocol WatchRecordingControl: Sendable {
+    func startRecording() async throws(KnotError) -> RecordingPressOutcome
+    func stopRecording() async throws(KnotError) -> RecordingPressOutcome
+}
+
 // The supporting ports that the second engineering pass named (docs/architecture.md §5),
 // each with a fake in KnotFakes. Their implementers are listed in §5.
 
