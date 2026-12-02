@@ -39,6 +39,29 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             for transfer in transfers { await transfer.join() }
         }
     }
+
+    /// Bridges CKSyncEngineDelegate callbacks into detached tasks so CloudKit's
+    /// internal delegate-callback TaskLocal is never inherited by work that awaits
+    /// CKSyncEngine (fetchChanges, sendChanges, cancelOperations).
+    struct DetachedCallbacks: Sendable {
+        let wake: @Sendable () -> Void
+        let accountChanged: @Sendable (UUID, SyncQuestion) -> Void
+
+        static func make(
+            wake: @escaping @Sendable () async -> Void,
+            accountChanged: @escaping @Sendable (UUID, SyncQuestion) async -> Void
+        ) -> Self {
+            Self(
+                wake: { _ = LiveSyncEngine.detach(wake) },
+                accountChanged: { epoch, question in
+                    _ = LiveSyncEngine.detach { await accountChanged(epoch, question) }
+                })
+        }
+    }
+
+    nonisolated static func detach(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        Task.detached(operation: operation)
+    }
     private var transfers: [UUID: Transfer] = [:]
     private var fetchingAssets: Set<AssetID> = []
     private var requested = false
@@ -117,11 +140,12 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             updates.publish(.failed(error.code))
             return
         }
+        let callbacks = DetachedCallbacks.make(
+            wake: { [weak self] in await self?.wake() },
+            accountChanged: { [weak self] epoch, question in await self?.accountChanged(epoch, question) })
         let transport = CloudTransport(
             container: CKContainer(identifier: signed.identifier), environment: signed.environment,
-            repository: repository,
-            wake: { [weak self] in Task { await self?.wake() } },
-            accountChanged: { [weak self] epoch, question in Task { await self?.accountChanged(epoch, question) } })
+            repository: repository, wake: callbacks.wake, accountChanged: callbacks.accountChanged)
         let core = SyncCore(
             repository: repository, transport: transport, clock: clock,
             prepareAttachments: { [weak self, files, notes] (scope, generation) throws(KnotError) in
@@ -164,7 +188,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         let cancelTransfers = Array(transfers.values)
         transfers.removeAll()
         updates.publish(.off)
-        let stop = Task {
+        let stop = Self.detach {
             // Invalidate the SQLite run before cancelling CKSyncEngine or any task.
             await previous.core.stop()
             active?.cancel()
@@ -197,7 +221,8 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     func wake() {
         guard let run else { return }
         requested = true
-        if work == nil { work = Task { await drain(run.id) } }
+        let id = run.id
+        if work == nil { work = Self.detach { [weak self] in await self?.drain(id) } }
     }
 
     private func drain(_ id: UUID) async {
@@ -227,7 +252,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         retry?.cancel()
         let delay = max(retryDelay, retryAt?.timeIntervalSince(clock.now()) ?? 0)
         retryDelay = min(retryDelay * 2, 60)
-        retry = Task { [weak self] in
+        retry = Self.detach { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(delay))
                 await self?.retryWork(run: id)

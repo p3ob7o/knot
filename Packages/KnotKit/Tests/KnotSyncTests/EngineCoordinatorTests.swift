@@ -324,11 +324,49 @@ struct EngineCoordinatorTests {
         #expect(reported.context.retryAt == time.addingTimeInterval(12))
     }
 
+    @Test func transportCallbacksDropDelegateTaskLocalsBeforeRunningSyncWork() async throws {
+        let (wakeEvents, wakeContinuation) = AsyncStream<Bool>.makeStream()
+        let (accountEvents, accountContinuation) = AsyncStream<(UUID, SyncQuestion, Bool)>.makeStream()
+        let expectedEpoch = UUID()
+        let callbacks = LiveSyncEngine.DetachedCallbacks.make(
+            wake: { wakeContinuation.yield(DelegateCallbackContext.inCallback) },
+            accountChanged: { epoch, question in
+                accountContinuation.yield((epoch, question, DelegateCallbackContext.inCallback))
+            })
+        let coordinator = EngineCoordinator(
+            epoch: expectedEpoch, expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: callbacks.wake,
+            accountChanged: callbacks.accountChanged)
+
+        let record = try WireRecord.identity(UUID()).cloudRecord()
+        let detachedFlag = await DelegateCallbackContext.$inCallback.withValue(true) {
+            await coordinator.beganFetch(scheduled: true)
+            await coordinator.receivedRecords([(record, Date())], deleted: [])
+            await coordinator.changedAccount("another-synthetic-account")
+            let flag = Mutex(true)
+            await LiveSyncEngine.detach { flag.withLock { $0 = DelegateCallbackContext.inCallback } }.value
+            return flag.withLock { $0 }
+        }
+
+        var wakes = wakeEvents.makeAsyncIterator()
+        #expect(await wakes.next() == false)
+
+        var accounts = accountEvents.makeAsyncIterator()
+        let (epoch, question, accountSawCallbackContext) = try #require(await accounts.next())
+        #expect(epoch == expectedEpoch)
+        #expect(question == .accountChanged)
+        #expect(!accountSawCallbackContext)
+        #expect(!detachedFlag)
+    }
+
     private func makeCoordinator() -> EngineCoordinator {
         EngineCoordinator(
             epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: {},
             accountChanged: { _, _ in })
     }
+}
+
+private enum DelegateCallbackContext {
+    @TaskLocal static var inCallback = false
 }
 
 func expectSyncError(_ expected: KnotError, _ action: () async throws -> Void) async {
