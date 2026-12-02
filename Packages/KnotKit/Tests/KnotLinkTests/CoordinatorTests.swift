@@ -76,6 +76,43 @@ import Testing
         await SuiteWait.until("the capture acknowledged") { !harness.inOutbox(capture) }
     }
 
+    @Test(arguments: [true, false])
+    func aPressStartsWhileTheRecordingNamedBySavedStateIsStillConverting(_ fresh: Bool) async throws {
+        let subject = makeSubject()
+        let harness = subject.harness
+        let saved = InMemoryRecordingStateStore()
+        let orphan: CaptureID = harness.ids.make()
+        let earlier: LaunchID = harness.ids.make()
+        try subject.recorder.leaveOrphan(orphan, launch: earlier, frames: 16_000)
+        let now = harness.clock.now()
+        saved.write(
+            RecordingStateSnapshot(
+                phase: .recording, captureID: orphan, heartbeat: now.addingTimeInterval(fresh ? 0 : -20),
+                ownerLaunch: earlier))
+        let gated = GatedRecorder(inner: subject.recorder)
+        gated.gate(orphan)
+        defer { gated.open() }
+        let coordinator = WatchCoordinator(
+            recorder: gated, link: subject.link, ids: harness.ids, clock: harness.clock,
+            launchID: subject.launch, device: subject.device, recordingState: saved)
+
+        let outcome = await SuiteWait.value("press starts without waiting for conversion") {
+            await coordinator.press(Press(.tap, at: now))
+        }
+        guard case .started(let capture) = outcome else {
+            Issue.record("Expected a new recording while converting the orphan.")
+            return
+        }
+        #expect(capture != orphan)
+        #expect(saved.read() == .idle)
+        await SuiteWait.until("orphan conversion held") { gated.inFlight(orphan) == 1 }
+        #expect(await coordinator.isRecording)
+        #expect(!harness.inOutbox(orphan))
+        gated.release(orphan)
+        await SuiteWait.until("orphan admitted") { harness.outbox.entry(orphan)?.isSendable == true }
+        _ = await coordinator.discard()
+    }
+
     /// docs/product-spec.md §4.2: a recording also stops after 30 minutes, when a call takes
     /// the audio, or when the disk fills. It is kept and sent like any other, and the next
     /// press starts a new recording.
