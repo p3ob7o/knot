@@ -8,6 +8,8 @@
 	<string>$(KNOT_APP_GROUP)</string>
 	<key>KnotFlavour</key>
 	<string>$(KNOT_FLAVOUR)</string>
+	<key>KnotURLScheme</key>
+	<string>$(KNOT_TOOL_NAME)</string>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>
