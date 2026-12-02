@@ -8,7 +8,7 @@ import KnotCore
 /// The store writes a stored recording's transcribe job; the queue writes the clean job,
 /// when the transcription's last run is saved and, in `resume()`, for a transcribed recording
 /// that lacks one. It looks for the segment's clean job first, so writing it twice changes
-/// nothing. A recognise job runs only on a queue given a recogniser.
+/// nothing. A recognise job needs a recogniser and a foreground drain.
 ///
 /// The queue runs the jobs of the segments this device processes (docs/architecture.md §11): a
 /// segment whose `processingOwner` is another device is left to it, and its job is not touched.
@@ -173,10 +173,11 @@ public actor StandardProcessingQueue: ProcessingQueue {
         await takeLine()
         defer { releaseLine() }
         deferred = []
+        let inForeground = runner is StraightThroughRunner
         do throws(KnotError) {
             try await runner.run(
                 BackgroundWork { [weak self] report throws(KnotError) in
-                    try await self?.runJobs { step in
+                    try await self?.runJobs(inForeground: inForeground) { step in
                         report(step)
                         progress(step)
                     }
@@ -188,42 +189,55 @@ public actor StandardProcessingQueue: ProcessingQueue {
             // `idle` promises that nothing is left that a later drain could run. A drain that
             // stopped on an error, such as a store that does not answer, says `yielded` while
             // queued work is left, or while the store cannot say.
-            return await hasQueuedWork() == false ? .idle : .yielded
+            return await hasQueuedWork(inForeground: inForeground) == false ? .idle : .yielded
         }
     }
 
     // MARK: The drain
 
-    private func runJobs(report: @escaping @Sendable (BackgroundProgress) -> Void) async throws(KnotError) {
-        var finished = 0
+    private func runJobs(
+        inForeground: Bool, report: (BackgroundProgress) -> Void
+    ) async throws(KnotError) {
+        var fraction = 0.0
         while true {
             if Task.isCancelled { throw KnotError.cancelled }
             let all = try await notes.jobs(for: nil)
             let now = clock.now()
             let runnable = all.filter { job in
                 job.state == .queued && (job.notBefore ?? .distantPast) <= now && !deferred.contains(job.id)
-                    && runsKind(job.kind)
+                    && runsKind(job.kind, inForeground: inForeground)
                     // A clean job waits for its segment's transcription.
                     && (job.kind == .transcribe
                         || !all.contains {
                             $0.segmentID == job.segmentID && $0.kind == .transcribe && $0.state != .done
                         })
             }
-            guard let job = runnable.min(by: { Self.order($0) < Self.order($1) }) else { return }
+            guard let job = runnable.min(by: { Self.order($0) < Self.order($1) }) else {
+                if Task.isCancelled { throw KnotError.cancelled }
+                report(BackgroundProgress(fraction: 1, step: nil))
+                return
+            }
             if try await isProcessedElsewhere(job) {
                 // Another device runs it: this drain leaves it as it is.
                 deferred.insert(job.id)
                 continue
             }
-            let total = finished + runnable.count
-            report(BackgroundProgress(fraction: Double(finished) / Double(max(total, 1)), step: job.kind))
+            // Transcribes may add clean jobs. Re-estimate the remaining work from the
+            // current fraction and reserve completion for the point when the drain is idle.
+            let transcribes = runnable.count { $0.kind == .transcribe }
+            let share = (1 - fraction) / Double(runnable.count + transcribes + 1)
+            let start = fraction
+            report(BackgroundProgress(fraction: start, step: job.kind))
             switch job.kind {
-            case .transcribe: try await transcribe(job)
+            case .transcribe:
+                try await transcribe(job) { runFraction in
+                    report(BackgroundProgress(fraction: start + share * runFraction, step: .transcribe))
+                }
             case .clean: try await clean(job)
-            default: try await recognise(job)
+            case .recognise: try await recognise(job)
             }
-            finished += 1
-            report(BackgroundProgress(fraction: Double(finished) / Double(max(total, 1)), step: job.kind))
+            fraction += share
+            report(BackgroundProgress(fraction: fraction, step: job.kind))
         }
     }
 
@@ -250,20 +264,21 @@ public actor StandardProcessingQueue: ProcessingQueue {
 
     /// Whether a later drain could run a queued job now: one of a kind the queue runs, past its
     /// retry time, that did not defer in this drain. `nil` when the store does not answer.
-    private func hasQueuedWork() async -> Bool? {
+    private func hasQueuedWork(inForeground: Bool) async -> Bool? {
         guard let all = try? await notes.jobs(for: nil) else { return nil }
         let now = clock.now()
         return all.contains { job in
-            job.state == .queued && runsKind(job.kind) && (job.notBefore ?? .distantPast) <= now
+            job.state == .queued && runsKind(job.kind, inForeground: inForeground)
+                && (job.notBefore ?? .distantPast) <= now
                 && !deferred.contains(job.id)
         }
     }
 
-    /// Whether this queue runs jobs of `kind`: a recognise job needs a recogniser.
-    private func runsKind(_ kind: JobKind) -> Bool {
+    /// An ineligible recognise job stays queued for a foreground drain.
+    private func runsKind(_ kind: JobKind, inForeground: Bool) -> Bool {
         switch kind {
         case .transcribe, .clean: true
-        case .recognise: recogniser != nil
+        case .recognise: inForeground && recogniser != nil
         }
     }
 
@@ -285,7 +300,7 @@ public actor StandardProcessingQueue: ProcessingQueue {
 
     // MARK: Transcription
 
-    private func transcribe(_ queued: Job) async throws(KnotError) {
+    private func transcribe(_ queued: Job, reportRun: (Double) -> Void) async throws(KnotError) {
         let segment = queued.segmentID
         defer { runningHere.remove(queued.id) }
         var job = try await start(queued)
@@ -294,29 +309,49 @@ public actor StandardProcessingQueue: ProcessingQueue {
             guard let read = try await notes.segment(segment), let assetID = read.assetID,
                 let file = try await assets.find(assetID, kind: .audio)
             else { throw KnotError.audioUnreadable.with(.init(segmentID: segment, jobID: job.id)) }
+            let start = job.resumeAt ?? .zero
+            let remaining = (read.duration ?? .zero) - start
+            var reported = 0.0
             while job.state == .running {
                 if Task.isCancelled { throw KnotError.cancelled }
                 let run = try await transcriber.transcribe(
                     file: file.url, from: job.resumeAt ?? .zero, budget: runBudget)
+                if Task.isCancelled { throw KnotError.cancelled }
                 // The pieces and the resume time are saved together; the last run ends the job.
                 _ = try await notes.appendTranscript(run, to: segment, job: job.id)
-                let before = job.resumeAt
-                job = try await reread(job)
-                broadcast.send(job)
-                // A run's text and the job's resume time are saved, together.
                 log.capture(Self.capture(of: segment), "transcript_run_saved", .job(job.id))
+                let before = job.resumeAt
+                if run.resumeAt == nil {
+                    // Once the last checkpoint commits, finish the handoff even if time expires.
+                    let saved = job
+                    job = try await outsideCancellation { () async throws(KnotError) in
+                        try await self.reread(saved)
+                    }
+                } else {
+                    job = try await reread(job)
+                }
+                broadcast.send(job)
                 if job.state == .running, job.resumeAt == before {
                     // The store applied nothing: the run was not at the job's resume point, so
                     // another would add nothing either.
                     throw KnotError.illegalTransition.with(.init(segmentID: segment, jobID: job.id))
                 }
+                if let resumeAt = job.resumeAt {
+                    let measured = remaining > .zero ? (resumeAt - start) / remaining : 1
+                    // A missing or underestimated duration still allows progress at each
+                    // saved checkpoint. Leave room for the rest of the job.
+                    reported = measured < 1 ? max(reported, measured) : (1 + reported) / 2
+                    reportRun(reported)
+                }
             }
         } catch {
-            try await stepFailed(job, error, step: .transcribe)
+            try await stepFailed(job, Task.isCancelled ? .cancelled : error, step: .transcribe)
             return
         }
         log.capture(Self.capture(of: segment), "transcribed", .job(job.id))
-        try await writeCleanJobIfMissing(for: segment)
+        try await outsideCancellation { () async throws(KnotError) in
+            try await self.writeCleanJobIfMissing(for: segment)
+        }
     }
 
     // MARK: Cleanup
@@ -334,10 +369,11 @@ public actor StandardProcessingQueue: ProcessingQueue {
             let proposeTitle = TitleRule.mayPropose(
                 for: segment, segmentsInOrder: record.segments, title: record.note.title)
             let result = try await cleaner.clean(read.rawTranscript ?? read.text, proposeTitle: proposeTitle)
+            if Task.isCancelled { throw KnotError.cancelled }
             applied = try await notes.applyCleanup(result, to: segment)
             log.capture(Self.capture(of: segment), "cleanup_applied", .job(job.id))
         } catch {
-            try await stepFailed(job, error, step: .clean)
+            try await stepFailed(job, Task.isCancelled ? .cancelled : error, step: .clean)
             return
         }
         job = try Self.reduce(job, .succeeded)
@@ -443,6 +479,7 @@ public actor StandardProcessingQueue: ProcessingQueue {
         log.failure(
             error.with(.init(captureID: Self.capture(of: job.segmentID), segmentID: job.segmentID, jobID: job.id)),
             "job_step_failed")
+        if error.code == KnotError.noBackgroundTime.code { throw error }
         if error.isYield { throw KnotError.cancelled }
         if error.isDeferral || next.state != .queued { deferred.insert(job.id) }
     }
