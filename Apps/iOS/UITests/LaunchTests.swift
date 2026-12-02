@@ -317,16 +317,43 @@ final class KnotIOSLaunchTests: XCTestCase {
         let app = KnotLauncher.launch(.preview)
         let first = "First editable segment"
         let second = "Second editable segment"
+        let changed = "Changed segment"
         try openTwoSegmentNote(first, second, in: app)
-        let editor = segment(second, in: app)
+
+        let editors = app.textFields.matching(identifier: "Typed")
+        let untouched = editors.element(boundBy: 0)
+        let editor = editors.element(boundBy: 1)
         XCTAssertTrue(editor.waitForExistence(timeout: limit))
-        editor.tap()
-        app.typeKey("a", modifierFlags: .command)
-        app.typeText("Changed segment")
-        segment(first, in: app).tap()
-        XCTAssertTrue(segment("Changed segment", in: app).waitForExistence(timeout: limit))
-        XCTAssertTrue(segment(first, in: app).exists)
+        tapCaptureControl(
+            editor, named: "Second segment editor", in: app, keyboardVisible: nil,
+            expecting: "keyboard focus in the second segment"
+        ) {
+            editor.exists && (editor.value(forKey: "hasKeyboardFocus") as? Bool == true)
+        }
+        XCTAssertEqual(editor.value as? String, second)
+        // A triple tap selects the fixture's single paragraph inside this editor.
+        editor.tap(withNumberOfTaps: 3, numberOfTouches: 1)
+        editor.typeText(changed)
+
+        XCTAssertEqual(editor.value as? String, changed, "The focused edit replaces the second segment.")
+        XCTAssertEqual(untouched.value as? String, first, "The first segment is unchanged while the second is edited.")
+        tapCaptureControl(
+            untouched, named: "First segment editor", in: app, keyboardVisible: nil,
+            expecting: "keyboard focus to move from the second segment to the first"
+        ) {
+            untouched.exists && (untouched.value(forKey: "hasKeyboardFocus") as? Bool == true)
+                && editor.exists && (editor.value(forKey: "hasKeyboardFocus") as? Bool == false)
+        }
+        XCTAssertEqual(editor.value as? String, changed)
+        XCTAssertEqual(untouched.value as? String, first)
         try app.auditAccessibility()
+
+        app.navigationBars.buttons["Notes"].tap()
+        let updatedNote = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", changed)).firstMatch
+        XCTAssertTrue(updatedNote.waitForExistence(timeout: limit), "The Notes row shows the saved edit.")
+        updatedNote.tap()
+        XCTAssertTrue(segment(changed, in: app).waitForExistence(timeout: limit))
+        XCTAssertTrue(segment(first, in: app).exists)
     }
 
     /// `ui-late-capture-through-preview-iphone`
