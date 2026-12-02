@@ -14,7 +14,8 @@
         let outbox: WatchOutbox?
 
         init(_ environment: AppEnvironment) {
-            recorder = String(describing: type(of: environment.recorder))
+            let base = (environment.recorder as? WatchRecorder)?.base ?? environment.recorder
+            recorder = String(describing: type(of: base))
             link = String(describing: type(of: environment.watchLink))
             if let outboxLink = environment.watchLink as? OutboxLink {
                 transport = String(describing: type(of: outboxLink.transport))

@@ -6,10 +6,14 @@ targets:
     templates: [KnotProduct]
     sources:
       - Sources
+      - ../../watchOS/Sources/WatchAppGroup.swift
       - Assets.xcassets
       - PrivacyInfo.xcprivacy
     settings:
       base:
+        KNOT_URL_SCHEME_dev: knot-dev
+        KNOT_URL_SCHEME_milestone: knot
+        KNOT_URL_SCHEME: $(KNOT_URL_SCHEME_$(KNOT_FLAVOUR))
         PRODUCT_NAME: Widgets-watchOS
         PRODUCT_BUNDLE_IDENTIFIER: $(KNOT_BUNDLE_ID).watchkitapp.widgets
         INFOPLIST_FILE: Apps/Extensions/Widgets-watchOS/Info.plist
@@ -18,6 +22,6 @@ targets:
         TARGETED_DEVICE_FAMILY: "4"
     dependencies:
       - package: KnotKit
-        products: [KnotCore, KnotIntents, KnotUI]
+        products: [KnotCore, KnotIntents]
       - sdk: SwiftUI.framework
       - sdk: WidgetKit.framework

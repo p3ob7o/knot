@@ -35,8 +35,12 @@ enum WatchLaunch: Equatable, Sendable {
     static func mode(arguments: [String], honoursDebugArguments: Bool) -> WatchLaunch {
         guard honoursDebugArguments else { return .live }
         if arguments.contains(injectedAudioArgument) { return .injectedAudio }
-        guard arguments.contains(previewArgument) else { return .live }
+        guard let index = arguments.firstIndex(of: previewArgument) else { return .live }
         var preview = WatchPreview()
+        let next = arguments.index(after: index)
+        if arguments.indices.contains(next) {
+            preview.scenario = WatchPreview.Scenario(rawValue: arguments[next])
+        }
         preview.startFails = arguments.contains(startFailsArgument)
         preview.endsAtLimit = arguments.contains(endsAtLimitArgument)
         preview.holdsFirstConversion = arguments.contains(holdsFirstConversionArgument)
@@ -65,6 +69,14 @@ enum WatchLaunch: Equatable, Sendable {
 
 /// What a preview launch scripts.
 struct WatchPreview: Equatable, Sendable {
+    enum Scenario: String, Sendable {
+        case appendForecast
+        case directionalIntents
+        case lowStorage
+    }
+
+    /// The optional value of the existing debug-only preview argument.
+    var scenario: Scenario?
     var startFails = false
     /// Each recording ends by itself at the limit, as soon as it is live.
     var endsAtLimit = false

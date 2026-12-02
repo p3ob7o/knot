@@ -12,8 +12,15 @@ final class RecordScreenTests: XCTestCase {
     /// The app on the preview environment, with each press dated `gap` seconds after the one
     /// before.
     @MainActor
-    func launchPreview(gap: Double, _ more: [String] = []) -> XCUIApplication {
-        XCUIApplication.launchedWatch([WatchLaunch.previewArgument, WatchLaunch.pressGapArgument, "\(gap)"] + more)
+    func launchPreview(
+        gap: Double, _ more: [String] = [], scenario: WatchPreview.Scenario? = nil
+    ) -> XCUIApplication {
+        XCUIApplication.launchedWatch(previewArguments(gap: gap, scenario: scenario) + more)
+    }
+
+    private func previewArguments(gap: Double, scenario: WatchPreview.Scenario?) -> [String] {
+        [WatchLaunch.previewArgument] + (scenario.map { [$0.rawValue] } ?? [])
+            + [WatchLaunch.pressGapArgument, "\(gap)"]
     }
 
     @MainActor
@@ -38,6 +45,8 @@ final class RecordScreenTests: XCTestCase {
         record.tap()
         XCTAssertTrue(waitForLabel(record, "Stop recording"))
         XCTAssertTrue(status(app, is: "Recording"))
+        XCTAssertTrue(waitForLabel(app.staticTexts["knot.placement"], "Starts a new note"))
+        XCTAssertTrue(app.staticTexts["knot.timer"].exists)
         try app.auditAccessibility()
         record.tap()
         XCTAssertTrue(waitForLabel(app.staticTexts["knot.status"], "Saved"))
@@ -72,8 +81,10 @@ final class RecordScreenTests: XCTestCase {
         try app.auditAccessibility()
         // The next press starts, as the failure was for one start only.
         record.tap()
-        XCTAssertTrue(waitForLabel(record, "Stop recording"))
+        XCTAssertTrue(waitForLabel(record, "Stop recording"), app.staticTexts["knot.status"].label)
         XCTAssertTrue(status(app, is: "Recording"))
+        record.tap()
+        XCTAssertTrue(status(app, is: "Saved"))
     }
 }
 
@@ -102,14 +113,49 @@ extension RecordScreenTests {
         let record = app.buttons["knot.record"]
         XCTAssertTrue(record.waitForExistence(timeout: 30))
         record.tap()
-        // The first recording has ended by itself, and the coordinator has not said so yet.
-        XCTAssertTrue(waitForLabel(record, "Stop recording"))
+        // Conversion cannot finish before the next start. The immediate reason must be visible.
+        XCTAssertTrue(status(app, is: "Recording stopped. It reached the 30-minute limit."))
+        XCTAssertTrue(waitForLabel(record, "Start recording"))
+        try app.auditAccessibility()
         record.tap()
         XCTAssertTrue(
             waitForLabel(
                 app.staticTexts["knot.status"],
                 "Recording. The recording before stopped. It reached the 30-minute limit. Saved"))
         XCTAssertTrue(waitForLabel(record, "Stop recording"))
+        try app.auditAccessibility()
+        // Finish the second recording before XCTest tears down the Watch app.
+        record.tap()
+        XCTAssertTrue(status(app, is: "Saved"))
+    }
+}
+
+extension RecordScreenTests {
+    @MainActor
+    func testComplicationRouteStartsAndShowsTheAppendForecast() throws {
+        // Exercise the same URL handler as the complication with synthetic capture input.
+        let app = launchPreview(gap: 2, scenario: .appendForecast)
+        let record = app.buttons["knot.record"]
+        XCTAssertTrue(waitForLabel(record, "Stop recording"))
+        XCTAssertTrue(waitForLabel(app.staticTexts["knot.placement"], "Continues a note"))
+        try app.auditAccessibility()
+        record.tap()
+        XCTAssertTrue(status(app, is: "Saved"))
+    }
+
+    @MainActor
+    func testLowSpaceWarnsAndRecorderCanRefuseTheStart() throws {
+        let app = launchPreview(gap: 2, [WatchLaunch.startFailsArgument], scenario: .lowStorage)
+        XCTAssertTrue(app.descendants(matching: .any)["knot.storage"].firstMatch.waitForExistence(timeout: 30))
+        app.buttons["knot.record"].tap()
+        XCTAssertTrue(status(app, is: "Couldn't start recording. There isn't enough space on this Watch."))
+        try app.auditAccessibility()
+    }
+
+    @MainActor
+    func testDirectionalRecordingControlIsSafeToRepeat() throws {
+        let app = launchPreview(gap: 2, scenario: .directionalIntents)
+        XCTAssertTrue(app.staticTexts["Directional recording passed"].waitForExistence(timeout: 30))
         try app.auditAccessibility()
     }
 }
@@ -131,11 +177,14 @@ final class RealCompositionSmokeTests: XCTestCase {
         let record = app.buttons["knot.record"]
         let status = app.staticTexts["knot.status"]
         let composition = app.staticTexts["knot.composition"]
+        let suite = app.staticTexts["knot.recording-suite"]
         XCTAssertTrue(record.waitForExistence(timeout: 30))
         XCTAssertTrue(waitForLabel(composition, Self.composed(outbox: 0)), composition.label)
+        XCTAssertTrue(waitForLabel(suite, "Recording suite idle"))
         record.tap()
         XCTAssertTrue(waitForLabel(record, "Stop recording"))
         XCTAssertTrue(waitForLabel(status, "Recording"))
+        XCTAssertTrue(waitForLabel(suite, "Recording suite live, expires"))
         try app.auditAccessibility()
         // The second press comes more than a second after the first. A wait of at least that
         // long is all this needs: a loaded Mac only makes it longer.
@@ -146,6 +195,7 @@ final class RealCompositionSmokeTests: XCTestCase {
         XCTAssertTrue(waitForLabel(status, "Saved"))
         XCTAssertTrue(waitForLabel(record, "Start recording"))
         XCTAssertTrue(waitForLabel(composition, Self.composed(outbox: 1)), composition.label)
+        XCTAssertTrue(waitForLabel(suite, "Recording suite idle"))
         try app.auditAccessibility()
     }
 
@@ -188,7 +238,7 @@ final class WatchLaunchTests: XCTestCase {
         let every = [
             WatchLaunch.previewArgument, WatchLaunch.injectedAudioArgument, WatchLaunch.startFailsArgument,
             WatchLaunch.endsAtLimitArgument, WatchLaunch.holdsFirstConversionArgument,
-            WatchLaunch.pressGapArgument, "2",
+            WatchLaunch.pressGapArgument, "2", WatchPreview.Scenario.lowStorage.rawValue,
         ]
         XCTAssertEqual(WatchLaunch.mode(arguments: every, honoursDebugArguments: false), .live)
         XCTAssertEqual(WatchLaunch.mode(arguments: [WatchLaunch.previewArgument], honoursDebugArguments: false), .live)

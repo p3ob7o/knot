@@ -4,10 +4,21 @@
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>$(KNOT_DISPLAY_NAME)</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>$(KNOT_URL_SCHEME)</string>
+			</array>
+		</dict>
+	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>KnotAppGroup</key>
 	<string>$(KNOT_APP_GROUP)</string>
+	<key>KnotURLScheme</key>
+	<string>$(KNOT_URL_SCHEME)</string>
 	<key>KnotFlavour</key>
 	<string>$(KNOT_FLAVOUR)</string>
 	<key>KnotSigning</key>
