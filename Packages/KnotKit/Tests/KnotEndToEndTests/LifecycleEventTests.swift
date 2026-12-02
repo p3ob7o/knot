@@ -1,6 +1,7 @@
 import Foundation
 import KnotCapture
 import KnotFakes
+import KnotStore
 import KnotTestSupport
 import Synchronization
 import Testing
@@ -201,6 +202,47 @@ struct LifecycleEventTests {
         await SuiteWait.until("foreground work starts") { transcriber.starts.value == 1 }
         lifecycle.send(.wentToBackground)
         await SuiteWait.until("the composition requests a background grant") { grants.value == 1 }
+    }
+
+    @Test func aForegroundStopBlockedInSaveGetsBackgroundProcessingTime() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let transcriber = ScriptedTranscriber()
+        transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
+        let held = HookHold()
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.recorder = ScriptedRecorder(
+            locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock())
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        seams.storeHooks = StoreHooks(reached: { point in
+            if point == .insideSave { held.hold() }
+        })
+        let composition = folder.compose(seams: seams)
+        _ = try #require(await launch(composition))
+        let engine = composition.environment.engine
+        let states = engine.states()
+        let recording = try await engine.begin(CaptureRequest(kind: .voice, surface: .app))
+        try #require(await recordingHasFrames(recording.captureID, states: states))
+
+        let stop = Task { try await engine.end(recording.captureID) }
+        defer { held.release() }
+        try #require(await SuiteWait.until("the stop to reach the held store save") { held.isReached })
+        let segment = SegmentID(recording.captureID)
+        #expect(try await composition.environment.notes.jobs(for: segment).isEmpty)
+        lifecycle.send(.wentToBackground)
+        try #require(await SuiteWait.until("background time starts before the save finishes") { grants.value == 1 })
+        #expect(transcriber.runCount == 0)
+        held.release()
+
+        #expect(try await stop.value.outcome == .stored)
+        let finished = await job(
+            JobID.transcribe(of: segment), of: segment, in: composition, "processing under the background grant"
+        ) { $0.state == .done }
+        #expect(finished != nil)
+        #expect(grants.value == 1)
     }
 
     @Test func aColdBackgroundLaunchLeavesProcessingToTheExplicitDrain() async throws {

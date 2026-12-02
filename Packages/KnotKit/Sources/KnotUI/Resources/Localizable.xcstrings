@@ -12,7 +12,9 @@
     "Recording was recovered after Knot closed unexpectedly." : {},
     "Saved. %@" : {
       "comment" : "The recording was saved. The argument is a sentence explaining why it stopped."
-    }
+    },
+    "Watch recording damaged" : {},
+    "Watch recording damaged. Keep your Watch nearby to retry." : {}
   },
   "version" : "1.0"
 }

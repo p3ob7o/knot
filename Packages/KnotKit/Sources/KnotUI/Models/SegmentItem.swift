@@ -210,7 +210,11 @@ public enum SegmentPresenter {
     ) -> [SegmentAction] {
         // A segment made by a newer Knot says so and offers nothing else (docs/product-spec.md §5),
         // and a capture still in progress, or still on the Watch, offers nothing here.
-        if state == .madeByNewerKnot || state == .savedOnWatch || segment.state.isCapturing { return [] }
+        if state == .madeByNewerKnot || state == .watchRecordingDamaged || state == .savedOnWatch
+            || segment.state.isCapturing
+        {
+            return []
+        }
         var actions: [SegmentAction] = []
         let hasFile: Bool
         if case .here = attachment { hasFile = true } else { hasFile = false }

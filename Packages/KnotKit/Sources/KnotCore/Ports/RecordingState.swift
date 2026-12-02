@@ -71,11 +71,15 @@ public struct RecordingActivityContent: Hashable, Sendable, Codable {
     public var staleDate: Date?
 
     public var continuesNote: Bool
+    /// An error catalog code or a terminal `RecordingEnding` value.
+    public var failureCode: String?
 
     public init(
-        phase: RecordingActivityPhase, startedAt: Date, staleDate: Date? = nil, continuesNote: Bool = false
+        phase: RecordingActivityPhase, startedAt: Date, staleDate: Date? = nil, continuesNote: Bool = false,
+        failureCode: String? = nil
     ) {
         self.continuesNote = continuesNote
+        self.failureCode = failureCode
         self.phase = phase
         self.startedAt = startedAt
         self.staleDate = staleDate

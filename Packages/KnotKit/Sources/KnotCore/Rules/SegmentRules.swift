@@ -72,8 +72,13 @@ public enum SettledRule {
     }
 }
 
-/// The six states a person sees on a segment (docs/product-spec.md §5), and a seventh beside
-/// them for a segment made by a newer Knot (docs/architecture.md §4). The app, the command
+extension Segment {
+    package var isDamagedWatchDelivery: Bool {
+        kind == .keptInboxItem && state.keptInboxItemReason == KnotError.checksumMismatch.code
+    }
+}
+
+/// The states a person sees on a segment (docs/product-spec.md §5). The app, the command
 /// line and the agent all use these names.
 public enum VisibleState: String, Hashable, Sendable, Codable, CaseIterable {
     case savedOnWatch = "saved_on_watch"
@@ -85,6 +90,8 @@ public enum VisibleState: String, Hashable, Sendable, Codable, CaseIterable {
     /// A kind, an origin or a state this build does not know: the segment is kept, says so,
     /// and asks for an update (docs/product-spec.md §7).
     case madeByNewerKnot = "made_by_newer_knot"
+    /// The phone kept a damaged Watch delivery after its checksum retries.
+    case watchRecordingDamaged = "watch_recording_damaged"
 
     /// The name a person reads.
     public var name: String {
@@ -96,6 +103,7 @@ public enum VisibleState: String, Hashable, Sendable, Codable, CaseIterable {
         case .needsYou: "Needs you"
         case .keptNoText: "Kept, no text"
         case .madeByNewerKnot: "Made by a newer Knot"
+        case .watchRecordingDamaged: "Watch recording damaged"
         }
     }
 
@@ -118,6 +126,7 @@ public enum VisibleState: String, Hashable, Sendable, Codable, CaseIterable {
     ///   a model not installed or installing means the work is only waiting, and the
     ///   recording stays pending.
     public static func of(_ segment: Segment, thisDevice: DeviceID, speech: TranscriberReadiness) -> VisibleState? {
+        if segment.isDamagedWatchDelivery { return .watchRecordingDamaged }
         if segment.kind.isUnknown || segment.origin.isUnknown || segment.textOrigin.isUnknown
             || segment.state.isUnknown
         {

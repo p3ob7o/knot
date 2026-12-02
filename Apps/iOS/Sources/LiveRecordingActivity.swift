@@ -53,7 +53,9 @@ struct LiveRecordingActivity: RecordingActivity {
 
     private static func content(_ content: RecordingActivityContent) -> Content {
         Content(
-            state: .init(phase: content.phase, startedAt: content.startedAt, continuesNote: content.continuesNote),
+            state: .init(
+                phase: content.phase, startedAt: content.startedAt, continuesNote: content.continuesNote,
+                failureCode: content.failureCode),
             staleDate: content.staleDate)
     }
 }

@@ -256,7 +256,7 @@ private let noteA: NoteID = id(201)
             VisibleState.allCases.map(\.name) == [
                 "Saved on the Watch", "Saved, text on its way", "Saved, text being made elsewhere", "Ready",
                 "Needs you",
-                "Kept, no text", "Made by a newer Knot",
+                "Kept, no text", "Made by a newer Knot", "Watch recording damaged",
             ])
     }
 }

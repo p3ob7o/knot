@@ -32,12 +32,20 @@ extension VisibleState {
         case .needsYou: localized("Needs you")
         case .keptNoText: localized("Kept, no text")
         case .madeByNewerKnot: localized("Made by a newer Knot. Update Knot to see it.")
+        case .watchRecordingDamaged: localized("Watch recording damaged. Keep your Watch nearby to retry.")
         }
     }
 
     /// True while the segment's work is unfinished, which the pending marker shows.
     public var isPendingMark: Bool {
         self == .savedOnWatch || self == .savedTextOnItsWay || self == .savedTextBeingMadeElsewhere
+    }
+}
+
+extension Segment {
+    var holdingLabel: String {
+        if isDamagedWatchDelivery { return localized("Watch recording damaged") }
+        return kind.holding(duration: duration)
     }
 }
 

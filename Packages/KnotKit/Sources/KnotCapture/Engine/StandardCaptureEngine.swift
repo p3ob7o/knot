@@ -103,6 +103,7 @@ public actor StandardCaptureEngine: CaptureEngine {
         var liveSince: Date?
         var activityContent: RecordingActivityContent?
         var activityHeartbeat: Task<Void, Never>?
+        var activitySaving: Task<Void, Never>?
     }
 
     private let notes: any NoteStore
@@ -124,6 +125,7 @@ public actor StandardCaptureEngine: CaptureEngine {
     private let cues: (any CueEmitter)?
     private let recordingActivity: (any RecordingActivity)?
     private let lifecycle: (any Lifecycle)?
+    private let foregroundSaves: ForegroundRecordingSaves?
     private var orphanCleanup: Task<Int, Never>?
     private let log: KnotLog
     #if DEBUG || KNOT_FAKES
@@ -173,6 +175,7 @@ public actor StandardCaptureEngine: CaptureEngine {
         ingest: InboxIngest? = nil, transcriber: (any Transcriber)? = nil,
         recordingState: (any RecordingStateStore)? = nil, cues: (any CueEmitter)? = nil,
         recordingActivity: (any RecordingActivity)? = nil, lifecycle: (any Lifecycle)? = nil,
+        foregroundSaves: ForegroundRecordingSaves? = nil,
         log: KnotLog = KnotLog(.capture)
     ) {
         self.notes = notes
@@ -194,6 +197,7 @@ public actor StandardCaptureEngine: CaptureEngine {
         self.cues = cues
         self.recordingActivity = recordingActivity
         self.lifecycle = lifecycle
+        self.foregroundSaves = foregroundSaves
         self.log = log
     }
 
@@ -223,7 +227,10 @@ public actor StandardCaptureEngine: CaptureEngine {
     #endif
 
     deinit {
-        for entry in entries.values { entry.activityHeartbeat?.cancel() }
+        for entry in entries.values {
+            entry.activityHeartbeat?.cancel()
+            entry.activitySaving?.cancel()
+        }
     }
 
     /// Awaits the kill-point hook at `point`. A release build has no hook, and this does nothing.
@@ -291,10 +298,10 @@ public actor StandardCaptureEngine: CaptureEngine {
             return .started(try await pressStart(press, request))
         case .stopAndKeep:
             guard let open else { return .ignored }
-            return .stopped(try await pressStop(open, discarding: false))
+            return .stopped(try await pressStop(open, discarding: false, intent: request.surface == .intent))
         case .stopAndDiscard:
             guard let open else { return .ignored }
-            return .stopped(try await pressStop(open, discarding: true))
+            return .stopped(try await pressStop(open, discarding: true, intent: request.surface == .intent))
         }
     }
 
@@ -323,12 +330,14 @@ public actor StandardCaptureEngine: CaptureEngine {
             // The recorder gave the cue of a start it was asked for; the engine gives the cue of one
             // that failed before.
             let asked = error.context.captureID.map { recorderRefused.remove($0) != nil } ?? false
-            if !asked { cues?.emit(.couldNotStart) }
+            if !asked, error.code != KnotError.appNotInForeground.code { cues?.emit(.couldNotStart) }
             throw error
         }
     }
 
-    private func pressStop(_ capture: CaptureID, discarding: Bool) async throws(KnotError) -> CaptureState {
+    private func pressStop(_ capture: CaptureID, discarding: Bool, intent: Bool) async throws(KnotError)
+        -> CaptureState
+    {
         if discarding {
             let state = try await discard(capture)
             log.capture(capture, "press_discarded")
@@ -336,7 +345,7 @@ public actor StandardCaptureEngine: CaptureEngine {
             return state
         }
         do throws(KnotError) {
-            let state = try await end(capture)
+            let state = try await end(capture, intent: intent)
             log.capture(capture, "press_stopped")
             if let cue = Self.stopCue(entries[capture]?.stopEnding, outcome: state.outcome, kept: true) {
                 cues?.emit(cue)
@@ -446,8 +455,10 @@ public actor StandardCaptureEngine: CaptureEngine {
             // nothing. Its request names the capture it follows, so the recorder's first manifest
             // write carries the link that every later item carries too (finding 54).
             if request.kind == .voice {
-                try await startActivity(for: id)
+                try await prepareActivity(for: id)
                 try await startRecorder(id)
+                try await startActivity(for: id)
+                observeRecording(id)
                 await reach(.afterRecordingManifest, id)
             }
             // A capture that follows one on the `Inbox/` path goes the same way, so that ingest
@@ -548,10 +559,20 @@ public actor StandardCaptureEngine: CaptureEngine {
     }
 
     public func end(_ capture: CaptureID) async throws(KnotError) -> CaptureState {
+        try await end(capture, intent: false)
+    }
+
+    private func end(_ capture: CaptureID, intent: Bool) async throws(KnotError) -> CaptureState {
         defer { scheduleHousekeeping() }
         guard entries[capture] != nil else { throw KnotError.notFound.about(capture: capture) }
         let stops = markStopping(capture)
-        defer { if stops { entries[capture]?.stopping = false } }
+        let saved =
+            stops && !intent && lifecycle?.isInForeground == true
+            ? foregroundSaves?.begin(SegmentID(capture)) : nil
+        defer {
+            saved?()
+            if stops { entries[capture]?.stopping = false }
+        }
         let call = EngineCall()
         var firstWrite = false
         let state = try await withLine(capture, call) { () async throws(KnotError) -> CaptureState in
@@ -578,12 +599,11 @@ public actor StandardCaptureEngine: CaptureEngine {
             try await saveTyped(capture, ending: endedAt ?? clock.now())
             await reach(.afterTypedEnd, capture)
         default:
-            await saveActivity(for: capture)
             do throws(KnotError) {
                 try await endRecording(capture, at: endedAt)
-                await finishActivity(for: capture, phase: entries[capture]?.outcome == .stored ? .saved : .failed)
+                await finishActivity(for: capture)
             } catch {
-                await finishActivity(for: capture, phase: .failed)
+                await finishActivity(for: capture, failure: error.code)
                 // The recorder has stopped, and the capture stays open: a write of its item failed.
                 // Its state says so, without the time it went live, so that a surface that did not
                 // start the recording learns that the microphone is no longer live.
@@ -622,10 +642,10 @@ public actor StandardCaptureEngine: CaptureEngine {
                 do throws(KnotError) {
                     try await discardRecording(capture)
                 } catch {
-                    await finishActivity(for: capture, phase: .failed)
+                    await finishActivity(for: capture, failure: error.code)
                     throw error
                 }
-                await finishActivity(for: capture, phase: .failed, dismissAfter: .zero)
+                await finishActivity(for: capture, discarded: true)
             }
             return publish(capture)
         }
@@ -835,21 +855,48 @@ public actor StandardCaptureEngine: CaptureEngine {
         _ = await orphanCleanup?.value
     }
 
+    private func prepareActivity(for id: CaptureID) async throws(KnotError) {
+        guard let recordingActivity, entries[id]?.surface == .intent else { return }
+        if !recordingActivity.isEnabled, lifecycle?.isInForeground == false {
+            entries[id] = nil
+            throw KnotError.appNotInForeground.about(capture: id)
+        }
+        await endOrphanedActivities()
+    }
+
+    private func activityContinuesNote(_ entry: Entry) async -> Bool {
+        if entry.follows != nil { return true }
+        let request = AppendRequest(
+            startedAt: entry.startedAt, placement: entry.placement, source: origin(entry.surface).source)
+        let answer = await deadline.race { [notes, surface = entry.surface] () async throws(KnotError) in
+            try await notes.predictPlacement(request, kind: .voice, surface: surface)
+        }
+        if case .answered(let decision) = answer { return decision.joinedNote != nil }
+        return false
+    }
+
     private func startActivity(for id: CaptureID) async throws(KnotError) {
         guard let recordingActivity, let entry = entries[id], entry.surface == .intent else { return }
-        await endOrphanedActivities()
+        let publishedLiveState = recordingState?.read().captureID == id
+        let continuesNote = await activityContinuesNote(entry)
+        guard entries[id]?.stopping != true else { return }
+        let snapshot = recordingState?.read()
+        // The input can go away while the placement prediction is waiting on the store.
+        if publishedLiveState, snapshot?.captureID != id { return }
+        let startedAt = entry.liveSince ?? entry.startedAt
+        let heartbeat = snapshot?.captureID == id ? snapshot?.heartbeat : nil
         let content = RecordingActivityContent(
-            phase: .recording, startedAt: entry.startedAt,
-            staleDate: clock.now().addingTimeInterval(RecordingStateSnapshot.freshness),
-            continuesNote: entry.follows != nil)
+            phase: .recording, startedAt: startedAt,
+            staleDate: (heartbeat ?? clock.now()).addingTimeInterval(RecordingStateSnapshot.freshness),
+            continuesNote: continuesNote)
         do throws(RecordingActivityError) {
             try recordingActivity.start(captureID: id, content: content)
         } catch {
             log.capture(id, "recording_activity_not_started", level: .notice)
-            // App Intents can retry in the foreground when ActivityKit refuses a background start.
+            // No row has been placed yet. Discard the audio before asking App Intents to retry.
             if lifecycle?.isInForeground == false {
+                await entry.session?.discard()
                 entries[id] = nil
-                recorderRefused.insert(id)
                 throw KnotError.appNotInForeground.about(capture: id)
             }
             return
@@ -857,14 +904,27 @@ public actor StandardCaptureEngine: CaptureEngine {
         entries[id]?.activityContent = content
     }
 
+    private func showActivityStartFailure(for entry: Entry, error: KnotError) async {
+        guard let recordingActivity, entry.surface == .intent, recordingActivity.isEnabled else { return }
+        let content = RecordingActivityContent(
+            phase: .failed, startedAt: entry.startedAt, failureCode: error.code.rawValue)
+        do throws(RecordingActivityError) {
+            try recordingActivity.start(captureID: entry.id, content: content)
+            await recordingActivity.end(captureID: entry.id, content, dismissAfter: .seconds(15))
+        } catch {
+            log.capture(entry.id, "recording_failure_activity_not_started", level: .notice)
+        }
+    }
+
     private func startActivityHeartbeat(for id: CaptureID, joinedExistingNote: Bool) {
-        guard let activity = recordingActivity, var content = entries[id]?.activityContent,
-            let state = recordingState
-        else { return }
+        guard let activity = recordingActivity, var content = entries[id]?.activityContent else { return }
+        let placementChanged = content.continuesNote != joinedExistingNote
         content.continuesNote = joinedExistingNote
         entries[id]?.activityContent = content
-        let launch = launchID
+        let (launch, state) = (launchID, recordingState)
         entries[id]?.activityHeartbeat = Task {
+            if placementChanged { await activity.update(captureID: id, content) }
+            guard let state else { return }
             var lastHeartbeat: Date?
             while !Task.isCancelled {
                 let snapshot = state.read()
@@ -880,23 +940,40 @@ public actor StandardCaptureEngine: CaptureEngine {
         }
     }
 
-    private func saveActivity(for id: CaptureID) async {
-        guard var content = entries[id]?.activityContent else { return }
-        await stopActivityHeartbeat(for: id)
+    private func saveActivity(for id: CaptureID) {
+        guard let activity = recordingActivity, var content = entries[id]?.activityContent else { return }
+        let heartbeat = entries[id]?.activityHeartbeat
+        entries[id]?.activityHeartbeat = nil
+        heartbeat?.cancel()
         content.phase = .saving
         content.staleDate = clock.now().addingTimeInterval(RecordingStateSnapshot.freshness)
-        await recordingActivity?.update(captureID: id, content)
+        // The microphone has stopped. ActivityKit can catch up while the file is converted.
+        entries[id]?.activitySaving = Task {
+            await heartbeat?.value
+            await activity.update(captureID: id, content)
+        }
     }
 
-    private func finishActivity(for id: CaptureID, phase: RecordingActivityPhase, dismissAfter: Duration = .seconds(4))
-        async
-    {
-        guard var content = entries[id]?.activityContent else { return }
+    private func finishActivity(for id: CaptureID, failure: ErrorCode? = nil, discarded: Bool = false) async {
+        guard let entry = entries[id], var content = entry.activityContent else { return }
         entries[id]?.activityContent = nil
         await stopActivityHeartbeat(for: id)
-        content.phase = phase
+        await entry.activitySaving?.value
+        entries[id]?.activitySaving = nil
+        let ending = discarded ? .discarded : entry.stopEnding
+        content.phase = entry.outcome == .stored && failure == nil ? .saved : .failed
         content.staleDate = nil
-        await recordingActivity?.end(captureID: id, content, dismissAfter: dismissAfter)
+        if let ending, ending != .stopped {
+            content.failureCode = ending.rawValue
+        } else if let failure {
+            content.failureCode = failure.rawValue
+        } else if case .failed(let reason) = entry.outcome {
+            content.failureCode = reason.rawValue
+        } else if entry.outcome == .discardedEmpty {
+            content.failureCode = RecordingEnding.discarded.rawValue
+        }
+        let dismissal: Duration = content.failureCode == nil && content.phase == .saved ? .seconds(4) : .seconds(15)
+        await recordingActivity?.end(captureID: id, content, dismissAfter: dismissal)
     }
 
     private func stopActivityHeartbeat(for id: CaptureID) async {
@@ -918,7 +995,7 @@ public actor StandardCaptureEngine: CaptureEngine {
                     captureID: id, launchID: launchID, origin: origin(entry.surface), placement: entry.placement,
                     shownNote: entry.shownNote, followsCaptureID: entry.follows))
         } catch {
-            await finishActivity(for: id, phase: .failed, dismissAfter: .zero)
+            await showActivityStartFailure(for: entry, error: error)
             entries[id] = nil
             log.failure(error.about(capture: id), "recording_not_started")
             throw error.about(capture: id)
@@ -927,6 +1004,10 @@ public actor StandardCaptureEngine: CaptureEngine {
         entries[id]?.session = session
         // Live from here: a surface that did not start the recording runs its timer from this.
         entries[id]?.liveSince = clock.now()
+    }
+
+    private func observeRecording(_ id: CaptureID) {
+        guard let session = entries[id]?.session else { return }
         liveFeeds.withLock {
             $0[id] = LiveFeed(capture: id, audio: session.liveAudio, transcriber: transcriber, log: log)
         }
@@ -940,7 +1021,7 @@ public actor StandardCaptureEngine: CaptureEngine {
     private func recordRecording(_ id: CaptureID, sameWay: Bool) async throws(KnotError) -> CaptureState {
         guard let entry = entries[id] else { throw KnotError.notFound.about(capture: id) }
         if sameWay {
-            startActivityHeartbeat(for: id, joinedExistingNote: entry.follows != nil)
+            startActivityHeartbeat(for: id, joinedExistingNote: entry.activityContent?.continuesNote ?? false)
             log.capture(id, "recording_began", .flag("store_path", false))
             return publish(id)
         }
@@ -955,7 +1036,9 @@ public actor StandardCaptureEngine: CaptureEngine {
             fallBack(id, answer)
         }
         let joined =
-            if case .answered(let receipt) = answer { receipt.joinedExistingNote } else { entry.follows != nil }
+            if case .answered(let receipt) = answer { receipt.joinedExistingNote } else {
+                entry.activityContent?.continuesNote ?? false
+            }
         startActivityHeartbeat(for: id, joinedExistingNote: joined)
         log.capture(id, "recording_began", .flag("store_path", entries[id]?.path == .store))
         return publish(id)
@@ -989,6 +1072,7 @@ public actor StandardCaptureEngine: CaptureEngine {
         entries[id]?.liveSince = nil
         let endedAt = time ?? clock.now()
         entries[id]?.durableRevision = max(entry.durableRevision, audio.frames)
+        saveActivity(for: id)
         if audio.frames == 0 {
             // Frames decide, not time (settled point 4). A failed write that names its working file
             // gives only the last length the recorder could read, which can be zero: such a

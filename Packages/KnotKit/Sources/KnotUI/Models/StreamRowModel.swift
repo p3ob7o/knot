@@ -83,7 +83,7 @@ public struct StreamRowModel: Hashable, Sendable, Identifiable {
         if let latest {
             if CaptureText.isEmpty(latest.text) {
                 // A note with no text at all already says what it holds in its title.
-                preview = firstText == nil ? nil : latest.kind.holding(duration: latest.duration)
+                preview = firstText == nil ? nil : latest.holdingLabel
             } else if latest.id == firstText?.id, record.note.title == nil || record.note.title == "" {
                 // The preview would repeat the first line: it shows what follows it, if anything.
                 let rest = Self.afterFirstLine(of: latest.text)
@@ -99,7 +99,8 @@ public struct StreamRowModel: Hashable, Sendable, Identifiable {
 
         self.init(
             id: record.note.id, title: title, preview: preview, kinds: kinds, time: record.note.lastCaptureEndedAt,
-            hasPending: states.contains(where: \.isPendingMark), hasFailed: states.contains(.needsYou),
+            hasPending: states.contains(where: \.isPendingMark),
+            hasFailed: states.contains(.needsYou) || states.contains(.watchRecordingDamaged),
             hasArrived: record.liveSegments.contains { $0.arrivedAt != nil })
     }
 
@@ -162,7 +163,7 @@ public struct StreamRowModel: Hashable, Sendable, Identifiable {
     /// What a note with no text holds, such as "Recording, 0:42" or "Sketch".
     static func holding(_ segments: [Segment]) -> String {
         guard let first = segments.first else { return localized("Empty note") }
-        if segments.count == 1 { return first.kind.holding(duration: first.duration) }
+        if segments.count == 1 { return first.holdingLabel }
         let kinds = Set(segments.map(\.kind))
         if kinds == [.voice] { return localized("\(segments.count) recordings") }
         if kinds == [.ink] { return localized("\(segments.count) sketches") }

@@ -137,6 +137,7 @@ public final class LiveComposition: Sendable {
     let ingest: InboxIngest?
     let phoneWatchLink: PhoneWatchLink?
     let processingBackgroundRunner: (any BackgroundRunner)?
+    private let foregroundSaves: ForegroundRecordingSaves?
     private let sequence = LaunchSequenceBox()
 
     /// - Parameter shell: the ports the app shell implements. They are in the environment before
@@ -162,6 +163,8 @@ public final class LiveComposition: Sendable {
         #else
             self.processingBackgroundRunner = seams.processingBackgroundRunner
         #endif
+        let foregroundSaves = processingBackgroundRunner.map { _ in ForegroundRecordingSaves() }
+        self.foregroundSaves = foregroundSaves
 
         var environment = AppEnvironment.unavailable
         environment.clock = clock
@@ -270,7 +273,8 @@ public final class LiveComposition: Sendable {
             clock: clock, ids: ids, deviceID: deviceID, launchID: launchID, locations: locations, layer: layer,
             deadline: seams.deadline, ingest: ingest, transcriber: environment.transcriber,
             recordingState: environment.recordingState, cues: environment.cues,
-            recordingActivity: shell.recordingActivity, lifecycle: environment.lifecycle)
+            recordingActivity: shell.recordingActivity, lifecycle: environment.lifecycle,
+            foregroundSaves: foregroundSaves)
         self.captureEngine = engine
         environment.engine = TimedCaptureEngine(inner: engine, timings: timings)
         self.gatedQueue = gatedQueue
@@ -365,7 +369,8 @@ public final class LiveComposition: Sendable {
                 notes: environment.notes, assets: environment.assets, transcriber: environment.transcriber,
                 cleaner: environment.cleaner, clock: clock, ids: ids, device: authoritativeID,
                 autoDrain: StraightThroughRunner(),
-                autoDrainWhen: { !managesBackgroundProcessing || lifecycle.isInForeground }))
+                autoDrainWhen: { !managesBackgroundProcessing || lifecycle.isInForeground },
+                foregroundSaves: foregroundSaves))
         gate.open(.init(opened: opened))
     }
 

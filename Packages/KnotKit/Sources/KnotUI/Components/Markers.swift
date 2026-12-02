@@ -96,7 +96,7 @@ public struct SegmentStateLabel: View {
         case .savedOnWatch: "applewatch"
         case .savedTextOnItsWay: "ellipsis.circle"
         case .savedTextBeingMadeElsewhere: "rectangle.on.rectangle"
-        case .needsYou: "exclamationmark.triangle.fill"
+        case .needsYou, .watchRecordingDamaged: "exclamationmark.triangle.fill"
         case .madeByNewerKnot: "arrow.down.circle"
         case .ready, .keptNoText: nil
         }

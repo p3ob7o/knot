@@ -3,6 +3,7 @@ import Foundation
 import KnotFakes
 import KnotLink
 import KnotTestSupport
+import KnotUI
 import Synchronization
 import Testing
 
@@ -55,6 +56,12 @@ import Testing
         let first = try #require(try await notes.segment(SegmentID(delivery.id)))
         #expect(first.kind == .keptInboxItem)
         #expect(first.state.keptInboxItemReason == KnotError.checksumMismatch.code)
+        let note = try #require(try await notes.note(first.noteID))
+        let items = SegmentPresenter.items(for: note, assets: [:], thisDevice: composition.deviceID, speech: .ready)
+        #expect(items.first?.stateLabel == "Watch recording damaged. Keep your Watch nearby to retry.")
+        let row = StreamRowModel(note, thisDevice: composition.deviceID, speech: .ready)
+        #expect(row.title == "Watch recording damaged")
+        #expect(row.hasFailed)
         #expect(try await notes.keptFiles(of: delivery.id).map(\.role).contains(.payload(.voice)))
 
         transport.deliver(try delivery.file(intact: true))

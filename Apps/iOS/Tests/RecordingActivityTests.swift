@@ -38,8 +38,12 @@ struct RecordingActivityTests {
             captureID: orphan, RecordingActivityContent(phase: .failed, startedAt: startedAt))
         #expect(Self.content(of: orphan) == nil)
 
+        let failure = KnotError.microphonePermissionRefused.code.rawValue
         try activity.start(
-            captureID: orphan, content: RecordingActivityContent(phase: .recording, startedAt: startedAt))
+            captureID: orphan,
+            content: RecordingActivityContent(phase: .failed, startedAt: startedAt, failureCode: failure))
+        #expect(Self.content(of: orphan)?.state.phase == .failed)
+        #expect(Self.content(of: orphan)?.state.failureCode == failure)
         #expect(await activity.endAll(except: capture) == 1)
         await SuiteWait.until("ActivityKit to end the orphan", limit: .seconds(30)) {
             Self.content(of: orphan) == nil
