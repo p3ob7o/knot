@@ -26,6 +26,7 @@ private enum RecordingPreview {
     RecordingPreview.state(.saved, reason: RecordingEnding.limitReached.rawValue)
     RecordingPreview.state(.saved, reason: RecordingEnding.interrupted.rawValue)
     RecordingPreview.state(.failed, reason: KnotError.microphonePermissionRefused.code.rawValue)
+    RecordingPreview.state(.failed, reason: KnotError.writeFailed.code.rawValue)
 }
 
 #Preview("Island expanded", as: .dynamicIsland(.expanded), using: RecordingPreview.attributes) {

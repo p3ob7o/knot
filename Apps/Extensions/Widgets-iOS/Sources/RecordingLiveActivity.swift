@@ -14,7 +14,7 @@ struct RecordingLiveActivity: Widget {
             let presentation = RecordingPresentation(context: context)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    presentation.symbol
+                    presentation.symbol.accessibilityHidden(true)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     if presentation.isRecording {
@@ -34,8 +34,9 @@ struct RecordingLiveActivity: Widget {
                 if presentation.isRecording {
                     presentation.timer
                 } else {
-                    Text(presentation.title)
+                    Text(presentation.compactTitle)
                         .lineLimit(1)
+                        .accessibilityHidden(true)
                 }
             } minimal: {
                 presentation.symbol
@@ -107,6 +108,7 @@ private struct RecordingPresentation {
     let startedAt: Date
     let isRecording: Bool
     let title: LocalizedStringResource
+    let compactTitle: LocalizedStringResource
     let detail: LocalizedStringResource?
     let systemImage: String
     private let phase: RecordingActivityPhase
@@ -124,27 +126,34 @@ private struct RecordingPresentation {
         switch state.phase {
         case .recording where isRecording:
             title = "Recording"
+            compactTitle = title
             detail = state.continuesNote ? "Continuing a note" : "New note"
             systemImage = "mic.fill"
         case .recording:
             title = "Recording status unavailable"
+            compactTitle = "Stale"
             detail = nil
             systemImage = "mic.slash"
             offersOpen = true
         case .saving:
             title = "Saving"
+            compactTitle = title
             detail = nil
             systemImage = "ellipsis"
         case .saved:
+            let reason = Self.stopReason(state.failureCode)
             title = "Saved"
-            detail = Self.stopReason(state.failureCode)
+            compactTitle = reason == nil ? title : "Stopped"
+            detail = reason
             systemImage = "checkmark"
         case .failed where state.failureCode == RecordingEnding.discarded.rawValue:
             title = "Short recording discarded"
+            compactTitle = "Discarded"
             detail = "Nothing was kept."
             systemImage = "mic.slash"
         case .failed:
             title = "Could not start"
+            compactTitle = "Failed"
             detail = Self.failureReason(state.failureCode)
             systemImage = "exclamationmark.triangle"
             offersOpen = true
@@ -213,6 +222,7 @@ private struct RecordingPresentation {
         case KnotError.tooLittleSpace.code.rawValue, KnotError.diskFull.code.rawValue:
             "There isn’t enough space to record."
         case KnotError.audioSessionBusy.code.rawValue: "The microphone is busy."
+        case KnotError.writeFailed.code.rawValue: "Knot couldn’t save the recording file."
         case KnotError.appNotInForeground.code.rawValue: "Knot needs to be open to record."
         default: "Open Knot to try again."
         }
