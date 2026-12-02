@@ -521,7 +521,9 @@ private final class RecordingStateEngine: CaptureEngine {
     func end(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
     func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
 
-    func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
         let result = presses.withLock { $0.isEmpty ? .success(.ignored) : $0.removeFirst() }
         return try result.get()
     }
@@ -547,11 +549,15 @@ private actor FailedStopEngine: CaptureEngine {
     func end(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
     func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
 
-    func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
         if !started {
+            guard action != .stop else { return .ignored }
             started = true
             return .started(voiceState(id, liveSince: liveSince))
         }
+        guard action != .start else { return .ignored }
         if throwsOnStop { throw .writeFailed }
         return .stopped(voiceState(id, outcome: .failed(KnotError.writeFailed.code)))
     }

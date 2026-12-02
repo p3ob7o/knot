@@ -361,9 +361,10 @@
             }
             func end(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
             func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
-            func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError)
+            func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
                 -> RecordingPressOutcome
             {
+                guard action != .stop else { return .ignored }
                 for await _ in wait {}
                 return .ignored
             }
@@ -385,10 +386,10 @@
             func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState {
                 try await base.discard(capture)
             }
-            func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError)
+            func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
                 -> RecordingPressOutcome
             {
-                try await base.press(press, recording: request)
+                try await base.press(press, recording: request, action: action)
             }
 
             func live(_ capture: CaptureID) -> AsyncStream<LiveCaptureEvent> {
