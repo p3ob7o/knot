@@ -199,7 +199,15 @@ final class GatedRecorder: Recorder {
     let inner: ScriptedRecorder
     private let state = Box(State())
 
-    init(inner: ScriptedRecorder) { self.inner = inner }
+    private let wrapSession: @Sendable (any RecordingSession) -> any RecordingSession
+
+    init(
+        inner: ScriptedRecorder,
+        wrapSession: @escaping @Sendable (any RecordingSession) -> any RecordingSession = { $0 }
+    ) {
+        self.inner = inner
+        self.wrapSession = wrapSession
+    }
 
     /// The next conversions of `capture` wait until `open()`.
     func gate(_ capture: CaptureID) { state.update { _ = $0.gated.insert(capture) } }
@@ -238,7 +246,7 @@ final class GatedRecorder: Recorder {
     func prepare() async {}
 
     func start(_ request: RecordingRequest) async throws(KnotError) -> any RecordingSession {
-        try await inner.start(request)
+        wrapSession(try await inner.start(request))
     }
 
     func recoverOrphans(currentLaunch: LaunchID) async throws(KnotError) -> [RecordedAudio] {

@@ -4,8 +4,8 @@ import KnotCore
 /// The session between the Watch and its iPhone, as KnotLink sees it (docs/architecture.md §5
 /// and §12; docs/notes/SP-2.md).
 ///
-/// Everything of §12 sits behind this seam: the real transport, on `WCSession`, comes with
-/// WP-17's second pull request, and `FakeLinkTransport` stands in for it everywhere else. The
+/// Everything of §12 sits behind this seam: the live transport uses `WCSession`, and
+/// `FakeLinkTransport` stands in for it in tests. The
 /// same protocol serves both ends. The Watch queues files, lists and cancels them, and hears
 /// what finished, what was cancelled and what the iPhone acknowledged. The iPhone receives
 /// files through a synchronous handler and sends acknowledgements and the context.
@@ -120,7 +120,7 @@ public enum LinkFailure: String, Hashable, Sendable, CaseIterable {
         /// The capture waits, counted as waiting and not as failed, and is queued again on the
         /// next trigger. A deferral is never counted as an attempt.
         case deferral
-        /// The capture is queued again at once.
+        /// The capture can be retried immediately, then waits for a new trigger.
         case attempt
         /// The capture fails and keeps its manifest.
         case failure

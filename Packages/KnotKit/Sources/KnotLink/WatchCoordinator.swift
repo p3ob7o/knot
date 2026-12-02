@@ -20,6 +20,9 @@ import KnotCore
 /// recorder hands back each recording of an earlier launch whose working file is still there,
 /// and the coordinator finishes it from the step it had reached: a conversion that a kill
 /// interrupted is done again from the working file.
+///
+/// A self-ended recording is reported as soon as the recorder stops. Its final disposition
+/// is reported separately after conversion, admission or a failure that leaves it on the Watch.
 public actor WatchCoordinator {
     /// The points where a kill test stops the process (docs/architecture.md §17).
     public enum KillPoint: String, Hashable, Sendable, CaseIterable {
@@ -81,6 +84,17 @@ public actor WatchCoordinator {
         }
     }
 
+    /// The recorder stopped on its own. Conversion and admission may still be running.
+    public struct SelfStop: Hashable, Sendable {
+        public let captureID: CaptureID
+        public let ending: RecordingEnding
+
+        public init(captureID: CaptureID, ending: RecordingEnding) {
+            self.captureID = captureID
+            self.ending = ending
+        }
+    }
+
     private enum Activity {
         case idle
         case starting
@@ -88,6 +102,7 @@ public actor WatchCoordinator {
         case stopping
     }
 
+    private let recordingState: any RecordingStateStore
     private let recorder: any Recorder
     private let link: OutboxLink
     private let ids: any IDGenerator
@@ -97,6 +112,7 @@ public actor WatchCoordinator {
     private let log: KnotLog
     private let killPoint: @Sendable (KillPoint) -> Void
     private var activity: Activity = .idle
+    private var recovery: Task<Void, Never>?
     /// Recordings of this launch whose conversion or admission failed, tried again after the
     /// next stop and at the next launch.
     private var unfinished: [CaptureID: (recording: RecordedAudio, final: Bool)] = [:]
@@ -111,6 +127,7 @@ public actor WatchCoordinator {
     /// Recordings that ended by themselves, in the order they ended, each with its outcome once
     /// its finish is done. A report leaves only from the front, so reports go out in order.
     private var endingsInOrder: [(capture: CaptureID, ending: RecordingEnding, outcome: StopOutcome?)] = []
+    private let stopSubscribers = Subscribers<SelfStop>()
     private let endingSubscribers = Subscribers<RecordingEndedByItself>()
 
     /// - Parameters:
@@ -119,8 +136,10 @@ public actor WatchCoordinator {
     ///   - killPoint: called at each point a kill test can stop at. The app passes nothing.
     public init(
         recorder: any Recorder, link: OutboxLink, ids: any IDGenerator, clock: any WallClock, launchID: LaunchID,
-        device: DeviceID, log: KnotLog = KnotLog(.link), killPoint: @escaping @Sendable (KillPoint) -> Void = { _ in }
+        device: DeviceID, recordingState: any RecordingStateStore = UnavailableRecordingStateStore(),
+        log: KnotLog = KnotLog(.link), killPoint: @escaping @Sendable (KillPoint) -> Void = { _ in }
     ) {
+        self.recordingState = recordingState
         self.recorder = recorder
         self.link = link
         self.ids = ids
@@ -143,6 +162,20 @@ public actor WatchCoordinator {
     /// is never finished twice at once. The outbox's sweep runs on the link, which also admits,
     /// so the two never run side by side.
     public func launch() async {
+        await recoverOrphans()
+        await link.sweep()
+        link.trigger()
+    }
+
+    private func recoverOrphans() async {
+        if let recovery { return await recovery.value }
+        let task = Task { await finishOrphans() }
+        recovery = task
+        await task.value
+        recovery = nil
+    }
+
+    private func finishOrphans() async {
         do {
             let recovered = try await recorder.recoverOrphans(currentLaunch: launchID)
             // Counted from the moment the link is up, before any conversion: each is on the
@@ -156,8 +189,6 @@ public actor WatchCoordinator {
         } catch {
             log.failure(error, "watch_recovery_failed")
         }
-        await link.sweep()
-        link.trigger()
     }
 
     // MARK: Recording
@@ -174,10 +205,14 @@ public actor WatchCoordinator {
             case .recording(_, let start): .recording(startedBy: start)
             case .stopping: .stopping
             }
-        // The coordinator's recorder is the truth in this process, and launch has finished
-        // the orphans, so no saved state is passed.
-        switch RecordingPressRule.decide(press, recorder: state, saved: nil) {
+        let snapshot = recordingState.read()
+        let decision = RecordingPressRule.decide(press, recorder: state, saved: SavedRecordingState(snapshot))
+        switch decision {
         case .start, .recoverOrphanThenStart:
+            if case .recoverOrphanThenStart = decision {
+                if recordingState.read() == snapshot { recordingState.write(.idle) }
+                Task { await recoverOrphans() }
+            }
             do {
                 return .started(try await start(press, placement: placement))
             } catch {
@@ -227,13 +262,7 @@ public actor WatchCoordinator {
         activity = .stopping
         let recorded = await session.stop()
         activity = .idle
-        log.capture(recorded.captureID, "watch_recording_saved", .duration("length", recorded.duration))
-        killPoint(.stopped)
-        let outcome = await finish(recorded)
-        await finishUnfinished(except: recorded.captureID)
-        // A recording that has just stopped is finished by nobody else, so there is always an
-        // outcome; were there none, the recording stays in Recording/ for the next launch.
-        return outcome ?? .kept(recorded.captureID, KnotError.illegalTransition.about(capture: recorded.captureID))
+        return await completeStop(recorded)
     }
 
     /// The coordinator is the one consumer of a session's events. A recording that ends by
@@ -255,12 +284,21 @@ public actor WatchCoordinator {
     private func ended(_ recorded: RecordedAudio) async {
         guard case .recording(let session, _) = activity, session.captureID == recorded.captureID else { return }
         activity = .idle
-        log.capture(
-            recorded.captureID, "watch_recording_ended_by_itself", .duration("length", recorded.duration),
-            .flag("disk_full", recorded.ending == .diskFull), .flag("limit", recorded.ending == .limitReached))
-        killPoint(.stopped)
+        _ = await completeStop(recorded)
+    }
+
+    private func completeStop(_ recorded: RecordedAudio) async -> StopOutcome {
         let capture = recorded.captureID
-        endingsInOrder.append((capture, recorded.ending, nil))
+        if recorded.ending.endedByItself {
+            log.capture(
+                capture, "watch_recording_ended_by_itself", .duration("length", recorded.duration),
+                .flag("disk_full", recorded.ending == .diskFull), .flag("limit", recorded.ending == .limitReached))
+            stopSubscribers.yield(SelfStop(captureID: capture, ending: recorded.ending))
+            endingsInOrder.append((capture, recorded.ending, nil))
+        } else {
+            log.capture(capture, "watch_recording_saved", .duration("length", recorded.duration))
+        }
+        killPoint(.stopped)
         let outcome =
             await finish(recorded) ?? .kept(capture, KnotError.illegalTransition.about(capture: capture))
         if let index = endingsInOrder.firstIndex(where: { $0.capture == capture && $0.outcome == nil }) {
@@ -268,6 +306,7 @@ public actor WatchCoordinator {
         }
         reportEndings()
         await finishUnfinished(except: capture)
+        return outcome
     }
 
     /// Reports, from the front, every recording that ended by itself and has reached where it
@@ -279,6 +318,11 @@ public actor WatchCoordinator {
             endingSubscribers.yield(
                 RecordingEndedByItself(captureID: first.capture, ending: first.ending, outcome: outcome))
         }
+    }
+
+    /// Reports each self-stop before conversion starts. Subscribe before taking presses.
+    public nonisolated func selfStops() -> AsyncStream<SelfStop> {
+        stopSubscribers.stream()
     }
 
     /// The recordings that end other than by the caller's own press, stop or discard, each

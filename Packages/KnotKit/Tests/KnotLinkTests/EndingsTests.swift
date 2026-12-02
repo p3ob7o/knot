@@ -49,6 +49,101 @@ import Testing
         #expect(inOutbox, "Reported once the recording is where it will stay.")
     }
 
+    /// Holds the recorder's terminal event for the coordinator while allowing the underlying
+    /// recorder to settle. The press can then win the coordinator's stop race deterministically.
+    private final class DelayedEndSession: RecordingSession {
+        let inner: any RecordingSession
+        let settled = Box<RecordedAudio?>(nil)
+        let events: AsyncStream<RecordingEvent>
+        private let continuation: AsyncStream<RecordingEvent>.Continuation
+
+        init(_ inner: any RecordingSession) {
+            self.inner = inner
+            (events, continuation) = AsyncStream.makeStream()
+            Task { [settled] in
+                for await event in inner.events {
+                    if case .ended(let audio) = event {
+                        settled.update { $0 = audio }
+                        return
+                    }
+                }
+            }
+        }
+
+        var captureID: CaptureID { inner.captureID }
+        var liveAudio: AsyncStream<AudioChunk> { inner.liveAudio }
+        func discard() async { await inner.discard() }
+
+        func stop() async -> RecordedAudio {
+            let audio = await inner.stop()
+            continuation.yield(.ended(audio))
+            continuation.finish()
+            return audio
+        }
+    }
+
+    @Test func stopPressReportsTheSelfStopThatAlreadySettled() async throws {
+        let harness = LinkHarness()
+        let inner = ScriptedRecorder(
+            locations: harness.locations, layer: PosixFileLayer(), clock: harness.clock,
+            script: .init(endsBySelf: .limitReached))
+        let session = Box<DelayedEndSession?>(nil)
+        let recorder = GatedRecorder(inner: inner) {
+            let delayed = DelayedEndSession($0)
+            session.update { $0 = delayed }
+            return delayed
+        }
+        let coordinator = makeCoordinator(harness, recorder)
+        let stops = coordinator.selfStops()
+        let fates = Listener(coordinator.endings(), outbox: harness.outbox)
+        let capture = try await coordinator.start(Press(.tap, at: harness.clock.now()))
+        let delayed = try #require(session.value)
+        await SuiteWait.until("the recorder settled before the press") {
+            delayed.settled.value?.ending == .limitReached
+        }
+        recorder.gate(capture)
+        defer { recorder.open() }
+        harness.clock.advance(by: 5)
+        let press = Task { await coordinator.press(Press(.tap, at: harness.clock.now())) }
+        await SuiteWait.until("conversion held") { recorder.inFlight(capture) == 1 }
+        let stopped = await SuiteWait.value("self-stop report from the press") {
+            var iterator = stops.makeAsyncIterator()
+            return await iterator.next()
+        }
+        #expect(stopped == .some(.some(.init(captureID: capture, ending: .limitReached))))
+        #expect(fates.captures.isEmpty)
+        recorder.release(capture)
+        #expect(await press.value == .stopped(.sent(capture)))
+        await SuiteWait.until("self-stop fate") { fates.captures == [capture] }
+        #expect(fates.reports.value.first?.report.outcome == .sent(capture))
+        #expect(recorder.conversions(capture) == 1)
+    }
+
+    @Test func aSelfStopIsReportedWhileConversionIsStillHeld() async throws {
+        let harness = LinkHarness()
+        let inner = ScriptedRecorder(
+            locations: harness.locations, layer: PosixFileLayer(), clock: harness.clock,
+            script: .init(endsBySelf: .inputLost))
+        let recorder = GatedRecorder(inner: inner)
+        recorder.holdEvery()
+        let coordinator = makeCoordinator(harness, recorder)
+        let stops = coordinator.selfStops()
+        let fates = Listener(coordinator.endings(), outbox: harness.outbox)
+        let capture = try await coordinator.start()
+        defer { recorder.release(capture) }
+        await SuiteWait.until("conversion held") { recorder.inFlight(capture) == 1 }
+        let stopped = await SuiteWait.value("stop report") {
+            var iterator = stops.makeAsyncIterator()
+            return await iterator.next()
+        }
+        #expect(stopped??.captureID == capture)
+        #expect(stopped??.ending == .inputLost)
+        #expect(fates.reports.value.isEmpty)
+        recorder.release(capture)
+        await SuiteWait.until("fate report") { fates.captures == [capture] }
+        #expect(fates.reports.value.first?.report.outcome == .sent(capture))
+    }
+
     @Test func aRecordingKeptAfterItEndedByItselfIsReportedAsKept() async throws {
         let harness = LinkHarness()
         let recorder = ScriptedRecorder(
