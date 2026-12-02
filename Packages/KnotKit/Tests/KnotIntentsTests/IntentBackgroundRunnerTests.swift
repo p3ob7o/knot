@@ -1,6 +1,7 @@
 import AppIntents
 import Foundation
 import KnotCore
+import Synchronization
 import Testing
 
 @testable import KnotIntents
@@ -26,6 +27,30 @@ import Testing
             try await operation()
         }
         #expect(progress.completedUnitCount == 100)
+    }
+
+    @Test func aGrantThatReturnsEarlyCancelsAndJoinsTheWork() async {
+        let (entered, entry) = AsyncStream<Void>.makeStream()
+        let (waiting, hold) = AsyncStream<Void>.makeStream()
+        defer { hold.finish() }
+        let exited = Mutex(false)
+        let work = BackgroundWork { _ throws(KnotError) in
+            defer { exited.withLock { $0 = true } }
+            entry.yield(())
+            var stream = waiting.makeAsyncIterator()
+            _ = await stream.next()
+            #expect(Task.isCancelled)
+            throw KnotError.cancelled
+        }
+
+        await #expect(throws: KnotError.cancelled) {
+            try await IntentBackgroundRunner<TestIntent>.run(work, progress: Progress()) { operation, _ in
+                Task { try? await operation() }
+                var stream = entered.makeAsyncIterator()
+                _ = await stream.next()
+            }
+        }
+        #expect(exited.withLock { $0 })
     }
 
     @Test(arguments: [

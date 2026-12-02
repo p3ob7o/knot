@@ -72,7 +72,7 @@
                 let environment = try intentEnvironment()
                 await environment.surfaces.open(.capture)
                 _ = try await IntentFailure.ports { () async throws(KnotError) in
-                    try await knot.recordingPresses.press(.start, in: environment)
+                    try await pressRecording(.start, in: environment)
                 }
             #endif
             return .result()
@@ -105,7 +105,7 @@
         public func perform() async throws -> some ReturnsValue<Never> {
             let environment = try intentEnvironment()
             let outcome = try await IntentFailure.ports { () async throws(KnotError) in
-                try await knot.recordingPresses.press(.stop, in: environment)
+                try await pressRecording(.stop, in: environment)
             }
             #if os(iOS)
                 await drainAfterStop(outcome, in: environment, runner: runner)
@@ -135,54 +135,87 @@
                 UIApplication.shared.applicationState == .active
             }
             var runner: (any BackgroundRunner)?
+            var waitForActivationCheck: @Sendable () async throws -> Void = {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+
+            func isActive(in environment: AppEnvironment) async -> Bool {
+                await isApplicationActive() && environment.lifecycle.isInForeground
+            }
+
+            func waitUntilActive(in environment: AppEnvironment) async throws {
+                // Check both sources for up to five seconds. The lifecycle port can initially
+                // report foreground even while UIKit is inactive on a locked launch.
+                for _ in 0..<100 {
+                    try Task.checkCancellation()
+                    if await isActive(in: environment) { return }
+                    try await waitForActivationCheck()
+                }
+                try Task.checkCancellation()
+                guard await isActive(in: environment) else {
+                    throw IntentFailure(.knot(KnotError.appNotInForeground))
+                }
+            }
         }
 
         extension KnotEnvironmentReading where Self: LongRunningIntent & CancellableIntent {
             fileprivate func performRecordingPress(
-                _ direction: RecordingIntentPresses.Direction, services: RecordingIntentServices
+                _ action: PressAction, services: RecordingIntentServices
             ) async throws {
                 let environment = try intentEnvironment()
-                let presses = knot.recordingPresses
-                let outcome: RecordingPressOutcome
-                do {
-                    outcome = try await presses.press(direction, in: environment) {
-                        environment.recordingActivity.isEnabled && services.hasMicrophonePermission()
+                let active = await services.isActive(in: environment)
+                let canStartInBackground = environment.recordingActivity.isEnabled && services.hasMicrophonePermission()
+                if active || canStartInBackground {
+                    do {
+                        let outcome = try await pressRecording(action, in: environment)
+                        await drainAfterStop(outcome, in: environment, runner: services.runner)
+                        return
+                    } catch
+                        where error.code == KnotError.appNotInForeground.code
+                        || error.code == KnotError.microphonePermissionRefused.code
+                    {
+                        // A background attempt can lose its activity or permission before start.
+                    } catch {
+                        throw IntentFailure(.knot(error))
                     }
-                } catch
-                    where error.code == KnotError.appNotInForeground.code
-                    || error.code == KnotError.microphonePermissionRefused.code
-                {
+                } else if action == .toggle {
+                    let outcome = try await IntentFailure.ports { () async throws(KnotError) in
+                        try await pressRecording(.stop, in: environment)
+                    }
+                    if case .stopped = outcome {
+                        await drainAfterStop(outcome, in: environment, runner: services.runner)
+                        return
+                    }
+                }
+
+                if !(await services.isActive(in: environment)) {
                     if let confirm = services.confirmForeground {
                         try await confirm()
                     } else {
                         try await continueInForeground("Open Knot to record.", alwaysConfirm: true)
                     }
-                    guard await services.isApplicationActive(), environment.lifecycle.isInForeground else {
-                        throw IntentFailure(.knot(KnotError.appNotInForeground))
-                    }
-                    if !services.hasMicrophonePermission() {
-                        guard await services.requestMicrophonePermission() else {
-                            throw IntentFailure(.knot(KnotError.microphonePermissionRefused))
-                        }
-                    }
-                    try Task.checkCancellation()
-                    guard await services.isApplicationActive() else {
-                        throw IntentFailure(.knot(KnotError.appNotInForeground))
-                    }
-                    // Recheck activation and the recorder snapshot after confirmation.
-                    outcome = try await IntentFailure.ports { () async throws(KnotError) in
-                        try await presses.press(.start, in: environment) { environment.lifecycle.isInForeground }
-                    }
-                } catch {
-                    throw IntentFailure(.knot(error))
+                    try await services.waitUntilActive(in: environment)
                 }
-                await drainAfterStop(outcome, in: environment, runner: services.runner)
+                if !services.hasMicrophonePermission() {
+                    guard await services.requestMicrophonePermission() else {
+                        throw IntentFailure(.knot(KnotError.microphonePermissionRefused))
+                    }
+                    // A permission sheet can temporarily deactivate the app.
+                    try await services.waitUntilActive(in: environment)
+                }
+                try Task.checkCancellation()
+                guard await services.isActive(in: environment) else {
+                    throw IntentFailure(.knot(KnotError.appNotInForeground))
+                }
+                _ = try await IntentFailure.ports { () async throws(KnotError) in
+                    try await pressRecording(.start, in: environment)
+                }
             }
 
             fileprivate func drainAfterStop(
                 _ outcome: RecordingPressOutcome, in environment: AppEnvironment, runner: (any BackgroundRunner)?
             ) async {
-                guard case .stopped = outcome else { return }
+                guard case .stopped(let capture) = outcome, capture.outcome == .stored else { return }
                 _ = await environment.queue.drain(using: runner ?? IntentBackgroundRunner(intent: self)) { _ in }
             }
         }

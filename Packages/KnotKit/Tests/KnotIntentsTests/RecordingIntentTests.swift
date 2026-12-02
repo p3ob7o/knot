@@ -11,35 +11,29 @@ import Testing
 @Suite struct RecordingIntentTests {
     @Test("repeating-start-or-stop-recording-changes-nothing", .tags(.named))
     func repeatingStartAndStop() async throws {
-        let rig = RecordingIntentRig()
+        let rig = RecordingIntentRig(exposeRecordingState: false)
         defer { rig.preview.remove() }
 
         try await rig.stop()
-        #expect(await rig.engine.requests.isEmpty)
+        #expect(await rig.engine.actions == [.stop])
         try await rig.start()
         let id = try #require(rig.state.read().captureID)
         try await rig.start()
         #expect(rig.state.read().captureID == id)
-        #expect(await rig.engine.requests.count == 1)
+        #expect(await rig.engine.actions == [.stop, .start, .start])
         #if os(macOS)
             #expect(rig.router.destinations == [.capture, .capture])
         #endif
 
+        await rig.waitForDurableAudio()
+        rig.clock.advance(by: 2)
         try await rig.stop()
         #expect(rig.state.read().phase == .idle)
         try await rig.stop()
-        #expect(await rig.engine.requests.count == 2)
+        #expect(await rig.engine.actions == [.stop, .start, .start, .stop, .stop])
         #if os(iOS)
             #expect(rig.queue.drains.withLock { $0 } == ["test grant"])
         #endif
-    }
-
-    @Test func aStartDuringRecorderStartupIsIgnored() async throws {
-        let rig = RecordingIntentRig()
-        defer { rig.preview.remove() }
-        rig.state.write(RecordingStateSnapshot(phase: .starting, ownerPID: ProcessInfo.processInfo.processIdentifier))
-        try await rig.start()
-        #expect(await rig.engine.requests.isEmpty)
     }
 
     @Test func openIntentsRouteToTheirDestination() async throws {
@@ -60,41 +54,81 @@ import Testing
                 RecordingStateSnapshot(phase: .recording, captureID: CaptureID(uuid: UUID()), ownerPID: -1))
             try await rig.toggle(value: shown)
             #expect(rig.state.read().phase == .recording)
+            await rig.waitForDurableAudio()
+            rig.clock.advance(by: 2)
             try await rig.toggle(value: shown)
             #expect(rig.state.read().phase == .idle)
+            #expect(await rig.engine.actions == [.toggle, .toggle])
             #expect(await rig.engine.requests.map(\.placement) == [.window, .window])
             #expect(rig.queue.drains.withLock { $0 } == ["test grant"])
         }
 
         @Test(arguments: [true, false])
-        func activitiesOffRequireAnActiveApp(_ becomesActive: Bool) async throws {
+        func activitiesOffWaitForActivationAfterConfirmation(_ becomesActive: Bool) async throws {
             let rig = RecordingIntentRig(activitiesEnabled: false)
             defer { rig.preview.remove() }
             let confirmations = Mutex(0)
+            let checks = Mutex(0)
+            let active = Mutex(false)
             let lifecycle = rig.lifecycle
+            let engine = rig.engine
             let toggle = ToggleRecordingIntent(
                 manager: rig.preview.manager,
                 services: RecordingIntentServices(
                     hasMicrophonePermission: { true },
                     confirmForeground: {
                         confirmations.withLock { $0 += 1 }
+                        // A lifecycle foreground signal alone does not mean UIKit is active.
                         lifecycle.send(.cameForward)
-                    }, isApplicationActive: { becomesActive }, runner: rig.runner))
+                    }, isApplicationActive: { active.withLock { $0 } }, runner: rig.runner,
+                    waitForActivationCheck: {
+                        #expect(await engine.actions == [.stop])
+                        let check = checks.withLock {
+                            $0 += 1
+                            return $0
+                        }
+                        if check == 2 && becomesActive { active.withLock { $0 = true } }
+                    }))
             toggle.value = false
             if becomesActive {
                 try await performWithoutDonation(toggle)
                 #expect(rig.state.read().phase == .recording)
-                // A stop with Activities disabled needs no foreground handoff.
-                rig.lifecycle.send(.wentToBackground)
+                #expect(checks.withLock { $0 } == 2)
+                await rig.waitForDurableAudio()
+                rig.clock.advance(by: 2)
+                lifecycle.send(.wentToBackground)
+                active.withLock { $0 = false }
                 try await performWithoutDonation(toggle)
+                #expect(await engine.actions == [.stop, .start, .stop])
+                #expect(rig.queue.drains.withLock { $0 } == ["test grant"])
             } else {
                 await #expect(throws: IntentFailure(.knot(KnotError.appNotInForeground))) {
                     try await performWithoutDonation(toggle)
                 }
-                #expect(await rig.engine.requests.isEmpty)
+                #expect(await engine.actions == [.stop])
+                #expect(checks.withLock { $0 } == 100)
             }
             #expect(rig.state.read().phase == .idle)
             #expect(confirmations.withLock { $0 } == 1)
+        }
+
+        @Test func anActiveAppNeedsNoConfirmationAndAnAccidentalStopSkipsDrain() async throws {
+            let rig = RecordingIntentRig(activitiesEnabled: false)
+            defer { rig.preview.remove() }
+            rig.lifecycle.send(.cameForward)
+            let toggle = ToggleRecordingIntent(
+                manager: rig.preview.manager,
+                services: RecordingIntentServices(
+                    hasMicrophonePermission: { true },
+                    confirmForeground: { Issue.record("The app was already active") },
+                    isApplicationActive: { true }, runner: rig.runner))
+            toggle.value = false
+            try await performWithoutDonation(toggle)
+            #expect(rig.state.read().phase == .recording)
+            try await performWithoutDonation(toggle)
+            #expect(await rig.engine.actions == [.toggle, .toggle])
+            #expect(await rig.engine.lastStoppedOutcome == .discardedEmpty)
+            #expect(rig.queue.drains.withLock { $0 }.isEmpty)
         }
 
         @Test(arguments: [true, false])
@@ -123,7 +157,7 @@ import Testing
                 await #expect(throws: IntentFailure(.knot(KnotError.microphonePermissionRefused))) {
                     try await performWithoutDonation(toggle)
                 }
-                #expect(await rig.engine.requests.isEmpty)
+                #expect(await rig.engine.actions == [.stop])
                 #expect(rig.state.read().phase == .idle)
             }
             #expect(requests.withLock { $0 } == 1)
@@ -163,18 +197,23 @@ import Testing
 
 private struct RecordingIntentRig {
     let preview = IntentRig()
-    let state = InMemoryRecordingStateStore()
+    let state: any RecordingStateStore
+    let clock = FakeClock()
     let router = RecordingSurfaceRouter()
     let lifecycle = FakeLifecycle(inForeground: false)
     let queue = WitnessQueue()
     let runner = TestGrant()
     let engine: RecordingEngine
+    let states: AsyncStream<CaptureState>
 
-    init(activitiesEnabled: Bool = true) {
+    init(activitiesEnabled: Bool = true, exposeRecordingState: Bool = true) {
         var environment = preview.environment
-        engine = RecordingEngine(inner: environment.engine, state: state)
+        state = environment.recordingState
+        states = environment.engine.states()
+        engine = RecordingEngine(inner: environment.engine)
         environment.engine = engine
-        environment.recordingState = state
+        environment.clock = clock
+        if !exposeRecordingState { environment.recordingState = UnavailableRecordingStateStore() }
         environment.surfaces = router
         environment.lifecycle = lifecycle
         environment.queue = queue
@@ -182,6 +221,16 @@ private struct RecordingIntentRig {
         activity.setEnabled(activitiesEnabled)
         environment.recordingActivity = activity
         KnotIntentEnvironment.register(environment, in: preview.manager)
+    }
+
+    func waitForDurableAudio() async {
+        let states = self.states
+        let captureID = state.read().captureID
+        let durable = await SuiteWait.value("the recording's first durable audio") {
+            for await state in states where state.captureID == captureID && state.durableRevision > 0 { return true }
+            return false
+        }
+        #expect(durable == true)
     }
 
     func start() async throws {
@@ -212,39 +261,31 @@ private struct RecordingIntentRig {
     #endif
 }
 
-// Preview's scripted recorder has no snapshot store. Mirror the outcomes of its real engine
-// the way the live recorder publishes them, with no delay or hardware input.
+// Observes directional presses while leaving decisions to the real preview engine.
 private actor RecordingEngine: CaptureEngine {
     let inner: any CaptureEngine
-    let state: InMemoryRecordingStateStore
     private(set) var requests: [CaptureRequest] = []
+    private(set) var actions: [PressAction] = []
+    private(set) var lastStoppedOutcome: CaptureOutcome?
     private var refusal: KnotError?
 
-    init(inner: any CaptureEngine, state: InMemoryRecordingStateStore) {
+    init(inner: any CaptureEngine) {
         self.inner = inner
-        self.state = state
     }
 
     func refuseNextPress(with error: KnotError) { refusal = error }
 
-    func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
         requests.append(request)
+        actions.append(action)
         if let refusal {
             self.refusal = nil
             throw refusal
         }
-        let outcome = try await inner.press(press, recording: request)
-        switch outcome {
-        case .started(let capture):
-            state.write(
-                RecordingStateSnapshot(
-                    phase: .recording, captureID: capture.captureID, startedAt: press.at, heartbeat: press.at,
-                    ownerPID: ProcessInfo.processInfo.processIdentifier))
-        case .stopped:
-            state.write(.idle)
-        case .ignored:
-            break
-        }
+        let outcome = try await inner.press(press, recording: request, action: action)
+        if case .stopped(let capture) = outcome { lastStoppedOutcome = capture.outcome }
         return outcome
     }
 

@@ -26,12 +26,13 @@
             progress.completedUnitCount = 0
             progress.localizedDescription = String(localized: "Processing recording", bundle: .module)
             let grantState = Mutex(GrantState())
+            let grantResult: Result<Void, any Error>
             do {
                 try await withTaskCancellationHandler {
                     try await grant(
                         {
                             let task = grantState.withLock { state -> Task<Void, any Error>? in
-                                guard state.cancellation == nil else { return nil }
+                                guard !state.closed, state.cancellation == nil, state.task == nil else { return nil }
                                 let task = Task {
                                     guard !Task.isCancelled else { throw KnotError.cancelled }
                                     try await work.body { update in
@@ -72,22 +73,34 @@
                     let task = grantState.withLock { state in state.recordCancellation(.cancelled) }
                     task?.cancel()
                 }
+                grantResult = .success(())
             } catch {
-                // A failed grant can return without awaiting its operation.
-                if let task = grantState.withLock({ $0.task }) {
-                    task.cancel()
-                    _ = await task.result
-                }
-                if let cancellation = grantState.withLock({ $0.cancellation }) { throw cancellation }
-                if let failure = error as? KnotError { throw failure }
-                if error is CancellationError { throw KnotError.cancelled }
+                grantResult = .failure(error)
+            }
+
+            // Close registration before joining so a delayed operation cannot escape the grant.
+            let task = grantState.withLock { state in
+                state.closed = true
+                return state.task
+            }
+            task?.cancel()
+            let workResult = await task?.result
+            if let cancellation = grantState.withLock({ $0.cancellation }) { throw cancellation }
+            do {
+                try grantResult.get()
+                try workResult?.get()
+            } catch let failure as KnotError {
+                throw failure
+            } catch is CancellationError {
+                throw KnotError.cancelled
+            } catch {
                 throw KnotError.noBackgroundTime
             }
-            if let cancellation = grantState.withLock({ $0.cancellation }) { throw cancellation }
             progress.completedUnitCount = 100
         }
 
         private struct GrantState {
+            var closed = false
             var task: Task<Void, any Error>?
             var cancellation: KnotError?
 
