@@ -1,5 +1,10 @@
 import Foundation
 
+/// What a press of a recording control asks the engine to do.
+public enum PressAction: String, Hashable, Sendable, Codable, CaseIterable {
+    case toggle, start, stop
+}
+
 /// Begins, updates and ends captures of each kind, and says where each stands
 /// (docs/architecture.md §5 and §6). One real implementation, in KnotCapture; no fake.
 ///
@@ -81,14 +86,26 @@ public protocol CaptureEngine: Sendable {
     /// `couldNotStart` only when it could not call `press`. The Watch, which has no engine,
     /// applies the rule in its coordinator, through the same mapping.
     func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome
+
+    /// A directional press is decided against the same in-process state as a toggle.
+    /// A start is ignored while a recording is starting, live or stopping. A stop is
+    /// ignored unless a recording is ready to stop. Ignored presses give no cue.
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
 }
 
 extension CaptureEngine {
     /// Unavailable until the engine implements it: a stream that ends at once.
     public func live(_ capture: CaptureID) -> AsyncStream<LiveCaptureEvent> { AsyncStream { $0.finish() } }
 
-    /// Unavailable until the engine implements it: every press throws `port_unavailable`.
     public func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
+        try await self.press(press, recording: request, action: .toggle)
+    }
+
+    /// Unavailable until the engine implements directional presses.
+    public func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
         -> RecordingPressOutcome
     {
         throw KnotError.portUnavailable
@@ -103,7 +120,7 @@ public enum RecordingPressOutcome: Hashable, Sendable {
     /// The press stopped the recording: kept, or discarded as an accidental press. The state's
     /// outcome says which.
     case stopped(CaptureState)
-    /// The press did nothing: the recording was starting or stopping, or a release ended no hold.
+    /// The press did nothing because the recording state or press kind did not allow the action.
     case ignored
 }
 

@@ -61,14 +61,17 @@
         /// The injected audio: the bytes a working file holds, such as a fixture's.
         private let audio: Data?
         private let cues: any CueEmitter
+        private let recordingState: (any RecordingStateStore)?
         private let state: Mutex<State>
 
         /// - Parameter audio: the bytes of the injected audio, which the working file holds. Left
         ///   out, the recorder writes synthetic 16-bit samples, two bytes a frame.
         /// - Parameter cues: plays the cues the recorder gives; left out, none plays.
+        /// - Parameter recordingState: receives the live and idle snapshots in previews.
         public init(
             locations: StoreLocations, layer: any FileLayer, clock: any WallClock, audio: Data? = nil,
-            script: Script = Script(), cues: any CueEmitter = UnavailableCueEmitter()
+            script: Script = Script(), cues: any CueEmitter = UnavailableCueEmitter(),
+            recordingState: (any RecordingStateStore)? = nil
         ) {
             self.locations = locations
             self.layer = layer
@@ -76,6 +79,7 @@
             self.clock = clock
             self.audio = audio
             self.cues = cues
+            self.recordingState = recordingState
             self.state = Mutex(State(script: script))
         }
 
@@ -172,8 +176,23 @@
                     case .stopped, .discarded, .recovered: break
                     case .limitReached, .interrupted, .inputLost, .diskFull, .writeFailed: cues.emit(.stoppedEarly)
                     }
+                },
+                didFinish: {
+                    self.state.withLock { _ in
+                        guard let recordingState = self.recordingState else { return }
+                        let snapshot = recordingState.read()
+                        if snapshot.captureID == request.captureID, snapshot.ownerLaunch == request.launchID {
+                            recordingState.write(.idle)
+                        }
+                    }
                 })
-            state.withLock { $0.sessions[request.captureID] = (request.launchID, session) }
+            state.withLock {
+                $0.sessions[request.captureID] = (request.launchID, session)
+                recordingState?.write(
+                    RecordingStateSnapshot(
+                        phase: .recording, captureID: request.captureID, startedAt: manifest.startedAt,
+                        heartbeat: manifest.startedAt, ownerLaunch: request.launchID))
+            }
             session.begin()
             return session
         }
@@ -303,13 +322,15 @@
         /// Whether the working file's length can be read back, once it is written.
         private let readBack: @Sendable () -> Bool
         private let ended: @Sendable (RecordedAudio) -> Void
+        private let didFinish: @Sendable () -> Void
         private let state = Mutex(State())
         private let feeder = Mutex<Task<Void, Never>?>(nil)
 
         init(
             captureID: CaptureID, script: ScriptedRecorder.Script, workingFile: URL, limit: Int64,
             write: @escaping @Sendable (Int64) -> Void, remove: @escaping @Sendable () -> Void,
-            readBack: @escaping @Sendable () -> Bool, ended: @escaping @Sendable (RecordedAudio) -> Void
+            readBack: @escaping @Sendable () -> Bool, ended: @escaping @Sendable (RecordedAudio) -> Void,
+            didFinish: @escaping @Sendable () -> Void
         ) {
             self.captureID = captureID
             self.script = script
@@ -319,6 +340,7 @@
             self.remove = remove
             self.readBack = readBack
             self.ended = ended
+            self.didFinish = didFinish
             (events, eventSink) = AsyncStream.makeStream(of: RecordingEvent.self)
             // A slow consumer loses the oldest audio; the file never waits.
             (liveAudio, audioSink) = AsyncStream.makeStream(of: AudioChunk.self, bufferingPolicy: .bufferingNewest(8))
@@ -388,6 +410,7 @@
                 }
                 ended(result)
             }
+            didFinish()
             let waiters = state.withLock { state in
                 state.settled = true
                 defer { state.waiters = [] }

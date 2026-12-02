@@ -87,6 +87,19 @@ public struct UnavailableAssetFetcher: AssetFetcher {
     { throw KnotError.portUnavailable.with(.init(assetID: asset.id)) }
 }
 
+/// A Watch recording control that is not available in this environment.
+public struct UnavailableWatchRecordingControl: WatchRecordingControl {
+    public init() {}
+
+    public func startRecording() async throws(KnotError) -> RecordingPressOutcome {
+        throw KnotError.portUnavailable
+    }
+
+    public func stopRecording() async throws(KnotError) -> RecordingPressOutcome {
+        throw KnotError.portUnavailable
+    }
+}
+
 /// A `RecordingStateStore` that is not there: nothing records, and a write is lost.
 public struct UnavailableRecordingStateStore: RecordingStateStore {
     public init() {}

@@ -27,6 +27,8 @@ public struct AppEnvironment: Sendable {
     public var sync: any SyncEngine = UnavailableSyncEngine()
     /// The Watch's link to its iPhone. Only the Watch has one.
     public var watchLink: any WatchLink = UnavailableWatchLink()
+    /// The recording control for intents in the Watch app.
+    public var watchRecording: any WatchRecordingControl = UnavailableWatchRecordingControl()
     public var player: any AudioPlayer = UnavailableAudioPlayer()
     public var fetcher: any AssetFetcher = UnavailableAssetFetcher()
     public var recordingState: any RecordingStateStore = UnavailableRecordingStateStore()

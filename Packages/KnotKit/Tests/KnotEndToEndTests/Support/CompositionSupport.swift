@@ -61,11 +61,9 @@ final class LiveFolder: Sendable {
             environment: [:])
     }
 
-    /// Removes the folder and the test's launch state. The launch state is kept in memory, and
-    /// the store's settings are only read, so no test writes to the account's Preferences folder;
-    /// a preference file named after the test's suite, if one is there, is removed too. Each test
-    /// calls it in a `defer`, so it runs after a failed expectation or a thrown error too.
+    /// Removes the folder and the test's named preferences.
     func remove() {
+        UserDefaults().removePersistentDomain(forName: launchStateSuite)
         try? FileManager.default.removeItem(at: container)
         MemoryLaunchState.remove(prefix: settingsSuite)
         #if os(macOS)

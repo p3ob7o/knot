@@ -31,10 +31,14 @@
             let layer = PosixFileLayer()
             let notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: deviceID, inbox: locations.inbox)
             let assets = FileAssetStore(locations: locations, layer: layer)
-            let recorder = ScriptedRecorder(locations: locations, layer: layer, clock: clock)
+            let recordingState = InMemoryRecordingStateStore()
+            let recorder = ScriptedRecorder(
+                locations: locations, layer: layer, clock: clock, recordingState: recordingState)
             let transcriber = ScriptedTranscriber()
             transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
             let cleaner = ScriptedCleaner()
+            let watchRecording = FakeWatchRecordingControl(clock: clock, ids: ids, recordingState: recordingState)
+            var environment: AppEnvironment
             #if os(iOS) || os(macOS)
                 let launchID: LaunchID = ids.make()
                 let queue = StandardProcessingQueue(
@@ -45,16 +49,20 @@
                     locations: locations, layer: layer)
                 let engine = StandardCaptureEngine(
                     notes: notes, assets: assets, recorder: recorder, queue: queue, clock: clock, ids: ids,
-                    deviceID: deviceID, launchID: launchID, locations: locations, layer: layer, ingest: ingest)
-                return AppEnvironment(
+                    deviceID: deviceID, launchID: launchID, locations: locations, layer: layer, ingest: ingest,
+                    recordingState: recordingState)
+                environment = AppEnvironment(
                     notes: notes, assets: assets, recorder: recorder, transcriber: transcriber, cleaner: cleaner,
                     clock: clock, ids: ids, engine: engine, queue: queue)
             #else
                 // The Watch composes no engine (docs/architecture.md §3).
-                return AppEnvironment(
+                environment = AppEnvironment(
                     notes: notes, assets: assets, recorder: recorder, transcriber: transcriber, cleaner: cleaner,
                     clock: clock, ids: ids, engine: UnavailableCaptureEngine(), queue: UnavailableProcessingQueue())
             #endif
+            environment.recordingState = recordingState
+            environment.watchRecording = watchRecording
+            return environment
         }
     }
 #endif
