@@ -157,6 +157,7 @@ final class RecordScreenModel: WatchRecordingControl {
     @ObservationIgnored private var awaitingFate: Set<CaptureID> = []
     @ObservationIgnored private var finalBeforeNotice: [CaptureID: WatchCoordinator.RecordingEndedByItself] = [:]
     @ObservationIgnored private var startedBy: Press?
+    @ObservationIgnored private var liveStatusTask: Task<Void, Never>?
 
     #if DEBUG
         private(set) var compositionText: String?
@@ -191,6 +192,8 @@ final class RecordScreenModel: WatchRecordingControl {
             }
         }
     }
+
+    deinit { liveStatusTask?.cancel() }
 
     var controlDisabled: Bool { phase == .starting || phase == .stopping }
 
@@ -243,6 +246,7 @@ final class RecordScreenModel: WatchRecordingControl {
         if case .recording(let capture) = phase {
             guard action != .start else { return .ignored }
             phase = .stopping
+            liveStatusTask?.cancel()
             status = .ready
             startedAt = nil
             let outcome: WatchCoordinator.PressOutcome
@@ -271,16 +275,13 @@ final class RecordScreenModel: WatchRecordingControl {
                 stoppedWhileStarting.removeAll()
                 refreshReport()
             }
-            let recordingState = composition.environment.recordingState
-            let startedAt = recordingState.read().startedAt
-            let willContinue = await composition.forecast(startedAt ?? press.at)
             if stoppedWhileStarting.contains(capture) {
                 phase = .idle
                 return .ignored
             }
             // The live recorder can return a session that already began to end, without
             // issuing a live cue. Leave the screen quiet until its self-stop arrives.
-            let snapshot = recordingState.read()
+            let snapshot = composition.environment.recordingState.read()
             if composition.recordingStateSuite != nil,
                 snapshot.phase != .recording || snapshot.captureID != capture
             {
@@ -289,8 +290,13 @@ final class RecordScreenModel: WatchRecordingControl {
             }
             phase = .recording(capture)
             startedBy = press
-            self.startedAt = startedAt ?? .now
-            continuesNote = willContinue
+            startedAt = snapshot.startedAt ?? press.at
+            continuesNote = false
+            liveStatusTask = Task { [weak self] in
+                while await self?.refreshLiveStatus(for: capture) == true {
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                }
+            }
             levels = []
             if case .stoppedEarly(let reason, let fate?) = status {
                 status = .recordingAfterEarlyStop(reason, fate)
@@ -307,6 +313,18 @@ final class RecordScreenModel: WatchRecordingControl {
             phase = .idle
             return .ignored
         }
+    }
+
+    /// Refresh while the same capture is live. Late phone context applies to the time
+    /// the recording started, even if the current time has moved outside the append window.
+    @discardableResult
+    func refreshLiveStatus(for capture: CaptureID) async -> Bool {
+        guard !Task.isCancelled, phase == .recording(capture), let startedAt else { return false }
+        refreshStorage()
+        let forecast = await composition.forecast(startedAt)
+        guard !Task.isCancelled, phase == .recording(capture) else { return false }
+        continuesNote = forecast
+        return true
     }
 
     private func didStop(
@@ -365,6 +383,7 @@ final class RecordScreenModel: WatchRecordingControl {
         case .starting:
             stoppedWhileStarting.insert(stop.captureID)
         case .recording(let capture) where capture == stop.captureID:
+            liveStatusTask?.cancel()
             phase = .idle
             startedAt = nil
         default:
