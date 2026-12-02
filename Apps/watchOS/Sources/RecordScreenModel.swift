@@ -157,6 +157,7 @@ final class RecordScreenModel: WatchRecordingControl {
     @ObservationIgnored private var awaitingFate: Set<CaptureID> = []
     @ObservationIgnored private var finalBeforeNotice: [CaptureID: WatchCoordinator.RecordingEndedByItself] = [:]
     @ObservationIgnored private var startedBy: Press?
+    @ObservationIgnored private let liveStatusTick: @MainActor @Sendable () async throws -> Void
     @ObservationIgnored private var liveStatusTask: Task<Void, Never>?
 
     #if DEBUG
@@ -165,9 +166,15 @@ final class RecordScreenModel: WatchRecordingControl {
         var intentCheckPassed = false
     #endif
 
-    init(composition: WatchComposition, announcer: any Announcer = VoiceOverAnnouncer()) {
+    init(
+        composition: WatchComposition, announcer: any Announcer = VoiceOverAnnouncer(),
+        liveStatusTick: @escaping @MainActor @Sendable () async throws -> Void = {
+            try await Task.sleep(for: .seconds(2))
+        }
+    ) {
         self.composition = composition
         self.announcer = announcer
+        self.liveStatusTick = liveStatusTick
         publisher = composition.recordingStateSuite.flatMap(WatchLauncherPublisher.init)
         refreshStorage()
         refreshReport()
@@ -292,9 +299,9 @@ final class RecordScreenModel: WatchRecordingControl {
             startedBy = press
             startedAt = snapshot.startedAt ?? press.at
             continuesNote = false
-            liveStatusTask = Task { [weak self] in
+            liveStatusTask = Task { [weak self, liveStatusTick] in
                 while await self?.refreshLiveStatus(for: capture) == true {
-                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    do { try await liveStatusTick() } catch { return }
                 }
             }
             levels = []
@@ -317,8 +324,7 @@ final class RecordScreenModel: WatchRecordingControl {
 
     /// Refresh while the same capture is live. Late phone context applies to the time
     /// the recording started, even if the current time has moved outside the append window.
-    @discardableResult
-    func refreshLiveStatus(for capture: CaptureID) async -> Bool {
+    private func refreshLiveStatus(for capture: CaptureID) async -> Bool {
         guard !Task.isCancelled, phase == .recording(capture), let startedAt else { return false }
         refreshStorage()
         let forecast = await composition.forecast(startedAt)
