@@ -245,6 +245,50 @@ struct LifecycleEventTests {
         #expect(grants.value == 1)
     }
 
+    @Test func foregroundStopKeepsItsBackgroundHandoffThroughInboxIngest() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let transcriber = ScriptedTranscriber()
+        transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
+        let held = HookHold()
+        defer { held.release() }
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.recorder = ScriptedRecorder(
+            locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock())
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        seams.storeHooks = StoreHooks(statements: { sql in
+            if sql.hasPrefix("INSERT INTO job ("), !held.isReached { held.hold() }
+        })
+        let composition = folder.compose(seams: seams)
+        let engine = composition.environment.engine
+        let states = engine.states()
+
+        // Start before store open so this recording takes the Inbox path even after launch.
+        let recording = try await engine.begin(CaptureRequest(kind: .voice, surface: .app))
+        #expect(recording.path == .inbox(KnotError.storeNotOpen.code))
+        try #require(await recordingHasFrames(recording.captureID, states: states))
+        _ = try #require(await launch(composition))
+        let stopped = try await engine.end(recording.captureID)
+        #expect(stopped.outcome == .stored)
+        #expect(stopped.path == recording.path)
+        try #require(await SuiteWait.until("Inbox ingest to reach job creation") { held.isReached })
+        let segment = SegmentID(recording.captureID)
+        #expect(try await composition.environment.notes.jobs(for: segment).isEmpty)
+
+        lifecycle.send(.wentToBackground)
+        try #require(await SuiteWait.until("background time starts while Inbox ingest is held") { grants.value == 1 })
+        #expect(transcriber.runCount == 0)
+        held.release()
+
+        let finished = await job(
+            JobID.transcribe(of: segment), of: segment, in: composition, "processing after Inbox ingest"
+        ) { $0.state == .done }
+        #expect(finished != nil)
+    }
+
     @Test func aColdBackgroundLaunchLeavesProcessingToTheExplicitDrain() async throws {
         let folder = LiveFolder()
         defer { folder.remove() }

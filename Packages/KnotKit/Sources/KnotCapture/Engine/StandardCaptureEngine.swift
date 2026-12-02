@@ -104,6 +104,8 @@ public actor StandardCaptureEngine: CaptureEngine {
         var activityContent: RecordingActivityContent?
         var activityHeartbeat: Task<Void, Never>?
         var activitySaving: Task<Void, Never>?
+        /// Held by the stop until it saves directly or hands the save to Inbox ingest.
+        var finishForegroundSave: (@Sendable () -> Void)?
     }
 
     private let notes: any NoteStore
@@ -566,12 +568,15 @@ public actor StandardCaptureEngine: CaptureEngine {
         defer { scheduleHousekeeping() }
         guard entries[capture] != nil else { throw KnotError.notFound.about(capture: capture) }
         let stops = markStopping(capture)
-        let saved =
-            stops && !intent && lifecycle?.isInForeground == true
-            ? foregroundSaves?.begin(SegmentID(capture)) : nil
+        if stops, !intent, lifecycle?.isInForeground == true {
+            entries[capture]?.finishForegroundSave = foregroundSaves?.begin(SegmentID(capture))
+        }
         defer {
-            saved?()
-            if stops { entries[capture]?.stopping = false }
+            if stops {
+                entries[capture]?.finishForegroundSave?()
+                entries[capture]?.finishForegroundSave = nil
+                entries[capture]?.stopping = false
+            }
         }
         let call = EngineCall()
         var firstWrite = false
@@ -877,12 +882,14 @@ public actor StandardCaptureEngine: CaptureEngine {
 
     private func startActivity(for id: CaptureID) async throws(KnotError) {
         guard let recordingActivity, let entry = entries[id], entry.surface == .intent else { return }
-        let publishedLiveState = recordingState?.read().captureID == id
         let continuesNote = await activityContinuesNote(entry)
         guard entries[id]?.stopping != true else { return }
         let snapshot = recordingState?.read()
-        // The input can go away while the placement prediction is waiting on the store.
-        if publishedLiveState, snapshot?.captureID != id { return }
+        // A start can return a session whose input already ended. It may also end while
+        // placement is being resolved. Check the recorder's state just before the request.
+        if let recordingState, !(recordingState is UnavailableRecordingStateStore) {
+            guard snapshot?.phase == .recording, snapshot?.captureID == id else { return }
+        }
         let startedAt = entry.liveSince ?? entry.startedAt
         let heartbeat = snapshot?.captureID == id ? snapshot?.heartbeat : nil
         let content = RecordingActivityContent(
@@ -1176,7 +1183,9 @@ public actor StandardCaptureEngine: CaptureEngine {
         entries[id]?.session = nil
         await reach(.afterRecordingEnded, id)
         log.capture(id, "recording_ended", .flag("store_path", false), .duration("length", duration))
-        runIngest(id)
+        let finishSave = entries[id]?.finishForegroundSave
+        entries[id]?.finishForegroundSave = nil
+        runIngest(id, completing: finishSave)
     }
 
     /// Keeps a stored recording's peaks and why it ended, together and under one deadline, before
@@ -1505,11 +1514,21 @@ public actor StandardCaptureEngine: CaptureEngine {
         }
     }
 
-    private func runIngest(_ id: CaptureID) {
-        guard let ingest else { return }
+    private func runIngest(_ id: CaptureID, completing finishSave: (@Sendable () -> Void)? = nil) {
+        guard let ingest else {
+            finishSave?()
+            return
+        }
         // Every item, in the order the captures began, so that a capture that followed another
         // on the `Inbox/` path is placed after it.
-        Task.detached { _ = await ingest.ingestAll() }
+        Task.detached {
+            defer { finishSave?() }
+            if finishSave != nil {
+                _ = await ingest.ingestAllAfterCurrentRun(waitingEvent: "foreground_save_waits_for_ingest")
+            } else {
+                _ = await ingest.ingestAll()
+            }
+        }
     }
 
     // MARK: Helpers

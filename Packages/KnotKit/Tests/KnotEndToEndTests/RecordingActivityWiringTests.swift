@@ -21,7 +21,8 @@ import Testing
             locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock(), recordingState: state)
         var seams = LiveComposition.Seams.forTests
         seams.recorder = recorder
-        let composition = folder.compose(shell: ShellPorts(recordingActivity: activity), seams: seams)
+        let composition = folder.compose(
+            shell: ShellPorts(recordingActivity: activity, wrapRecordingState: { _ in state }), seams: seams)
         _ = await composition.runLaunchSequence()
 
         let environment = composition.environment
@@ -41,8 +42,8 @@ import Testing
         #expect(activity.events.first == .started(content, .recording))
         #expect(content.phase == .recording)
         #expect(content.continuesNote)
-        let staleDate = try #require(content.staleDate)
-        #expect(staleDate.timeIntervalSince(content.startedAt) >= RecordingStateSnapshot.freshness)
+        let heartbeat = try #require(state.read().heartbeat)
+        #expect(content.staleDate == heartbeat.addingTimeInterval(RecordingStateSnapshot.freshness))
         #expect(try await press(.start, in: environment) == .ignored)
 
         try #require(await recordingHasFrames(id, states: states))
@@ -76,6 +77,37 @@ import Testing
         #expect(dismissal == .seconds(selfEnded ? 15 : 4))
     }
 
+    @Test(arguments: [RecordingPhase.idle, .stopping])
+    func aSessionThatEndsBeforeStartReturnsNeverShowsRecording(phase: RecordingPhase) async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let state = InMemoryRecordingStateStore()
+        let activity = ObservedRecordingActivity(state: state)
+        let recorder = ScriptedRecorder(
+            locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock(), recordingState: state)
+        var seams = LiveComposition.Seams.forTests
+        seams.recorder = EndedDuringStartRecorder(inner: recorder, state: state, phase: phase)
+        let composition = folder.compose(
+            shell: ShellPorts(recordingActivity: activity, wrapRecordingState: { _ in state }), seams: seams)
+        _ = await composition.runLaunchSequence()
+
+        let environment = composition.environment
+        let states = environment.engine.states()
+        let result = try await press(.start, in: environment)
+        guard case .started(let recording) = result else {
+            Issue.record("The engine did not accept the already-ended session.")
+            return
+        }
+        let ended = await SuiteWait.value("the engine to settle the input loss") {
+            for await event in states where event.captureID == recording.captureID && event.outcome != .open {
+                return true
+            }
+            return false
+        }
+        #expect(ended == true)
+        #expect(activity.events.isEmpty)
+    }
+
     @Test func aFailedRecorderStartShowsItsErrorWithoutShowingRecording() async throws {
         let folder = LiveFolder()
         defer { folder.remove() }
@@ -86,7 +118,8 @@ import Testing
         recorder.failNextStarts(with: .noInputDevice)
         var seams = LiveComposition.Seams.forTests
         seams.recorder = recorder
-        let composition = folder.compose(shell: ShellPorts(recordingActivity: activity), seams: seams)
+        let composition = folder.compose(
+            shell: ShellPorts(recordingActivity: activity, wrapRecordingState: { _ in state }), seams: seams)
         _ = await composition.runLaunchSequence()
 
         let error = await #expect(throws: KnotError.self) { try await press(.start, in: composition.environment) }
@@ -118,7 +151,9 @@ import Testing
             locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock(), cues: cues,
             recordingState: state)
         seams.lifecycle = lifecycle
-        let composition = folder.compose(shell: ShellPorts(cues: cues, recordingActivity: activity), seams: seams)
+        let composition = folder.compose(
+            shell: ShellPorts(cues: cues, recordingActivity: activity, wrapRecordingState: { _ in state }),
+            seams: seams)
         _ = await composition.runLaunchSequence()
 
         let environment = composition.environment
@@ -188,5 +223,34 @@ private final class ObservedRecordingActivity: RecordingActivity {
 
     func endAll(except captureID: CaptureID?) async -> Int {
         await inner.endAll(except: captureID)
+    }
+}
+
+private struct EndedDuringStartRecorder: Recorder {
+    let inner: ScriptedRecorder
+    let state: InMemoryRecordingStateStore
+    let phase: RecordingPhase
+
+    func prepare() async { await inner.prepare() }
+
+    func start(_ request: RecordingRequest) async throws(KnotError) -> any RecordingSession {
+        let session = try await inner.start(request)
+        await inner.endFromInput(request.captureID, ending: .inputLost)
+        if phase == .stopping {
+            state.write(.init(phase: phase, captureID: request.captureID, ownerLaunch: request.launchID))
+        }
+        return session
+    }
+
+    func recoverOrphans(currentLaunch: LaunchID) async throws(KnotError) -> [RecordedAudio] {
+        try await inner.recoverOrphans(currentLaunch: currentLaunch)
+    }
+
+    func convert(_ recording: RecordedAudio) async throws(KnotError) -> ConvertedRecording {
+        try await inner.convert(recording)
+    }
+
+    func removeWorkingFile(of capture: CaptureID) async throws(KnotError) {
+        try await inner.removeWorkingFile(of: capture)
     }
 }

@@ -84,6 +84,19 @@ public struct RecordingActivityContent: Hashable, Sendable, Codable {
         self.startedAt = startedAt
         self.staleDate = staleDate
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case phase, startedAt, staleDate, continuesNote, failureCode
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        phase = try values.decode(RecordingActivityPhase.self, forKey: .phase)
+        startedAt = try values.decode(Date.self, forKey: .startedAt)
+        staleDate = try values.decodeIfPresent(Date.self, forKey: .staleDate)
+        continuesNote = try values.decodeIfPresent(Bool.self, forKey: .continuesNote) ?? false
+        failureCode = try values.decodeIfPresent(String.self, forKey: .failureCode)
+    }
 }
 
 /// Why ActivityKit would not start an activity (docs/notes/SP-1.md).

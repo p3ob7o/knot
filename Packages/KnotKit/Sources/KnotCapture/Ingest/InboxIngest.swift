@@ -100,8 +100,13 @@ public actor InboxIngest {
     /// launch order of docs/architecture.md §13 holds whoever else started a run (finding 47).
     /// The wait ends with the run in flight, whose store calls end.
     public func ingestAllInLaunchOrder() async -> [CaptureID: ItemOutcome] {
+        await ingestAllAfterCurrentRun(waitingEvent: "launch_ingest_waits_for_run")
+    }
+
+    /// Waits for any active scan and completes a fresh scan, including its queue enqueues.
+    func ingestAllAfterCurrentRun(waitingEvent: StaticString) async -> [CaptureID: ItemOutcome] {
         while inFlight {
-            log.log(.info, "launch_ingest_waits_for_run")
+            log.log(.info, waitingEvent)
             await withCheckedContinuation { runEnded.append($0) }
         }
         return await ingestAll()
