@@ -1,7 +1,7 @@
 import Foundation
 import KnotCore
 
-/// The error a text intent or its query gives the system: the reason, by its code, and a line
+/// The error an intent or its query gives the system: the reason, by its code, and a line
 /// for Siri and Shortcuts that holds none of the caller's text.
 public struct IntentFailure: Error, Hashable, Sendable, CustomLocalizedStringResourceConvertible {
     public let reason: TextIntentError
@@ -22,6 +22,10 @@ public struct IntentFailure: Error, Hashable, Sendable, CustomLocalizedStringRes
             case KnotError.noteDeleted.code: "That note was deleted."
             case KnotError.captureBlockedByRecording.code: "Stop the recording first."
             case KnotError.segmentCaptureOpen.code: "Finish what you are writing in Knot first."
+            case KnotError.microphonePermissionRefused.code:
+                "Enable microphone access for Knot in Settings to record."
+            case KnotError.appNotInForeground.code:
+                "Recording didn’t start. Open Knot and try again."
             default: "Knot could not do that. (\(error.code.rawValue))"
             }
         }

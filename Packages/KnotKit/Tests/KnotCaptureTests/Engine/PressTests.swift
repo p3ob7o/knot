@@ -106,6 +106,72 @@ import Testing
         #expect(p.cues.cues.isEmpty)
     }
 
+    // MARK: Directional presses
+
+    @Test func directionalStartRecoversAnOrphanAndIgnoresARepeatWhileLive() async throws {
+        let p = Self.parts()
+        let orphan: CaptureID = p.r.ids.make()
+        p.saved.write(RecordingStateSnapshot(phase: .recording, captureID: orphan))
+        let request = CaptureRequest(kind: .voice, surface: .intent)
+        let state = try #require(
+            try await p.engine.press(p.r.press(.tap), recording: request, action: .start).started)
+        #expect(state.kind == .voice && state.outcome == .open && state.liveSince != nil)
+        #expect(state.captureID != orphan)
+        #expect(p.r.logs.logged("press_found_orphan", orphan))
+        #expect(try await p.engine.press(p.r.press(.tap), recording: request, action: .start) == .ignored)
+        #expect(try await p.r.notes.openCaptures().map(\.id) == [state.captureID])
+        #expect(p.cues.cues.isEmpty)
+    }
+
+    @Test(arguments: [0.5, 2.0])
+    func directionalStopUsesTheExistingKeepAndDiscardPaths(delay: TimeInterval) async throws {
+        let p = Self.parts()
+        let states = p.engine.states()
+        let started = try #require(try await p.engine.press(p.r.press(.tap)).started)
+        await Self.durable(started.captureID, p.engine, states: states)
+        p.r.clock.advance(by: delay)
+        let stopped = try #require(try await p.engine.press(p.r.press(.tap), action: .stop).stopped)
+        #expect(stopped.captureID == started.captureID)
+        #expect(stopped.outcome == (delay < 1 ? .discardedEmpty : .stored))
+        #expect(p.cues.cues == (delay < 1 ? [.discarded] : [.saved]))
+    }
+
+    @Test func directionalStopWhileIdleIgnoresSavedStateAndGivesNoCue() async throws {
+        let p = Self.parts()
+        // A toggle would consider this an orphan and try to start.
+        p.saved.write(RecordingStateSnapshot(phase: .recording, captureID: p.r.ids.make()))
+        let nonVoice = CaptureRequest(kind: .typed, surface: .intent)
+        #expect(try await p.engine.press(p.r.press(.tap), recording: nonVoice, action: .stop) == .ignored)
+        #expect(p.cues.cues.isEmpty)
+        #expect(try await p.r.notes.openCaptures().isEmpty)
+    }
+
+    @Test func directionalStartIgnoresAReleaseWhileIdle() async throws {
+        let p = Self.parts()
+        #expect(try await p.engine.press(p.r.press(.holdRelease), action: .start) == .ignored)
+        #expect(try await p.r.notes.openCaptures().isEmpty)
+        #expect(p.cues.cues.isEmpty)
+    }
+
+    @Test func directionalStopIgnoresAReleaseAfterATapStart() async throws {
+        let p = Self.parts()
+        let started = try #require(try await p.engine.press(p.r.press(.tap), action: .start).started)
+        #expect(try await p.engine.press(p.r.press(.holdRelease), action: .stop) == .ignored)
+        #expect(try await p.r.notes.openCaptures().map(\.id) == [started.captureID])
+        #expect(p.cues.cues.isEmpty)
+    }
+
+    @Test func explicitToggleStillStartsAndStopsARecording() async throws {
+        let p = Self.parts()
+        let states = p.engine.states()
+        let started = try #require(try await p.engine.press(p.r.press(.tap), action: .toggle).started)
+        await Self.durable(started.captureID, p.engine, states: states)
+        p.r.clock.advance(by: 2)
+        let stopped = try #require(try await p.engine.press(p.r.press(.tap), action: .toggle).stopped)
+        #expect(stopped.captureID == started.captureID && stopped.outcome == .stored)
+        #expect(p.cues.cues == [.saved])
+    }
+
     // MARK: Presses at once
 
     /// A press while the recording is still starting is ignored: its row's store call is held.
@@ -116,6 +182,9 @@ import Testing
         await reached(hold)
         p.r.clock.advance(by: 2)
         #expect(try await p.engine.press(p.r.press(.tap)) == .ignored)
+        #expect(try await p.engine.press(p.r.press(.tap), action: .start) == .ignored)
+        #expect(try await p.engine.press(p.r.press(.tap), action: .stop) == .ignored)
+        #expect(p.cues.cues.isEmpty)
         hold.release()
         let state = try #require(try await first.value.started)
         #expect(try await p.r.notes.capture(state.captureID)?.outcome == .open)
@@ -132,6 +201,9 @@ import Testing
         let stopping = Task { try await p.engine.press(p.r.press(.tap)) }
         await reached(hold)
         #expect(try await p.engine.press(p.r.press(.tap)) == .ignored, "No second recording starts.")
+        #expect(try await p.engine.press(p.r.press(.tap), action: .start) == .ignored)
+        #expect(try await p.engine.press(p.r.press(.tap), action: .stop) == .ignored)
+        #expect(p.cues.cues.isEmpty)
         hold.release()
         let stopped = try #require(try await stopping.value.stopped)
         #expect(stopped.outcome == .stored)

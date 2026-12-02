@@ -2,12 +2,9 @@ import Foundation
 import KnotCore
 import Synchronization
 
-/// The Watch's session until WP-17's second pull request brings `WCSession`: an iPhone that is
-/// never in reach (docs/architecture.md §12).
+/// The Watch's session when WatchConnectivity is unavailable or disabled for tests and previews.
 ///
-/// A recording is recorded, converted and kept in the outbox, and waits there. This stand-in
-/// is built into every build, a release build included, so it holds what "reaches no iPhone"
-/// must do, and nothing else:
+/// A recording is converted and kept in the outbox until its counterpart is available:
 ///
 /// - It acknowledges nothing and ends no transfer, so nothing ever leaves the outbox or is
 ///   removed from it.

@@ -19,8 +19,8 @@ import Synchronization
 ///
 /// What the transport reports after a transfer decides what happens to its capture
 /// (`LinkFailure.Handling`): after a deferral it waits for the next trigger, after a failed
-/// delivery it is queued again at once, and when its file is missing it fails and keeps its
-/// manifest.
+/// delivery it is queued again once, then waits for a new trigger if that retry also fails.
+/// When its file is missing it fails and keeps its manifest.
 ///
 /// It implements what the `WatchLink` port of KnotCore asks. The conformance itself, the
 /// counts in the port's own type and the errors of the taxonomy's link cases come with that
@@ -39,8 +39,8 @@ public actor OutboxLink {
     }
 
     /// The time after which a transfer with no end and no acknowledgement, while the session
-    /// is activated and reachable, is cancelled and queued again. It rests on the time since
-    /// queueing until SP-2's sitting shows that a transfer's progress moves.
+    /// is activated and reachable, is cancelled and queued again. SP-2 saw no intermediate
+    /// progress and measured a 404-second transfer in the 15 MB runs.
     public static let defaultStallLimit: TimeInterval = 10 * 60
 
     public nonisolated let outbox: WatchOutbox
@@ -50,7 +50,7 @@ public actor OutboxLink {
     private let stallLimit: TimeInterval
     private let log: KnotLog
 
-    private var activation: Task<LinkSessionState, Never>?
+    private var activationStarted = false
     private var session: LinkSessionState = .inactive
     private var hasReconciled = false
     private var queued: [CaptureID: (attempt: LinkAttempt, at: Date)] = [:]
@@ -66,6 +66,7 @@ public actor OutboxLink {
     private var queuedInLaunch = 0
     /// Captures whose file the transport could not read, in this launch.
     private var unreadable: Set<CaptureID> = []
+    private var retriedSinceTrigger: Set<CaptureID> = []
     /// Recordings the coordinator keeps in `Recording/` because they have not reached the
     /// outbox: true for those that a final error kept, which count as failed.
     private var held: [CaptureID: Bool] = [:]
@@ -128,6 +129,7 @@ public actor OutboxLink {
         }
         log.capture(capture, "link_admitted", .flag("replaced", failedBefore))
         unreadable.remove(capture)
+        retriedSinceTrigger.remove(capture)
         // A new send replaces whatever was sent before: no end of an attempt given up before it
         // speaks for the recording it admitted.
         lostEnds[capture] = nil
@@ -135,7 +137,7 @@ public actor OutboxLink {
         held[capture] = nil
         // Once this launch has adopted what the session holds, a new capture is queued at
         // once. Before that it waits for the resume, which adopts first.
-        if hasReconciled, queued[capture] == nil, !acknowledged.contains(capture),
+        if hasReconciled, session.isActivated, queued[capture] == nil, !acknowledged.contains(capture),
             let entry = outbox.entry(capture), entry.isSendable
         {
             queue(entry)
@@ -172,8 +174,11 @@ public actor OutboxLink {
     /// background refresh.
     public func resume() async {
         startConsuming()
-        let state = await activated()
-        if !session.isActivated { session = state }
+        activationStarted = true
+        let state = await transport.activate()
+        guard state.isActivated else { return }
+        session = transport.state
+        guard session.isActivated else { return }
         if context == nil { context = transport.receivedContext }
         reconcile()
     }
@@ -320,23 +325,18 @@ public actor OutboxLink {
         }
     }
 
-    private func activated() async -> LinkSessionState {
-        if let activation { return await activation.value }
-        let transport = transport
-        let task = Task { await transport.activate() }
-        activation = task
-        return await task.value
-    }
-
     private func handle(_ event: LinkEvent) {
         defer { handledEvents += 1 }
         switch event {
         case .stateChanged(let state):
             let wasReachable = session.isReachable
             let wasActivated = session.isActivated
+            let wasInstalled = session.isCounterpartInstalled
             session = state
             // Activation and a change of reachability are triggers, once activation has run.
-            if activation != nil, state.isActivated, !wasActivated || state.isReachable != wasReachable {
+            if activationStarted, state.isActivated,
+                !wasActivated || state.isReachable != wasReachable || state.isCounterpartInstalled != wasInstalled
+            {
                 reconcile()
             }
         case .fileFinished(let capture, let attempt, let failure):
@@ -380,7 +380,9 @@ public actor OutboxLink {
         case .deferral:
             break
         case .attempt:
-            if let entry = outbox.entry(capture), entry.isSendable, !acknowledged.contains(capture) {
+            if retriedSinceTrigger.insert(capture).inserted, let entry = outbox.entry(capture),
+                entry.isSendable, !acknowledged.contains(capture)
+            {
                 queue(entry)
             }
         case .failure:
@@ -462,6 +464,7 @@ public actor OutboxLink {
         lostEnds[capture] = nil
         newestSpoken[capture] = nil
         unreadable.remove(capture)
+        retriedSinceTrigger.remove(capture)
         removeAcknowledged()
         if isNew {
             log.capture(capture, "link_acknowledged")
@@ -531,6 +534,7 @@ public actor OutboxLink {
         where queued[entry.captureID] == nil && !acknowledged.contains(entry.captureID)
             && !unreadable.contains(entry.captureID) && entry.isSendable
         {
+            retriedSinceTrigger.remove(entry.captureID)
             queue(entry)
         }
     }

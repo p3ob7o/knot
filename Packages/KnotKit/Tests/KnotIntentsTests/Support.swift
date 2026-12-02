@@ -221,3 +221,8 @@ struct WitnessStore: NoteStore {
     func jobs(for segment: SegmentID?) async throws(KnotError) -> [Job] { try await store.jobs(for: segment) }
     func purge(before date: Date) async throws(KnotError) -> PurgeResult { try await store.purge(before: date) }
 }
+
+/// Uses App Intents' no-value perform flow and disambiguates it from the value overload.
+func performWithoutDonation<I: AppIntent>(_ intent: I) async throws where I.PerformResult.Value == Never {
+    try await intent(donate: false)
+}

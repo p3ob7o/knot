@@ -349,4 +349,10 @@ final class FlakyEngine: CaptureEngine {
     }
 
     func states() -> AsyncStream<CaptureState> { base.states() }
+
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
+        try await base.press(press, recording: request, action: action)
+    }
 }
