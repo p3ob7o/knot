@@ -19,7 +19,7 @@ enum RecordStatus: Equatable, Sendable {
     /// The recording could not start, for this reason.
     case couldNotStart(RecordFailure)
     /// The recording stopped by itself, for this reason, and this became of it.
-    case stoppedEarly(EarlyStop, RecordFate)
+    case stoppedEarly(EarlyStop, RecordFate?)
     /// A recording is live, and the one before it stopped by itself, for this reason, and this
     /// became of it.
     case recordingAfterEarlyStop(EarlyStop, RecordFate)
@@ -32,7 +32,12 @@ enum RecordStatus: Equatable, Sendable {
         case .stopped(let fate): fate.text
         case .tooShort: String(localized: "Too short. Nothing was kept.")
         case .couldNotStart(let failure): String(localized: "Couldn't start recording. \(failure.text)")
-        case .stoppedEarly(let reason, let fate): String(localized: "Recording stopped. \(reason.text) \(fate.text)")
+        case .stoppedEarly(let reason, let fate):
+            if let fate {
+                String(localized: "Recording stopped. \(reason.text) \(fate.text)")
+            } else {
+                String(localized: "Recording stopped. \(reason.text)")
+            }
         case .recordingAfterEarlyStop(let reason, let fate):
             String(localized: "Recording. The recording before stopped. \(reason.text) \(fate.text)")
         }
@@ -132,162 +137,285 @@ enum RecordFailure: Equatable, Sendable {
     }
 }
 
-/// The record screen's behaviour. A press goes to the coordinator, which applies the press
-/// rule (docs/product-spec.md §4.2), and to nothing else: the model only says what came of it.
+/// The screen, URL and intents share the same transition guard.
 @MainActor
 @Observable
-final class RecordScreenModel {
-    /// Where the record control stands.
+final class RecordScreenModel: WatchRecordingControl {
     private(set) var phase: KnotUI.RecordingPhase = .idle
     private(set) var status: RecordStatus = .ready
-    #if DEBUG
-        /// What the composition wired, when it says so: only the launch on injected audio.
-        private(set) var compositionText: String?
-    #endif
+    private(set) var startedAt: Date?
+    private(set) var continuesNote = false
+    private(set) var levels: [Float] = []
+    private(set) var lowSpace = false
 
     @ObservationIgnored private let composition: WatchComposition
     @ObservationIgnored private let announcer: any Announcer
+    @ObservationIgnored private let publisher: WatchLauncherPublisher?
     @ObservationIgnored private var launched = false
-    /// The recordings that ended by themselves, so that a start reported after its own end
-    /// does not show the control as recording.
-    @ObservationIgnored private var endedByThemselves: Set<CaptureID> = []
+    @ObservationIgnored private var latestSelfStop: CaptureID?
+    @ObservationIgnored private var stoppedWhileStarting: Set<CaptureID> = []
+    @ObservationIgnored private var awaitingFate: Set<CaptureID> = []
+    @ObservationIgnored private var finalBeforeNotice: [CaptureID: WatchCoordinator.RecordingEndedByItself] = [:]
+    @ObservationIgnored private var startedBy: Press?
 
-    /// Subscribes to the coordinator's endings at once, before launch and before the first
-    /// press, since a listener hears only what ends after it subscribes.
+    #if DEBUG
+        private(set) var compositionText: String?
+        private(set) var suiteText: String?
+        var intentCheckPassed = false
+    #endif
+
     init(composition: WatchComposition, announcer: any Announcer = VoiceOverAnnouncer()) {
         self.composition = composition
         self.announcer = announcer
+        publisher = composition.recordingStateSuite.flatMap(WatchLauncherPublisher.init)
+        refreshStorage()
         refreshReport()
-        if let endings = composition.coordinator?.endings() {
+        guard let coordinator = composition.coordinator else { return }
+        let stops = coordinator.selfStops()
+        let endings = coordinator.endings()
+        Task { [weak self] in
+            for await stop in stops { self?.selfStopped(stop) }
+        }
+        Task { [weak self] in
+            for await ending in endings { self?.ended(ending) }
+        }
+        if let levels = composition.levels {
             Task { [weak self] in
-                for await ended in endings {
-                    self?.ended(ended)
-                }
+                for await level in levels { self?.addLevel(level) }
+            }
+        }
+        if let publisher {
+            let counts = composition.environment.watchLink.counts()
+            Task {
+                for await value in counts { publisher.publish(value) }
             }
         }
     }
 
-    /// The record control's phase as the control shows it. While a recording starts it shows
-    /// as idle, so that nothing implies that Knot records before the recording is live; the
-    /// control is disabled meanwhile.
-    var controlPhase: KnotUI.RecordingPhase { phase == .starting ? .idle : phase }
-
-    /// True while the control takes no press.
     var controlDisabled: Bool { phase == .starting || phase == .stopping }
 
-    /// Finishes what earlier launches left, without holding up presses: the coordinator takes
-    /// presses while it does (`WatchCoordinator.launch()`). Called once.
     func launch() {
         guard !launched, let coordinator = composition.coordinator else { return }
         launched = true
         Task { await coordinator.launch() }
     }
 
-    /// A press of the record control. Its date is taken now, as the press rule measures the
-    /// second between two presses.
+    func cameForward() {
+        refreshStorage()
+        let link = composition.environment.watchLink
+        Task { await link.resume(.appForeground) }
+    }
+
+    func refreshStorage() {
+        // Leave room for a full-length working PCM recording on the Watch's volume.
+        lowSpace = composition.freeBytes().map { $0 < 180 << 20 } ?? false
+    }
+
+    func clearOutcome() async {
+        guard composition.clearsOutcomes, phase == .idle, status != .ready else { return }
+        if case .stoppedEarly(_, nil) = status { return }
+        do { try await Task.sleep(for: .seconds(3)) } catch { return }
+        guard phase == .idle else { return }
+        status = .ready
+    }
+
     func press() {
         let press = Press(.tap, at: composition.pressClock.now())
+        Task { _ = try? await perform(.toggle, press: press) }
+    }
+
+    func startRecording() async throws(KnotError) -> RecordingPressOutcome {
+        try await perform(.start, press: Press(.tap, at: composition.pressClock.now()))
+    }
+
+    func stopRecording() async throws(KnotError) -> RecordingPressOutcome {
+        try await perform(.stop, press: Press(.tap, at: composition.pressClock.now()))
+    }
+
+    private func perform(_ action: PressAction, press: Press) async throws(KnotError) -> RecordingPressOutcome {
+        guard !controlDisabled, action != .stop || phase.isRecording else { return .ignored }
         guard let coordinator = composition.coordinator else {
-            status = .couldNotStart(.notReady)
-            announcer.announce(.recordingCouldNotStart)
-            return
+            couldNotStart(.notReady)
+            composition.environment.cues.emit(.couldNotStart)
+            throw composition.problem ?? .portUnavailable
         }
-        let before = (phase: phase, status: status)
-        switch phase {
-        case .idle:
-            phase = .starting
-            status = .ready
-        case .recording:
-            // The microphone stops at this tap: the word that says Knot is recording goes now,
-            // and the outcome says what became of the recording.
+
+        if case .recording(let capture) = phase {
+            guard action != .start else { return .ignored }
             phase = .stopping
             status = .ready
-        case .starting, .stopping:
-            break
+            startedAt = nil
+            let outcome: WatchCoordinator.PressOutcome
+            // Decide against the recording the user saw. If it already self-stopped,
+            // neither operation can accidentally start a new one.
+            if let startedBy, RecordingPressRule.isAccidental(start: startedBy, stop: press) {
+                outcome = await coordinator.discard().map { .discarded($0) } ?? .ignored
+            } else {
+                outcome = await coordinator.stop().map { .stopped($0) } ?? .ignored
+            }
+            return didStop(outcome, capture: capture)
         }
-        let moved = phase != before.phase
-        Task {
-            let outcome = await coordinator.press(press)
-            await apply(outcome, from: coordinator, before: moved ? before : nil)
+
+        phase = .starting
+        // Keep the unresolved notice while a new recording starts during conversion.
+        switch status {
+        case .stoppedEarly(_, nil): break
+        default:
+            status = .ready
+            latestSelfStop = nil
         }
-    }
-
-    /// Reads the composition's report again, as the outbox changes. Debug builds only.
-    private func refreshReport() {
-        #if DEBUG
-            compositionText = composition.report?.text
-        #endif
-    }
-
-    /// Says what came of a press. `before` is the phase and the words the press moved the screen
-    /// from, if it moved them.
-    private func apply(
-        _ outcome: WatchCoordinator.PressOutcome, from coordinator: WatchCoordinator,
-        before: (phase: KnotUI.RecordingPhase, status: RecordStatus)?
-    ) async {
-        defer { refreshReport() }
-        switch outcome {
+        // From the idle guard above, press runs the coordinator's orphan recovery rule.
+        switch await coordinator.press(press) {
         case .started(let capture):
-            // It may have ended by itself already, and said so.
-            guard !endedByThemselves.contains(capture) else { return }
+            defer {
+                stoppedWhileStarting.removeAll()
+                refreshReport()
+            }
+            let recordingState = composition.environment.recordingState
+            let startedAt = recordingState.read().startedAt
+            let willContinue = await composition.forecast(startedAt ?? press.at)
+            if stoppedWhileStarting.contains(capture) {
+                phase = .idle
+                return .ignored
+            }
+            // The live recorder can return a session that already began to end, without
+            // issuing a live cue. Leave the screen quiet until its self-stop arrives.
+            let snapshot = recordingState.read()
+            if composition.recordingStateSuite != nil,
+                snapshot.phase != .recording || snapshot.captureID != capture
+            {
+                phase = .idle
+                return .ignored
+            }
             phase = .recording(capture)
-            // The words for a recording before it that stopped by itself stay, after the word
-            // that says Knot is recording.
-            if case .stoppedEarly(let reason, let fate) = status {
+            startedBy = press
+            self.startedAt = startedAt ?? .now
+            continuesNote = willContinue
+            levels = []
+            if case .stoppedEarly(let reason, let fate?) = status {
                 status = .recordingAfterEarlyStop(reason, fate)
             } else {
                 status = .recording
             }
+            if publisher != nil { WatchLauncherPublisher.reload() }
             announcer.announce(.recordingStarted)
-        case .stopped(let stop):
-            let fate = RecordFate(stop)
-            phase = .idle
-            status = .stopped(fate)
-            announcer.announce(fate.announcement)
-        case .discarded:
-            phase = .idle
-            status = .tooShort
-            announcer.announce(.recordingDiscarded)
+            return .started(state(capture, outcome: .open, liveSince: self.startedAt))
         case .failedToStart(let error):
+            couldNotStart(RecordFailure(error))
+            throw error
+        default:
             phase = .idle
-            status = .couldNotStart(RecordFailure(error))
-            announcer.announce(.recordingCouldNotStart)
-        case .ignored:
-            // The recorder was starting or stopping, and the press did nothing. If it moved
-            // the screen, the screen goes back to what the coordinator is doing now: the
-            // recording that goes on gets its control and its words back.
-            guard let before else { return }
-            if await coordinator.isRecording {
-                phase = before.phase
-                status = before.status
-            } else {
-                phase = .idle
-            }
+            return .ignored
         }
     }
 
-    /// A recording that ended by itself: at its limit, by a call, or because its input or its
-    /// drive failed. It is where it will stay when this is told, which can be seconds after it
-    /// ended, once it is converted: by then another recording may be live.
-    ///
-    /// The control moves only when the recording that ended is the one it shows, or while a
-    /// press is on its way. When another recording is live, the control stays that recording's,
-    /// and the words say that Knot is recording, and then what became of the one before.
-    private func ended(_ ended: WatchCoordinator.RecordingEndedByItself) {
-        defer { refreshReport() }
-        endedByThemselves.insert(ended.captureID)
-        let reason = EarlyStop(ended.ending)
-        let fate = RecordFate(ended.outcome)
-        switch phase {
-        case .recording(let shown) where shown != ended.captureID:
-            status = .recordingAfterEarlyStop(reason, fate)
-        case .idle, .recording, .starting, .stopping:
-            // While a start is on its way too: when the recording that ended is the one that
-            // start made, its answer is ignored above, and nothing else would set the control
-            // back. A start that answers with a live recording sets it to recording again.
-            phase = .idle
-            status = .stoppedEarly(reason, fate)
+    private func didStop(
+        _ outcome: WatchCoordinator.PressOutcome, capture: CaptureID
+    ) -> RecordingPressOutcome {
+        phase = .idle
+        defer {
+            refreshStorage()
+            refreshReport()
         }
-        announcer.announce(fate.announcement)
+        if latestSelfStop == capture { return .ignored }
+        switch outcome {
+        case .stopped(let stop):
+            latestSelfStop = nil
+            let fate = RecordFate(stop)
+            status = .stopped(fate)
+            if fate != .nothingRecorded { composition.environment.cues.emit(.saved) }
+            announcer.announce(fate.announcement)
+            switch stop {
+            case .kept(_, let error):
+                return .stopped(state(capture, outcome: error.isFinal ? .failed(error.code) : .stored))
+            case .endedWithoutAudio: return .stopped(state(capture, outcome: .discardedEmpty))
+            case .sent, .acknowledged: return .stopped(state(capture, outcome: .stored))
+            }
+        case .discarded:
+            latestSelfStop = nil
+            status = .tooShort
+            composition.environment.cues.emit(.discarded)
+            announcer.announce(.recordingDiscarded)
+            return .stopped(state(capture, outcome: .discardedEmpty))
+        default: return .ignored
+        }
+    }
+
+    private func state(_ capture: CaptureID, outcome: CaptureOutcome, liveSince: Date? = nil) -> CaptureState {
+        // This shared intent result has no Watch path. Its deferred path represents local
+        // durability followed by import on the phone.
+        CaptureState(
+            captureID: capture, kind: .voice, noteID: nil, outcome: outcome,
+            path: .inbox(KnotError.storeNotOpen.code), durableRevision: 0, liveSince: liveSince)
+    }
+
+    private func couldNotStart(_ reason: RecordFailure) {
+        phase = .idle
+        latestSelfStop = nil
+        status = .couldNotStart(reason)
+        refreshStorage()
+        refreshReport()
+        announcer.announce(.recordingCouldNotStart)
+    }
+
+    private func selfStopped(_ stop: WatchCoordinator.SelfStop) {
+        latestSelfStop = stop.captureID
+        awaitingFate.insert(stop.captureID)
+        switch phase {
+        case .starting:
+            stoppedWhileStarting.insert(stop.captureID)
+        case .recording(let capture) where capture == stop.captureID:
+            phase = .idle
+            startedAt = nil
+        default:
+            break
+        }
+        if !phase.isRecording {
+            status = .stoppedEarly(EarlyStop(stop.ending), nil)
+        }
+        refreshStorage()
+        refreshReport()
+        announcer.announce(.recordingStopped)
+        if let final = finalBeforeNotice.removeValue(forKey: stop.captureID) {
+            ended(final)
+        }
+    }
+
+    private func ended(_ ending: WatchCoordinator.RecordingEndedByItself) {
+        // The immediate and final streams can be scheduled in either order. The notice
+        // names the capture before its eventual outcome can change the screen.
+        guard awaitingFate.remove(ending.captureID) != nil else {
+            finalBeforeNotice[ending.captureID] = ending
+            return
+        }
+        guard latestSelfStop == ending.captureID else { return }
+        let reason = EarlyStop(ending.ending)
+        let fate = RecordFate(ending.outcome)
+        status = phase.isRecording ? .recordingAfterEarlyStop(reason, fate) : .stoppedEarly(reason, fate)
+        refreshReport()
+    }
+
+    private func addLevel(_ level: WatchLevel) {
+        guard case .recording(let capture) = phase, level.capture == capture else { return }
+        if levels.count == 20 { levels.removeFirst() }
+        levels.append(level.peak)
+    }
+
+    private func refreshReport() {
+        #if DEBUG
+            compositionText = composition.report?.text
+            if composition.report != nil, let suite = composition.recordingStateSuite,
+                let defaults = UserDefaults(suiteName: suite)
+            {
+                let now = Date.now
+                if let live = WatchLauncherDefaults.liveRecording(in: defaults, at: now) {
+                    let expired = WatchLauncherDefaults.liveRecording(
+                        in: defaults, at: live.expiry.addingTimeInterval(2))
+                    suiteText = expired == nil ? "Recording suite live, expires" : "Recording suite did not expire"
+                } else {
+                    suiteText = "Recording suite idle"
+                }
+            }
+        #endif
     }
 }

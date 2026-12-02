@@ -19,6 +19,12 @@ struct WatchComposition: Sendable {
     var problem: KnotError?
     /// Where each press takes its date.
     var pressClock: PressClock
+    var environment = AppEnvironment.unavailable
+    var levels: AsyncStream<WatchLevel>?
+    var recordingStateSuite: String?
+    var freeBytes: @Sendable () -> Int64? = { nil }
+    var forecast: @Sendable (Date) async -> Bool = { _ in false }
+    var clearsOutcomes = false
     #if DEBUG
         /// What the composition wired, for the smoke test on the real composition. Only the
         /// launch on injected audio makes one.
@@ -56,6 +62,7 @@ struct WatchComposition: Sendable {
         -> WatchComposition
     {
         var environment = AppEnvironment.unavailable
+        environment.cues = WatchCues()
         let clock = PressClock(clock: environment.clock)
         let locations: StoreLocations
         // The container is there before the store's folders, which the recorder makes durable
@@ -65,15 +72,28 @@ struct WatchComposition: Sendable {
             locations = try own ? ownLocations(appContainer: appContainer) : temporaryLocations(appContainer)
         } catch {
             log.failure(error, "watch_locations_refused")
-            return WatchComposition(coordinator: nil, problem: error, pressClock: clock)
+            return WatchComposition(coordinator: nil, problem: error, pressClock: clock, environment: environment)
         }
-        environment = KnotAudioLive.wire(environment, locations: locations, input: input)
+        let recordingStateSuite: String
+        if !own {
+            recordingStateSuite = "knot.watch.test.\(UUID().uuidString)"
+        } else if case .present(let identifier) = WatchAppGroup(info: Bundle.main.infoDictionary ?? [:]) {
+            recordingStateSuite = identifier
+        } else {
+            recordingStateSuite = "\(Bundle.main.bundleIdentifier ?? "knot.watch").recording"
+        }
+        environment = KnotAudioLive.wire(
+            environment, locations: locations, input: input,
+            recordingState: UserDefaults(suiteName: recordingStateSuite))
         environment = KnotUILive.wire(environment)
-        // The Watch's link, with its outbox in the Watch's own folder. Until WP-17's second pull
-        // request brings the session, no iPhone is in reach: a recording waits in the outbox.
         environment = KnotLinkLive.wire(environment, locations: locations)
-        return coordinated(
-            environment, device: deviceID(in: locations, ids: environment.ids), pressClock: clock, reported: reported)
+        var composition = coordinated(
+            environment, device: deviceID(in: locations, ids: environment.ids), pressClock: clock,
+            recordingStateSuite: recordingStateSuite, reported: reported)
+        let probe = environment.freeSpace
+        composition.freeBytes = { probe.availableBytes(forVolumeAt: locations.recording) }
+        composition.clearsOutcomes = own
+        return composition
     }
 
     /// The Watch's own folders, from its Info.plist: its flavour, and its app group, which only
@@ -147,19 +167,34 @@ struct WatchComposition: Sendable {
     /// The coordinator over `environment`'s recorder and link, or the reason there is none.
     /// When `reported`, in a debug build, the composition says what it wired.
     private static func coordinated(
-        _ environment: AppEnvironment, device: DeviceID, pressClock: PressClock, reported: Bool = false
+        _ environment: AppEnvironment, device: DeviceID, pressClock: PressClock,
+        recordingStateSuite: String? = nil, reported: Bool = false
     ) -> WatchComposition {
         let launchID: LaunchID = environment.ids.make()
-        var composition = WatchComposition(coordinator: nil, problem: nil, pressClock: pressClock)
+        var composition = WatchComposition(
+            coordinator: nil, problem: nil, pressClock: pressClock, recordingStateSuite: recordingStateSuite)
+        let (levels, levelSink) = AsyncStream.makeStream(of: WatchLevel.self, bufferingPolicy: .bufferingNewest(24))
+        var wired = environment
+        wired.recorder = WatchRecorder(base: environment.recorder, levels: levelSink) {
+            if recordingStateSuite != nil {
+                Task { @MainActor in WatchLauncherPublisher.reload() }
+            }
+        }
         #if DEBUG
-            if reported { composition.report = CompositionReport(environment) }
+            if reported { composition.report = CompositionReport(wired) }
         #endif
-        guard let coordinator = KnotLinkLive.coordinator(for: environment, launchID: launchID, device: device) else {
+        guard let coordinator = KnotLinkLive.coordinator(for: wired, launchID: launchID, device: device) else {
             log.log(.error, "watch_coordinator_unavailable")
+            composition.environment = environment
             composition.problem = KnotError.portUnavailable
             return composition
         }
         composition.coordinator = coordinator
+        composition.environment = environment
+        composition.levels = levels
+        if let link = environment.watchLink as? OutboxLink {
+            composition.forecast = { date in await link.latestContext()?.continuesNote(at: date) == true }
+        }
         return composition
     }
 
@@ -173,7 +208,10 @@ struct WatchComposition: Sendable {
             let root = temporaryFolder("KnotWatchPreview")
             var environment = AppEnvironment.makePreview(root: root)
             if let recorder = environment.recorder as? ScriptedRecorder {
-                if preview.startFails { recorder.failNextStarts(with: KnotError.microphonePermissionRefused) }
+                if preview.startFails {
+                    recorder.failNextStarts(
+                        with: preview.scenario == .lowStorage ? .tooLittleSpace : .microphonePermissionRefused)
+                }
                 if preview.endsAtLimit { recorder.setScript(ScriptedRecorder.Script(endsBySelf: .limitReached)) }
                 if preview.holdsFirstConversion { environment.recorder = ConversionHoldingRecorder(recorder) }
             }
@@ -184,7 +222,16 @@ struct WatchComposition: Sendable {
                 preview.pressGap.map { PressClock(stepping: $0, from: environment.clock.now()) }
                 ?? PressClock(clock: environment.clock)
             let ids = environment.ids
-            return coordinated(environment, device: ids.make(), pressClock: clock)
+            var composition = coordinated(environment, device: ids.make(), pressClock: clock)
+            if preview.scenario == .appendForecast {
+                let context = LinkContext(
+                    joinableCaptureEndedAt: environment.clock.now().addingTimeInterval(-15), window: .default)
+                composition.forecast = { date in context.continuesNote(at: date) }
+            }
+            if preview.scenario == .lowStorage {
+                composition.freeBytes = { 10 << 20 }
+            }
+            return composition
         }
 
         /// A new folder of its own under the temporary folder, as an app's container is there

@@ -7,10 +7,14 @@ targets:
     sources:
       - Sources
       - ../Shared
+      - ../Extensions/Widgets-watchOS/Sources/WatchLauncherDefaults.swift
       - Assets.xcassets
       - PrivacyInfo.xcprivacy
     settings:
       base:
+        KNOT_URL_SCHEME_dev: knot-dev
+        KNOT_URL_SCHEME_milestone: knot
+        KNOT_URL_SCHEME: $(KNOT_URL_SCHEME_$(KNOT_FLAVOUR))
         PRODUCT_NAME: Knot
         PRODUCT_BUNDLE_IDENTIFIER: $(KNOT_BUNDLE_ID).watchkitapp
         INFOPLIST_FILE: Apps/watchOS/Info.plist
