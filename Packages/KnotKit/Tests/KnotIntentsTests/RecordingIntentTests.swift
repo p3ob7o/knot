@@ -137,8 +137,12 @@ import Testing
                     confirmations.withLock { $0 += 1 }
                     // If the second toggle requests foreground, finish the stop while it waits.
                     releaseStop.finish()
-                    var stopped = finished.makeAsyncIterator()
-                    _ = await stopped.next()
+                    let stopped = await SuiteWait.value("the first toggle to stop before the foreground handoff") {
+                        var events = finished.makeAsyncIterator()
+                        _ = await events.next()
+                        return true
+                    }
+                    guard stopped == true else { throw CancellationError() }
                     lifecycle.send(.cameForward)
                     active.withLock { $0 = true }
                 }, isApplicationActive: { active.withLock { $0 } }, runner: rig.runner)
@@ -148,14 +152,30 @@ import Testing
             second.value = false
 
             let firstStop = Task {
-                defer { stopFinished.finish() }
+                defer {
+                    stopEntered.finish()
+                    stopFinished.finish()
+                }
                 try await performWithoutDonation(first)
             }
-            var entered = stopping.makeAsyncIterator()
-            _ = await entered.next()
-            try await performWithoutDonation(second)
+            defer { firstStop.cancel() }
+            let entered = await SuiteWait.value("the first toggle to reach the held stop") {
+                var events = stopping.makeAsyncIterator()
+                return await events.next() != nil
+            }
+            try #require(entered == true, "The first toggle exited before reaching the held stop.")
+
+            let secondToggle = Task { try await performWithoutDonation(second) }
+            defer { secondToggle.cancel() }
+            let secondResult = await SuiteWait.value("the second toggle to return while the stop is held") {
+                await secondToggle.result
+            }
             releaseStop.finish()
-            try await firstStop.value
+            let firstResult = await SuiteWait.value("the first toggle to finish after the stop is released") {
+                await firstStop.result
+            }
+            try #require(secondResult).get()
+            try #require(firstResult).get()
 
             #expect(confirmations.withLock { $0 } == 0)
             #expect(await rig.engine.actions == [.stop])
