@@ -10,6 +10,9 @@ import KnotCore
 /// unavailable value, and `environment()` throws.
 public struct KnotIntentEnvironment: Sendable {
     private let registered: AppEnvironment?
+    #if os(iOS)
+        let recordingTransition = RecordingIntentTransition()
+    #endif
 
     /// The environment of a process that registered one.
     public init(_ environment: AppEnvironment) {

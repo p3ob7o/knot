@@ -112,6 +112,57 @@ import Testing
             #expect(confirmations.withLock { $0 } == 1)
         }
 
+        @Test func aSecondToggleWhileStoppingDoesNotRequestForegroundOrRestart() async throws {
+            let rig = RecordingIntentRig(activitiesEnabled: false, exposeRecordingState: false)
+            defer { rig.preview.remove() }
+
+            _ = try await rig.preview.environment.engine.press(
+                Press(.tap, at: rig.clock.now()), recording: CaptureRequest(kind: .voice, surface: .intent),
+                action: .start)
+            await rig.waitForDurableAudio()
+            rig.clock.advance(by: 2)
+
+            let (stopping, stopEntered) = AsyncStream<Void>.makeStream()
+            let (resume, releaseStop) = AsyncStream<Void>.makeStream()
+            let (finished, stopFinished) = AsyncStream<Void>.makeStream()
+            defer { releaseStop.finish() }
+            await rig.engine.holdNextStop(entered: stopEntered, until: resume)
+
+            let lifecycle = rig.lifecycle
+            let active = Mutex(false)
+            let confirmations = Mutex(0)
+            let services = RecordingIntentServices(
+                hasMicrophonePermission: { true },
+                confirmForeground: {
+                    confirmations.withLock { $0 += 1 }
+                    // If the second toggle requests foreground, finish the stop while it waits.
+                    releaseStop.finish()
+                    var stopped = finished.makeAsyncIterator()
+                    _ = await stopped.next()
+                    lifecycle.send(.cameForward)
+                    active.withLock { $0 = true }
+                }, isApplicationActive: { active.withLock { $0 } }, runner: rig.runner)
+            let first = ToggleRecordingIntent(manager: rig.preview.manager, services: services)
+            first.value = false
+            let second = ToggleRecordingIntent(manager: rig.preview.manager, services: services)
+            second.value = false
+
+            let firstStop = Task {
+                defer { stopFinished.finish() }
+                try await performWithoutDonation(first)
+            }
+            var entered = stopping.makeAsyncIterator()
+            _ = await entered.next()
+            try await performWithoutDonation(second)
+            releaseStop.finish()
+            try await firstStop.value
+
+            #expect(confirmations.withLock { $0 } == 0)
+            #expect(await rig.engine.actions == [.stop])
+            #expect(rig.state.read().phase == .idle)
+            #expect(rig.queue.drains.withLock { $0 } == ["test grant"])
+        }
+
         @Test func anActiveAppNeedsNoConfirmationAndAnAccidentalStopSkipsDrain() async throws {
             let rig = RecordingIntentRig(activitiesEnabled: false)
             defer { rig.preview.remove() }
@@ -268,12 +319,18 @@ private actor RecordingEngine: CaptureEngine {
     private(set) var actions: [PressAction] = []
     private(set) var lastStoppedOutcome: CaptureOutcome?
     private var refusal: KnotError?
+    private var nextStop: (entered: AsyncStream<Void>.Continuation, resume: AsyncStream<Void>)?
+    private var stopHeld = false
 
     init(inner: any CaptureEngine) {
         self.inner = inner
     }
 
     func refuseNextPress(with error: KnotError) { refusal = error }
+
+    func holdNextStop(entered: AsyncStream<Void>.Continuation, until resume: AsyncStream<Void>) {
+        nextStop = (entered, resume)
+    }
 
     func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
         -> RecordingPressOutcome
@@ -283,6 +340,16 @@ private actor RecordingEngine: CaptureEngine {
         if let refusal {
             self.refusal = nil
             throw refusal
+        }
+        // A stop already in progress answers ignored, just like the real engine.
+        if stopHeld { return .ignored }
+        if action == .stop, let nextStop {
+            self.nextStop = nil
+            stopHeld = true
+            nextStop.entered.yield(())
+            var waiting = nextStop.resume.makeAsyncIterator()
+            _ = await waiting.next()
+            stopHeld = false
         }
         let outcome = try await inner.press(press, recording: request, action: action)
         if case .stopped(let capture) = outcome { lastStoppedOutcome = capture.outcome }

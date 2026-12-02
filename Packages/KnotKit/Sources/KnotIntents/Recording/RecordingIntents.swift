@@ -104,13 +104,17 @@
 
         public func perform() async throws -> some ReturnsValue<Never> {
             let environment = try intentEnvironment()
-            let outcome = try await IntentFailure.ports { () async throws(KnotError) in
-                try await pressRecording(.stop, in: environment)
-            }
             #if os(iOS)
+                let outcome = try await knot.recordingTransition.perform {
+                    try await IntentFailure.ports { () async throws(KnotError) in
+                        try await pressRecording(.stop, in: environment)
+                    }
+                }
                 await drainAfterStop(outcome, in: environment, runner: runner)
             #else
-                _ = outcome
+                _ = try await IntentFailure.ports { () async throws(KnotError) in
+                    try await pressRecording(.stop, in: environment)
+                }
             #endif
             return .result()
         }
@@ -163,13 +167,20 @@
                 _ action: PressAction, services: RecordingIntentServices
             ) async throws {
                 let environment = try intentEnvironment()
+                let outcome = try await knot.recordingTransition.perform {
+                    try await recordingPressOutcome(action, in: environment, services: services)
+                }
+                await drainAfterStop(outcome, in: environment, runner: services.runner)
+            }
+
+            private func recordingPressOutcome(
+                _ action: PressAction, in environment: AppEnvironment, services: RecordingIntentServices
+            ) async throws -> RecordingPressOutcome {
                 let active = await services.isActive(in: environment)
                 let canStartInBackground = environment.recordingActivity.isEnabled && services.hasMicrophonePermission()
                 if active || canStartInBackground {
                     do {
-                        let outcome = try await pressRecording(action, in: environment)
-                        await drainAfterStop(outcome, in: environment, runner: services.runner)
-                        return
+                        return try await pressRecording(action, in: environment)
                     } catch
                         where error.code == KnotError.appNotInForeground.code
                         || error.code == KnotError.microphonePermissionRefused.code
@@ -183,8 +194,7 @@
                         try await pressRecording(.stop, in: environment)
                     }
                     if case .stopped = outcome {
-                        await drainAfterStop(outcome, in: environment, runner: services.runner)
-                        return
+                        return outcome
                     }
                 }
 
@@ -207,7 +217,7 @@
                 guard await services.isActive(in: environment) else {
                     throw IntentFailure(.knot(KnotError.appNotInForeground))
                 }
-                _ = try await IntentFailure.ports { () async throws(KnotError) in
+                return try await IntentFailure.ports { () async throws(KnotError) in
                     try await pressRecording(.start, in: environment)
                 }
             }
