@@ -10,6 +10,7 @@ enum LinkPayload {
     static func context(_ context: LinkContext) -> [String: Any] {
         var payload: [String: Any] = ["windowSeconds": Int(context.window.length)]
         payload["joinableCaptureEndedAt"] = context.joinableCaptureEndedAt
+        if context.heldOpenByCapture { payload["heldOpenByCapture"] = true }
         return payload
     }
 
@@ -19,7 +20,9 @@ enum LinkPayload {
         else { return nil }
         let date = payload["joinableCaptureEndedAt"] as? Date
         if let date, !date.timeIntervalSinceReferenceDate.isFinite { return nil }
-        return LinkContext(joinableCaptureEndedAt: date, window: window)
+        return LinkContext(
+            joinableCaptureEndedAt: date, window: window,
+            heldOpenByCapture: payload["heldOpenByCapture"] as? Bool ?? false)
     }
 
     /// NSError also carries failures from outside WatchConnectivity. Treat unfamiliar codes

@@ -102,7 +102,7 @@ let package = Package(
             [
                 "KnotCore", "KnotStore", "KnotAudio", "KnotCapture", "KnotSpeech", "KnotCleanup",
                 "KnotInk", "KnotSync", "KnotIntents", "KnotExport", "KnotUI", "KnotFakes",
-                .target(name: "KnotLink", condition: .when(platforms: [.iOS])),
+                "KnotLink",
                 .target(name: "KnotAgent", condition: .when(platforms: [.macOS])),
             ]
         ),
@@ -153,7 +153,7 @@ let package = Package(
                 "KnotApp", "KnotCore", "KnotStore", "KnotAudio", "KnotCapture", "KnotSpeech",
                 "KnotCleanup", "KnotInk", "KnotSync", "KnotIntents", "KnotExport", "KnotUI",
                 "KnotTestSupport", "KnotFakes",
-                .target(name: "KnotLink", condition: .when(platforms: [.iOS])),
+                "KnotLink",
                 .target(name: "KnotAgent", condition: .when(platforms: [.macOS])),
             ]
         ),
@@ -165,7 +165,7 @@ let package = Package(
                 "KnotApp", "KnotCore", "KnotStore", "KnotAudio", "KnotCapture", "KnotSpeech",
                 "KnotCleanup", "KnotInk", "KnotSync", "KnotIntents", "KnotExport", "KnotUI",
                 "KnotTestSupport", "KnotFakes", grdb,
-                .target(name: "KnotLink", condition: .when(platforms: [.iOS])),
+                "KnotLink",
                 .target(name: "KnotAgent", condition: .when(platforms: [.macOS])),
             ]
         ),

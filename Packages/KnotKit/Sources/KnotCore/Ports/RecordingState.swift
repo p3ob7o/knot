@@ -70,7 +70,12 @@ public struct RecordingActivityContent: Hashable, Sendable, Codable {
     /// When the content is out of date if nothing updates it (docs/architecture.md §8).
     public var staleDate: Date?
 
-    public init(phase: RecordingActivityPhase, startedAt: Date, staleDate: Date? = nil) {
+    public var continuesNote: Bool
+
+    public init(
+        phase: RecordingActivityPhase, startedAt: Date, staleDate: Date? = nil, continuesNote: Bool = false
+    ) {
+        self.continuesNote = continuesNote
         self.phase = phase
         self.startedAt = startedAt
         self.staleDate = staleDate

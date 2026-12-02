@@ -183,6 +183,53 @@ struct LifecycleEventTests {
         if speechHeld { #expect(speech.waiting == 1) }
     }
 
+    @Test func movingToBackgroundRequestsGraceForForegroundWork() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let transcriber = PausedTranscriber()
+        defer { transcriber.release.finish() }
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        let composition = folder.compose(seams: seams)
+        try await WiringTests.earlierStore(folder, deviceID: composition.deviceID) { store in
+            _ = try await WiringTests.storedRecording(in: store, ids: SystemIDGenerator())
+        }
+        _ = try #require(await launch(composition))
+        await SuiteWait.until("foreground work starts") { transcriber.starts.value == 1 }
+        lifecycle.send(.wentToBackground)
+        await SuiteWait.until("the composition requests a background grant") { grants.value == 1 }
+    }
+
+    @Test func aColdBackgroundLaunchLeavesProcessingToTheExplicitDrain() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle(inForeground: false)
+        let transcriber = ScriptedTranscriber()
+        transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        let composition = folder.compose(seams: seams)
+        var capture: CaptureID?
+        try await WiringTests.earlierStore(folder, deviceID: composition.deviceID) { store in
+            capture = try await WiringTests.storedRecording(in: store, ids: SystemIDGenerator())
+        }
+        let segment = SegmentID(try #require(capture))
+        _ = try #require(await launch(composition))
+        let queue = composition.environment.queue
+        try await queue.enqueue(segment)
+        #expect(transcriber.runCount == 0)
+        #expect(try await composition.environment.notes.jobs(for: segment).first?.state == .queued)
+        let runner = ScriptedBackgroundRunner(name: "intent")
+        #expect(await queue.drain(using: runner) { _ in } == .idle)
+        #expect(runner.reports.contains { $0.step == .transcribe })
+        #expect(grants.value == 0)
+    }
+
     @Test("A dropped composition is not kept alive by its lifecycle watches")
     func droppedCompositionGoes() async throws {
         let folder = LiveFolder()
@@ -312,4 +359,34 @@ final class WeakComposition: Sendable {
     private let held = Mutex(Reference())
     func set(_ composition: LiveComposition) { held.withLock { $0.value = composition } }
     var alive: Bool { held.withLock { $0.value != nil } }
+}
+
+private struct ObservedBackgroundRunner: BackgroundRunner {
+    let name = "test_grace"
+    let started: EventCount
+
+    func run(_ work: BackgroundWork) async throws(KnotError) {
+        started.add()
+        try await work.body { _ in }
+    }
+}
+
+private struct PausedTranscriber: Transcriber {
+    private let gate = AsyncStream<Void>.makeStream()
+    let starts = EventCount()
+    var release: AsyncStream<Void>.Continuation { gate.continuation }
+    var locale: Locale { Locale(identifier: "en-US") }
+
+    func readiness() async -> TranscriberReadiness { .ready }
+
+    func install(progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) {}
+
+    func transcribe(file: URL, from offset: Duration, budget: Duration?) async throws(KnotError) -> TranscriptionRun {
+        starts.add()
+        var iterator = gate.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        throw KnotError.cancelled
+    }
+
+    func live(_ chunks: AsyncStream<AudioChunk>) -> AsyncStream<LiveTranscriptEvent> { AsyncStream { $0.finish() } }
 }

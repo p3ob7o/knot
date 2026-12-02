@@ -26,6 +26,15 @@ struct KnotIOSApp: App {
 @MainActor
 final class IOSAppDelegate: NSObject, UIApplicationDelegate {
     func application(
+        _ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?
+    ) -> Bool {
+        if application.applicationState == .background {
+            Task { _ = await Shell.processApp.runLaunchSequence() }
+        }
+        return true
+    }
+
+    func application(
         _ application: UIApplication, configurationForConnecting session: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {

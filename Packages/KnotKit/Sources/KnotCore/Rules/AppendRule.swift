@@ -184,7 +184,14 @@ public struct PlacementForecast: Hashable, Sendable {
     /// Whether a capture holds the window open at the time being evaluated.
     public var heldOpenByCapture: Bool
 
-    public init(decision: AppendDecision, closesAt: Date? = nil, heldOpenByCapture: Bool = false) {
+    /// The window from the same store snapshot as the decision.
+    public var appendWindow: AppendWindow
+
+    public init(
+        decision: AppendDecision, closesAt: Date? = nil, heldOpenByCapture: Bool = false,
+        appendWindow: AppendWindow = .default
+    ) {
+        self.appendWindow = appendWindow
         self.decision = decision
         self.closesAt = closesAt
         self.heldOpenByCapture = heldOpenByCapture

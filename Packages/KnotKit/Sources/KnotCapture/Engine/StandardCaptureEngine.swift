@@ -101,6 +101,8 @@ public actor StandardCaptureEngine: CaptureEngine {
         /// When the recorder's `start` returned, by the engine's clock: when the recording went live
         /// (`CaptureState.liveSince`). Cleared once the recorder's stop has returned.
         var liveSince: Date?
+        var activityContent: RecordingActivityContent?
+        var activityHeartbeat: Task<Void, Never>?
     }
 
     private let notes: any NoteStore
@@ -120,6 +122,9 @@ public actor StandardCaptureEngine: CaptureEngine {
     private let transcriber: (any Transcriber)?
     private let recordingState: (any RecordingStateStore)?
     private let cues: (any CueEmitter)?
+    private let recordingActivity: (any RecordingActivity)?
+    private let lifecycle: (any Lifecycle)?
+    private var orphanCleanup: Task<Int, Never>?
     private let log: KnotLog
     #if DEBUG || KNOT_FAKES
         /// The kill-point hook of the kill tests and the soak, which only a debug build or one
@@ -167,6 +172,7 @@ public actor StandardCaptureEngine: CaptureEngine {
         locations: StoreLocations, layer: any FileLayer, deadline: StoreDeadline = .standard,
         ingest: InboxIngest? = nil, transcriber: (any Transcriber)? = nil,
         recordingState: (any RecordingStateStore)? = nil, cues: (any CueEmitter)? = nil,
+        recordingActivity: (any RecordingActivity)? = nil, lifecycle: (any Lifecycle)? = nil,
         log: KnotLog = KnotLog(.capture)
     ) {
         self.notes = notes
@@ -186,6 +192,8 @@ public actor StandardCaptureEngine: CaptureEngine {
         self.transcriber = transcriber
         self.recordingState = recordingState
         self.cues = cues
+        self.recordingActivity = recordingActivity
+        self.lifecycle = lifecycle
         self.log = log
     }
 
@@ -213,6 +221,10 @@ public actor StandardCaptureEngine: CaptureEngine {
             killPoints.set(killPoint, stops: stopsInsideWrite)
         }
     #endif
+
+    deinit {
+        for entry in entries.values { entry.activityHeartbeat?.cancel() }
+    }
 
     /// Awaits the kill-point hook at `point`. A release build has no hook, and this does nothing.
     private func reach(_ point: EngineKillPoint, _ capture: CaptureID) async {
@@ -434,6 +446,7 @@ public actor StandardCaptureEngine: CaptureEngine {
             // nothing. Its request names the capture it follows, so the recorder's first manifest
             // write carries the link that every later item carries too (finding 54).
             if request.kind == .voice {
+                try await startActivity(for: id)
                 try await startRecorder(id)
                 await reach(.afterRecordingManifest, id)
             }
@@ -565,9 +578,12 @@ public actor StandardCaptureEngine: CaptureEngine {
             try await saveTyped(capture, ending: endedAt ?? clock.now())
             await reach(.afterTypedEnd, capture)
         default:
+            await saveActivity(for: capture)
             do throws(KnotError) {
                 try await endRecording(capture, at: endedAt)
+                await finishActivity(for: capture, phase: entries[capture]?.outcome == .stored ? .saved : .failed)
             } catch {
+                await finishActivity(for: capture, phase: .failed)
                 // The recorder has stopped, and the capture stays open: a write of its item failed.
                 // Its state says so, without the time it went live, so that a surface that did not
                 // start the recording learns that the microphone is no longer live.
@@ -603,7 +619,13 @@ public actor StandardCaptureEngine: CaptureEngine {
                 }
                 await reach(.afterDiscard, capture)
             default:
-                try await discardRecording(capture)
+                do throws(KnotError) {
+                    try await discardRecording(capture)
+                } catch {
+                    await finishActivity(for: capture, phase: .failed)
+                    throw error
+                }
+                await finishActivity(for: capture, phase: .failed, dismissAfter: .zero)
             }
             return publish(capture)
         }
@@ -804,6 +826,86 @@ public actor StandardCaptureEngine: CaptureEngine {
 
     // MARK: Recordings
 
+    /// Before this process requests an activity, finish the ones a former process left.
+    public func endOrphanedActivities() async {
+        guard let recordingActivity else { return }
+        if orphanCleanup == nil {
+            orphanCleanup = Task { await recordingActivity.endAll(except: nil) }
+        }
+        _ = await orphanCleanup?.value
+    }
+
+    private func startActivity(for id: CaptureID) async throws(KnotError) {
+        guard let recordingActivity, let entry = entries[id], entry.surface == .intent else { return }
+        await endOrphanedActivities()
+        let content = RecordingActivityContent(
+            phase: .recording, startedAt: entry.startedAt,
+            staleDate: clock.now().addingTimeInterval(RecordingStateSnapshot.freshness),
+            continuesNote: entry.follows != nil)
+        do throws(RecordingActivityError) {
+            try recordingActivity.start(captureID: id, content: content)
+        } catch {
+            log.capture(id, "recording_activity_not_started", level: .notice)
+            // App Intents can retry in the foreground when ActivityKit refuses a background start.
+            if lifecycle?.isInForeground == false {
+                entries[id] = nil
+                recorderRefused.insert(id)
+                throw KnotError.appNotInForeground.about(capture: id)
+            }
+            return
+        }
+        entries[id]?.activityContent = content
+    }
+
+    private func startActivityHeartbeat(for id: CaptureID, joinedExistingNote: Bool) {
+        guard let activity = recordingActivity, var content = entries[id]?.activityContent,
+            let state = recordingState
+        else { return }
+        content.continuesNote = joinedExistingNote
+        entries[id]?.activityContent = content
+        let launch = launchID
+        entries[id]?.activityHeartbeat = Task {
+            var lastHeartbeat: Date?
+            while !Task.isCancelled {
+                let snapshot = state.read()
+                if snapshot.captureID == id, snapshot.ownerLaunch == launch,
+                    let heartbeat = snapshot.heartbeat, heartbeat != lastHeartbeat
+                {
+                    content.staleDate = heartbeat.addingTimeInterval(RecordingStateSnapshot.freshness)
+                    await activity.update(captureID: id, content)
+                    lastHeartbeat = heartbeat
+                }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+    }
+
+    private func saveActivity(for id: CaptureID) async {
+        guard var content = entries[id]?.activityContent else { return }
+        await stopActivityHeartbeat(for: id)
+        content.phase = .saving
+        content.staleDate = clock.now().addingTimeInterval(RecordingStateSnapshot.freshness)
+        await recordingActivity?.update(captureID: id, content)
+    }
+
+    private func finishActivity(for id: CaptureID, phase: RecordingActivityPhase, dismissAfter: Duration = .seconds(4))
+        async
+    {
+        guard var content = entries[id]?.activityContent else { return }
+        entries[id]?.activityContent = nil
+        await stopActivityHeartbeat(for: id)
+        content.phase = phase
+        content.staleDate = nil
+        await recordingActivity?.end(captureID: id, content, dismissAfter: dismissAfter)
+    }
+
+    private func stopActivityHeartbeat(for id: CaptureID) async {
+        let task = entries[id]?.activityHeartbeat
+        entries[id]?.activityHeartbeat = nil
+        task?.cancel()
+        await task?.value
+    }
+
     /// Starts the recorder, which writes the manifest before the first sample: a recording's
     /// first durable write. A start that fails leaves no capture.
     private func startRecorder(_ id: CaptureID) async throws(KnotError) {
@@ -816,6 +918,7 @@ public actor StandardCaptureEngine: CaptureEngine {
                     captureID: id, launchID: launchID, origin: origin(entry.surface), placement: entry.placement,
                     shownNote: entry.shownNote, followsCaptureID: entry.follows))
         } catch {
+            await finishActivity(for: id, phase: .failed, dismissAfter: .zero)
             entries[id] = nil
             log.failure(error.about(capture: id), "recording_not_started")
             throw error.about(capture: id)
@@ -837,6 +940,7 @@ public actor StandardCaptureEngine: CaptureEngine {
     private func recordRecording(_ id: CaptureID, sameWay: Bool) async throws(KnotError) -> CaptureState {
         guard let entry = entries[id] else { throw KnotError.notFound.about(capture: id) }
         if sameWay {
+            startActivityHeartbeat(for: id, joinedExistingNote: entry.follows != nil)
             log.capture(id, "recording_began", .flag("store_path", false))
             return publish(id)
         }
@@ -850,6 +954,9 @@ public actor StandardCaptureEngine: CaptureEngine {
         } else {
             fallBack(id, answer)
         }
+        let joined =
+            if case .answered(let receipt) = answer { receipt.joinedExistingNote } else { entry.follows != nil }
+        startActivityHeartbeat(for: id, joinedExistingNote: joined)
         log.capture(id, "recording_began", .flag("store_path", entries[id]?.path == .store))
         return publish(id)
     }
@@ -1341,7 +1448,8 @@ public actor StandardCaptureEngine: CaptureEngine {
             captureID: id, kind: entry?.kind ?? .typed, noteID: entry?.path == .store ? entry?.noteID : nil,
             outcome: outcome, path: entry?.path ?? .store, durableRevision: entry?.durableRevision ?? 0,
             recordingEnding: ended ? entry?.stopEnding.flatMap { RecordingEndReason($0) } : nil,
-            liveSince: voice && outcome == .open ? entry?.liveSince : nil)
+            liveSince: voice && outcome == .open ? entry?.liveSince : nil,
+            recordingSurface: voice ? entry?.surface : nil)
     }
 
     @discardableResult

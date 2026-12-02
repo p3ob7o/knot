@@ -731,17 +731,24 @@ step_packaging() {
     # its widget extension. The App Shortcuts, which Apps/Shared/KnotShortcuts.swift provides,
     # reach the iOS app's and the Mac app's: a provider in the package reaches neither.
     intent_in() { tool app-intents --metadata "$1/Metadata.appintents/extract.actionsdata" --action CreateNoteIntent; }
-    shortcuts_in() { tool app-intents --metadata "$1/Metadata.appintents/extract.actionsdata" --shortcuts; }
+    recording_shortcuts_in() {
+        local listing action
+        listing="$(tool app-intents --metadata "$1/Metadata.appintents/extract.actionsdata" --shortcuts)" || return 1
+        for action in StartRecordingIntent StopRecordingIntent OpenCaptureIntent OpenSearchIntent; do
+            printf '%s\n' "$listing" | grep -qw "$action" || return 1
+        done
+        printf '%s\n' "$listing"
+    }
     check "CreateNoteIntent, declared in KnotIntents, in the iOS app's metadata" intent_in "$ios" || failed=1
     check "the same intent in the widget extension's metadata" intent_in "$ios/PlugIns/Widgets-iOS.appex" || failed=1
-    check "the iOS app's App Shortcuts are not empty" shortcuts_in "$ios" || failed=1
-    check "the Mac app's App Shortcuts are not empty" shortcuts_in "$mac/Contents/Resources" || failed=1
+    check "the iOS app's recording and open App Shortcuts" recording_shortcuts_in "$ios" || failed=1
+    check "the Mac app's recording and open App Shortcuts" recording_shortcuts_in "$mac/Contents/Resources" || failed=1
 
     activity_in() {
         local f
         while IFS= read -r -d '' f; do
             nm "$f" 2>/dev/null | xcrun swift-demangle |
-                grep -e "KnotIntents.KnotPlaceholderActivityAttributes" >/dev/null && return 0
+                grep -e "KnotIntents.KnotRecordingAttributes" -e "KnotIntents.KnotPlaceholderActivityAttributes" >/dev/null && return 0
         done < <(macho_files "$1")
         return 1
     }

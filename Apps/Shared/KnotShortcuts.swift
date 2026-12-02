@@ -2,9 +2,7 @@
     import AppIntents
     import KnotIntents
 
-    /// The App Shortcuts of the text intents, with their phrases: "New note", "Append to note"
-    /// and "Search notes" (docs/product-spec.md §6). The recording intents add theirs with
-    /// WP-19's second pull request.
+    /// Shortcuts available in the iPhone, iPad and Mac apps (docs/architecture.md §14).
     struct KnotShortcuts: AppShortcutsProvider {
         static var appShortcuts: [AppShortcut] {
             AppShortcut(
@@ -31,6 +29,29 @@
                     "Find notes in \(.applicationName)",
                 ],
                 shortTitle: "Search Notes",
+                systemImageName: "magnifyingglass")
+            AppShortcut(
+                intent: StartRecordingIntent(),
+                phrases: [
+                    "Start recording in \(.applicationName)",
+                    "Record a note in \(.applicationName)",
+                ],
+                shortTitle: "Start Recording",
+                systemImageName: "mic")
+            AppShortcut(
+                intent: StopRecordingIntent(),
+                phrases: ["Stop recording in \(.applicationName)"],
+                shortTitle: "Stop Recording",
+                systemImageName: "stop.circle")
+            AppShortcut(
+                intent: OpenCaptureIntent(),
+                phrases: ["Open capture in \(.applicationName)"],
+                shortTitle: "Open Capture",
+                systemImageName: "square.and.pencil")
+            AppShortcut(
+                intent: OpenSearchIntent(),
+                phrases: ["Open search in \(.applicationName)"],
+                shortTitle: "Open Search",
                 systemImageName: "magnifyingglass")
         }
     }

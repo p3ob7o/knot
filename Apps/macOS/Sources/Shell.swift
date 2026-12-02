@@ -1,4 +1,3 @@
-import AppIntents
 import AppKit
 import KnotApp
 import KnotCore
@@ -88,7 +87,6 @@ final class Shell {
         }
         cues.receive = { [weak recording] cue in recording?.cue(cue) }
         KnotIntentEnvironment.register(environment, in: .shared)
-        AppDependencyManager.shared.add(dependency: recording)
     }
 
     /// Opens a note from the stream in the detail column.

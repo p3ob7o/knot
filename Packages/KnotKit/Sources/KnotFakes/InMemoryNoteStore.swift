@@ -246,9 +246,11 @@
         ) -> PlacementForecast {
             var scratch = state
             do {
-                return try placement(request, kind: kind, surface: surface, in: &scratch, predicting: true)
+                var forecast = try placement(request, kind: kind, surface: surface, in: &scratch, predicting: true)
+                forecast.appendWindow = window
+                return forecast
             } catch {
-                return PlacementForecast(decision: .refused(error))
+                return PlacementForecast(decision: .refused(error), appendWindow: window)
             }
         }
 

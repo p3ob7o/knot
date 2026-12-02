@@ -106,7 +106,9 @@ extension NoteStoreContract {
     private static func forecastsClosedOrOff(_ make: NoteStoreFactory) async throws {
         let disabled = await Harness(make, window: .off)
         _ = try await disabled.store.record(disabled.typed("Finished capture", from: 0, to: 1))
-        #expect(try await cliForecast(disabled, at: 2) == PlacementForecast(decision: .newNote(.appendingOff)))
+        #expect(
+            try await cliForecast(disabled, at: 2)
+                == PlacementForecast(decision: .newNote(.appendingOff), appendWindow: .off))
 
         let noteID: NoteID = Harness.fixedID(10)
         var note = Build.note(noteID, at: Harness.base)

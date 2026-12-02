@@ -2,6 +2,7 @@ import Foundation
 import KnotCore
 import Observation
 import SwiftUI
+import WidgetKit
 
 /// Open intents and URLs use the same navigation request. An intent can arrive before
 /// SwiftUI has attached the window.
@@ -88,5 +89,28 @@ final class IOSCueEmitter: CueEmitter {
 
     private func presentNextPulse() {
         if pulse == nil, !queued.isEmpty { pulse = queued.removeFirst() }
+    }
+}
+
+/// Reloads the recording control only on a phase change, after its shared snapshot is written.
+struct IOSControlRecordingState: RecordingStateStore {
+    let store: any RecordingStateStore
+    let reload: @Sendable () -> Void
+
+    init(store: any RecordingStateStore, reload: @escaping @Sendable () -> Void = Self.reloadControl) {
+        self.store = store
+        self.reload = reload
+    }
+
+    func read() -> RecordingStateSnapshot { store.read() }
+
+    func write(_ snapshot: RecordingStateSnapshot) {
+        let changed = store.read().phase != snapshot.phase
+        store.write(snapshot)
+        if changed { reload() }
+    }
+
+    private static func reloadControl() {
+        DispatchQueue.main.async { ControlCenter.shared.reloadControls(ofKind: "knot.record") }
     }
 }

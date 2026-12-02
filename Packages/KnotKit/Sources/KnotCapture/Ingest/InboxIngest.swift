@@ -282,6 +282,11 @@ public actor InboxIngest {
             // intact one replaces a damaged copy (docs/architecture.md §12).
             let digest = InboxItems.sha256(payload)
             if let expected = manifest.payloadSHA256, expected != digest {
+                // The Watch receiver has already exhausted its mismatch retries. A capture
+                // already stored remains authoritative if a damaged duplicate arrives.
+                if manifest.origin.surface == .watch {
+                    return await keep(id, reason: KnotError.checksumMismatch.code)
+                }
                 return .kept(KnotError.checksumMismatch.code)
             }
             if let damaged = stored, damaged.sha256 != digest {

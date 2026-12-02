@@ -218,10 +218,13 @@ public final class NoteRepository: NoteStore {
         async throws(KnotError) -> PlacementForecast
     {
         try await read { tx in
+            let window = try tx.window()
             do {
-                return try tx.placementForecast(request, kind: kind, surface: surface, predicting: true)
+                var forecast = try tx.placementForecast(request, kind: kind, surface: surface, predicting: true)
+                forecast.appendWindow = window
+                return forecast
             } catch let error as KnotError {
-                return PlacementForecast(decision: .refused(error))
+                return PlacementForecast(decision: .refused(error), appendWindow: window)
             }
         }
     }

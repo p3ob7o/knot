@@ -109,6 +109,7 @@ final class BackgroundTaskBackend {
     private(set) var begins = 0
     private(set) var ends = 0
     var refuses = false
+    var didBegin: (@Sendable () -> Void)?
     var expiresOnBegin = false
     private var expiration: (@MainActor () -> Void)?
 
@@ -116,6 +117,7 @@ final class BackgroundTaskBackend {
 
     func begin(_ expiration: @escaping @MainActor () -> Void) -> (@MainActor () -> Void)? {
         begins += 1
+        didBegin?()
         guard !refuses else { return nil }
         self.expiration = expiration
         if expiresOnBegin { expire() }

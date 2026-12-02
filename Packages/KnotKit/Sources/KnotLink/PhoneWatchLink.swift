@@ -49,11 +49,12 @@ public final class PhoneWatchLink: Sendable {
     /// Publishes an append forecast using the same read-only placement rule as the phone.
     /// The caller supplies its local source identity. The forecast itself contains no IDs.
     public func publishForecast(environment: AppEnvironment, source: SegmentOrigin) async throws(KnotError) {
-        let window = try await environment.settings.load().appendWindow
         let request = AppendRequest(
             startedAt: environment.clock.now(), placement: .window, arrival: .late, source: source)
         let forecast = try await environment.notes.predictPlacementForecast(request, kind: .voice, surface: .watch)
+        let window = forecast.appendWindow
         let end = forecast.closesAt?.addingTimeInterval(-window.length)
-        try transport.updateContext(LinkContext(joinableCaptureEndedAt: end, window: window))
+        try transport.updateContext(
+            LinkContext(joinableCaptureEndedAt: end, window: window, heldOpenByCapture: forecast.heldOpenByCapture))
     }
 }

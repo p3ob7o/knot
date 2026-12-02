@@ -193,15 +193,20 @@ public struct LinkContext: Hashable, Sendable {
     /// The append window.
     public var window: AppendWindow
 
-    public init(joinableCaptureEndedAt: Date?, window: AppendWindow) {
+    /// The current phone capture holds the note open until the phone sends a new forecast.
+    public var heldOpenByCapture: Bool
+
+    public init(joinableCaptureEndedAt: Date?, window: AppendWindow, heldOpenByCapture: Bool = false) {
         self.joinableCaptureEndedAt = joinableCaptureEndedAt
         self.window = window
+        self.heldOpenByCapture = heldOpenByCapture
     }
 
     /// True when a recording started at `date` would continue a note, as the Watch forecasts
     /// it: by the append window's own rule, so that a gap made negative by two clocks slightly
     /// apart forecasts what the iPhone will decide.
     public func continuesNote(at date: Date) -> Bool {
+        if heldOpenByCapture { return !window.isOff }
         guard let ended = joinableCaptureEndedAt else { return false }
         return window.contains(gap: date.timeIntervalSince(ended))
     }

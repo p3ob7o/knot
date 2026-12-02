@@ -17,11 +17,11 @@ import Synchronization
 /// process starts in the foreground, as an app does when it is launched.
 public final class SystemLifecycle: NSObject, Lifecycle {
     private struct State {
-        var inForeground = true
+        var inForeground: Bool
         var watchers: [UUID: AsyncStream<LifecycleEvent>.Continuation] = [:]
     }
 
-    private let state = Mutex(State())
+    private let state: Mutex<State>
     private let center: NotificationCenter
 
     /// The notification of each event, as this platform names it.
@@ -44,7 +44,8 @@ public final class SystemLifecycle: NSObject, Lifecycle {
     }
 
     /// - Parameter center: the notification centre the application posts to; a test passes its own.
-    public init(center: NotificationCenter = .default) {
+    public init(center: NotificationCenter = .default, initiallyInForeground: Bool = true) {
+        self.state = Mutex(State(inForeground: initiallyInForeground))
         self.center = center
         super.init()
         for (name, _) in Self.names {

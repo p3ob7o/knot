@@ -7,15 +7,13 @@ import KnotCore
 import KnotExport
 import KnotInk
 import KnotIntents
+import KnotLink
 import KnotSpeech
 import KnotStore
 import KnotSync
 import KnotUI
 import Synchronization
 
-#if os(iOS)
-    import KnotLink
-#endif
 #if os(macOS)
     import KnotAgent
 #endif
@@ -69,6 +67,8 @@ public final class LiveComposition: Sendable {
         public var stepFailure: (@Sendable (LaunchStep) -> KnotError?)?
         /// The device-only install identity, instead of the app's Keychain.
         public var installIdentity: (any InstallIdentity)?
+        public var watchTransport: (any LinkTransport)?
+        public var processingBackgroundRunner: (any BackgroundRunner)?
 
         public init(
             input: (any AudioInput)? = nil, transcriber: (any Transcriber)? = nil,
@@ -80,7 +80,8 @@ public final class LiveComposition: Sendable {
             speechCameForward: (@Sendable (AppEnvironment) async -> Void)? = nil,
             cameForwardHandled: (@Sendable () -> Void)? = nil,
             stepFailure: (@Sendable (LaunchStep) -> KnotError?)? = nil,
-            installIdentity: (any InstallIdentity)? = nil
+            installIdentity: (any InstallIdentity)? = nil, watchTransport: (any LinkTransport)? = nil,
+            processingBackgroundRunner: (any BackgroundRunner)? = nil
         ) {
             self.input = input
             self.transcriber = transcriber
@@ -98,6 +99,8 @@ public final class LiveComposition: Sendable {
             self.cameForwardHandled = cameForwardHandled
             self.stepFailure = stepFailure
             self.installIdentity = installIdentity
+            self.watchTransport = watchTransport
+            self.processingBackgroundRunner = processingBackgroundRunner
         }
     }
 
@@ -127,10 +130,13 @@ public final class LiveComposition: Sendable {
     let ids: any IDGenerator
     let layer: any FileLayer
     let gatedQueue: LaunchGatedQueue?
+    let captureEngine: StandardCaptureEngine?
     /// Whether this launch's recovery has run, which decides when `Inbox/`'s items of earlier
     /// launches may be ingested.
     let recoveryLatch: RecoveryLatch
     let ingest: InboxIngest?
+    let phoneWatchLink: PhoneWatchLink?
+    let processingBackgroundRunner: (any BackgroundRunner)?
     private let sequence = LaunchSequenceBox()
 
     /// - Parameter shell: the ports the app shell implements. They are in the environment before
@@ -151,6 +157,11 @@ public final class LiveComposition: Sendable {
         self.timings = timings
         self.launchID = ids.make()
         self.backgroundTime = seams.backgroundTime ?? SystemBackgroundTime()
+        #if os(iOS)
+            self.processingBackgroundRunner = seams.processingBackgroundRunner ?? UIKitBackgroundRunner()
+        #else
+            self.processingBackgroundRunner = seams.processingBackgroundRunner
+        #endif
 
         var environment = AppEnvironment.unavailable
         environment.clock = clock
@@ -159,7 +170,7 @@ public final class LiveComposition: Sendable {
         environment = shell.apply(to: environment)
         // The app's foreground and background events (docs/architecture.md §5), which the launch
         // sequence wires to the modules' calls for the app coming forward.
-        environment.lifecycle = seams.lifecycle ?? SystemLifecycle()
+        environment.lifecycle = seams.lifecycle ?? shell.lifecycle ?? SystemLifecycle()
 
         let locations: StoreLocations
         do throws(KnotError) {
@@ -193,8 +204,10 @@ public final class LiveComposition: Sendable {
             self.locations = nil
             self.locationsError = error
             self.gatedQueue = nil
+            self.captureEngine = nil
             self.recoveryLatch = RecoveryLatch()
             self.ingest = nil
+            self.phoneWatchLink = nil
             self.environment = Self.wireModules(environment, gate: gate, seams: seams)
             sequence.make(for: self)
             return
@@ -216,7 +229,8 @@ public final class LiveComposition: Sendable {
         seams.wiring?("KnotAudio", environment)
         environment = KnotAudioLive.wire(
             environment, locations: locations, input: seams.input ?? MicrophoneInput(),
-            recordingState: Self.recordingDefaults(configuration, locations: locations, localSuite: launchStateSuite))
+            recordingState: Self.recordingDefaults(configuration, locations: locations, localSuite: launchStateSuite),
+            wrapRecordingState: shell.wrapRecordingState)
         if let recorder = seams.recorder { environment.recorder = recorder }
         seams.wiring?("KnotSpeech", environment)
         environment = KnotSpeechLive.wire(environment)
@@ -234,6 +248,20 @@ public final class LiveComposition: Sendable {
             notes: environment.notes, assets: environment.assets, recorder: environment.recorder, queue: gatedQueue,
             clock: clock, launchID: launchID, locations: locations, layer: layer,
             holds: { [recoveryLatch] manifest in recoveryLatch.holds(manifest, launch: launch) })
+        let receive: @Sendable (CaptureID) async -> Void = { capture in
+            guard case .open = gate.phase, recoveryLatch.ingestsOnEvent() else { return }
+            _ = await ingest.ingest(capture)
+        }
+        if let transport = seams.watchTransport {
+            self.phoneWatchLink = KnotLinkLive.wire(
+                locations: locations, layer: layer, transport: transport, ingest: receive)
+        } else {
+            #if os(iOS)
+                self.phoneWatchLink = KnotLinkLive.wire(locations: locations, layer: layer, ingest: receive)
+            #else
+                self.phoneWatchLink = nil
+            #endif
+        }
         // This engine owns captures that start before the store opens. It keeps their session
         // state for the whole launch. Its initializer takes a fixed origin, so a rotated ID
         // reaches it on the next launch.
@@ -241,7 +269,9 @@ public final class LiveComposition: Sendable {
             notes: environment.notes, assets: environment.assets, recorder: environment.recorder, queue: gatedQueue,
             clock: clock, ids: ids, deviceID: deviceID, launchID: launchID, locations: locations, layer: layer,
             deadline: seams.deadline, ingest: ingest, transcriber: environment.transcriber,
-            recordingState: environment.recordingState, cues: environment.cues)
+            recordingState: environment.recordingState, cues: environment.cues,
+            recordingActivity: shell.recordingActivity, lifecycle: environment.lifecycle)
+        self.captureEngine = engine
         environment.engine = TimedCaptureEngine(inner: engine, timings: timings)
         self.gatedQueue = gatedQueue
         self.ingest = ingest
@@ -328,11 +358,14 @@ public final class LiveComposition: Sendable {
             KnotLog(.app).log(.notice, "launch_device_id_from_store")
         }
         // The queue runs only the jobs owned by this device (docs/architecture.md §11).
+        let lifecycle = environment.lifecycle
+        let managesBackgroundProcessing = processingBackgroundRunner != nil
         gatedQueue?.install(
             StandardProcessingQueue(
                 notes: environment.notes, assets: environment.assets, transcriber: environment.transcriber,
                 cleaner: environment.cleaner, clock: clock, ids: ids, device: authoritativeID,
-                autoDrain: StraightThroughRunner()))
+                autoDrain: StraightThroughRunner(),
+                autoDrainWhen: { !managesBackgroundProcessing || lifecycle.isInForeground }))
         gate.open(.init(opened: opened))
     }
 
@@ -452,14 +485,19 @@ public struct ShellPorts: Sendable {
     public var cues: (any CueEmitter)?
     public var surfaces: (any SurfaceRouter)?
     public var recordingActivity: (any RecordingActivity)?
+    public var lifecycle: (any Lifecycle)?
+    public var wrapRecordingState: (@Sendable (any RecordingStateStore) -> any RecordingStateStore)?
 
     public init(
         cues: (any CueEmitter)? = nil, surfaces: (any SurfaceRouter)? = nil,
-        recordingActivity: (any RecordingActivity)? = nil
+        recordingActivity: (any RecordingActivity)? = nil, lifecycle: (any Lifecycle)? = nil,
+        wrapRecordingState: (@Sendable (any RecordingStateStore) -> any RecordingStateStore)? = nil
     ) {
         self.cues = cues
         self.surfaces = surfaces
         self.recordingActivity = recordingActivity
+        self.lifecycle = lifecycle
+        self.wrapRecordingState = wrapRecordingState
     }
 
     func apply(to environment: AppEnvironment) -> AppEnvironment {

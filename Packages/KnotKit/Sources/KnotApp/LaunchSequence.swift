@@ -96,10 +96,22 @@ public actor LaunchSequence {
     private var speechWatch: Task<Void, Never>?
     private var lifecycleWatch: Task<Void, Never>?
     private var speechForwardWatch: Task<Void, Never>?
+    private var backgroundWatch: Task<Void, Never>?
+    private var forecastWatches: [Task<Void, Never>] = []
+    private var forecastRefresh: AsyncStream<Void>.Continuation?
 
     init(composition: LiveComposition) {
         self.composition = composition
         self.breaker = LaunchBreaker(storage: composition.launchState)
+    }
+
+    deinit {
+        speechWatch?.cancel()
+        lifecycleWatch?.cancel()
+        speechForwardWatch?.cancel()
+        backgroundWatch?.cancel()
+        for watch in forecastWatches { watch.cancel() }
+        forecastRefresh?.finish()
     }
 
     /// Runs the steps, once.
@@ -117,10 +129,12 @@ public actor LaunchSequence {
 
     private func steps() async -> LaunchReport {
         watchLifecycle()
+        await composition.phoneWatchLink?.activate()
         var report = LaunchReport(steps: [], storeProblem: nil, recovered: [:])
         let opened = await step(.openStore, into: &report) { () throws(KnotError) -> Void in
             try await self.openStore()
         }
+        await composition.captureEngine?.endOrphanedActivities()
         if case .failed(let code) = opened { report.storeProblem = code }
         if case .skipped = opened {
             composition.gate.fail(KnotError.storeNotOpen)
@@ -150,6 +164,7 @@ public actor LaunchSequence {
         // items in its order; it is answered now, once, for an item that came after recovery's own
         // ingest had looked (`RecoveryLatch.end()`).
         if composition.recoveryLatch.end() { _ = await composition.ingest?.ingestAll() }
+        await watchForecast()
         _ = await step(.resumeJobs, into: &report) { () throws(KnotError) -> Void in
             try await self.resumeJobs()
         }
@@ -304,14 +319,23 @@ public actor LaunchSequence {
         let lifecycle = composition.environment.lifecycle
         let events = lifecycle.events()
         let speechEvents = lifecycle.events()
+        if let runner = composition.processingBackgroundRunner, let queue = composition.gatedQueue {
+            let backgroundEvents = lifecycle.events()
+            backgroundWatch = Task {
+                for await event in backgroundEvents where event == .wentToBackground {
+                    await queue.finishForegroundWork(using: runner)
+                }
+            }
+        }
         // Weak: a composition that is dropped, as a test drops one to stand for a kill, must not
         // be kept alive by its own watches, with a queue that could still run jobs.
-        lifecycleWatch = Task { [weak composition = self.composition] in
+        lifecycleWatch = Task { [weak self, weak composition = self.composition] in
             for await event in events where event == .cameForward {
                 guard let composition else { return }
                 if case .open = composition.gate.phase, composition.recoveryLatch.ingestsOnEvent() {
                     _ = await composition.ingest?.ingestAll()
                 }
+                await self?.refreshWatchForecast()
                 await composition.gatedQueue?.wake()
                 await KnotSyncLive.appCameForward(composition.environment.sync)
                 composition.seams.cameForwardHandled?()
@@ -322,6 +346,47 @@ public actor LaunchSequence {
                 guard let composition else { return }
                 await (composition.seams.speechCameForward ?? KnotSpeechLive.appCameForward)(composition.environment)
             }
+        }
+    }
+
+    private func watchForecast() async {
+        guard composition.phoneWatchLink != nil else { return }
+        let environment = composition.environment
+        let noteChanges = environment.notes.changeSignals()
+        let settingsChanges = environment.settings.changes()
+        let (refreshes, refresh) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        forecastRefresh = refresh
+        // Subscribe before the first read so a change during publication gets another pass.
+        forecastWatches = [
+            Task {
+                for await _ in noteChanges { refresh.yield() }
+            },
+            Task {
+                var previous: AppendWindow?
+                for await settings in settingsChanges where settings.appendWindow != previous {
+                    previous = settings.appendWindow
+                    refresh.yield()
+                }
+            },
+        ]
+        await publishWatchForecast(for: composition)
+        forecastWatches.append(
+            Task { [weak self, weak composition = self.composition] in
+                for await _ in refreshes {
+                    guard let composition else { return }
+                    await self?.publishWatchForecast(for: composition)
+                }
+            })
+    }
+
+    private func refreshWatchForecast() { forecastRefresh?.yield() }
+
+    private func publishWatchForecast(for composition: LiveComposition) async {
+        do throws(KnotError) {
+            try await composition.phoneWatchLink?.publishForecast(
+                environment: composition.environment, source: .device(composition.deviceID))
+        } catch {
+            log.failure(error, "watch_forecast_not_published", level: .notice)
         }
     }
 
