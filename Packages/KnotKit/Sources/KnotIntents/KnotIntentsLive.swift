@@ -7,7 +7,11 @@ import KnotCore
 /// environment unchanged: KnotIntents fills no port.
 public enum KnotIntentsLive {
     public static func wire(_ environment: AppEnvironment) -> AppEnvironment {
-        KnotIntentEnvironment.register(environment, in: .shared)
+        wire(environment, manager: .shared)
+    }
+
+    static func wire(_ environment: AppEnvironment, manager: AppDependencyManager) -> AppEnvironment {
+        KnotIntentEnvironment.register(environment, in: manager)
         return environment
     }
 }
