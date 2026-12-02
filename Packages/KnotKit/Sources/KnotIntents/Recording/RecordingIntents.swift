@@ -1,4 +1,4 @@
-#if os(iOS) || os(macOS)
+#if os(iOS) || os(macOS) || os(watchOS)
     import AppIntents
     import Foundation
     import KnotCore
@@ -42,6 +42,9 @@
         public static var supportedModes: IntentModes {
             #if os(iOS)
                 [.background, .foreground(.dynamic)]
+            #elseif os(watchOS)
+                // SP-2 requires a foreground handoff to the Watch app's recorder.
+                [.foreground(.immediate)]
             #else
                 .foreground(.immediate)
             #endif
@@ -68,6 +71,8 @@
         public func perform() async throws -> some ReturnsValue<Never> {
             #if os(iOS)
                 try await performRecordingPress(.start, services: services)
+            #elseif os(watchOS)
+                try await WatchRecordingAction.start.perform(using: intentEnvironment().watchRecording)
             #else
                 let environment = try intentEnvironment()
                 await environment.surfaces.open(.capture)
@@ -111,6 +116,8 @@
                     }
                 }
                 await drainAfterStop(outcome, in: environment, runner: runner)
+            #elseif os(watchOS)
+                try await WatchRecordingAction.stop.perform(using: environment.watchRecording)
             #else
                 _ = try await IntentFailure.ports { () async throws(KnotError) in
                     try await pressRecording(.stop, in: environment)

@@ -1,44 +1,110 @@
+import KnotCore
+import KnotIntents
 import SwiftUI
 import WidgetKit
 
-/// The Watch widget extension: complications, the Smart Stack widget and the control. It
-/// shows no note content (docs/product-spec.md §6).
 @main
 struct KnotWatchWidgets: WidgetBundle {
     var body: some Widget {
-        PlaceholderComplication()
+        RecordComplication()
+        RecordControl()
     }
 }
 
-struct PlaceholderEntry: TimelineEntry {
-    let date: Date
-}
+struct WatchLauncherProvider: TimelineProvider {
+    func placeholder(in context: Context) -> WatchLauncherEntry { WatchLauncherEntry(date: .now) }
 
-struct PlaceholderProvider: TimelineProvider {
-    func placeholder(in context: Context) -> PlaceholderEntry {
-        PlaceholderEntry(date: .now)
+    func getSnapshot(in context: Context, completion: @escaping @Sendable (WatchLauncherEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context) : .read(at: .now))
     }
 
-    func getSnapshot(in context: Context, completion: @escaping @Sendable (PlaceholderEntry) -> Void) {
-        completion(PlaceholderEntry(date: .now))
-    }
-
-    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<PlaceholderEntry>) -> Void) {
-        completion(Timeline(entries: [PlaceholderEntry(date: .now)], policy: .never))
+    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<WatchLauncherEntry>) -> Void) {
+        completion(WatchLauncherEntry.read(at: .now).timeline())
     }
 }
 
-/// A complication that shows the mark and opens Knot.
-struct PlaceholderComplication: Widget {
+struct RecordComplication: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "knot.placeholder", provider: PlaceholderProvider()) { _ in
-            Image("KnotMark")
-                .resizable()
-                .scaledToFit()
-                .accessibilityLabel("Knot")
-                .containerBackground(.background, for: .widget)
+        StaticConfiguration(kind: "knot.placeholder", provider: WatchLauncherProvider()) { entry in
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 1) {
+                    Image(systemName: entry.symbol)
+                    if let startedAt = entry.startedAt {
+                        Text(
+                            timerInterval: startedAt...max(startedAt, entry.expiresAt ?? .distantFuture),
+                            countsDown: false, showsHours: false
+                        )
+                        .monospacedDigit()
+                    } else if entry.waiting > 0 || entry.failed > 0 {
+                        if entry.waiting > 0 && entry.failed > 0 {
+                            Text("\(entry.waiting) / \(entry.failed)")
+                        } else {
+                            Text((entry.failed > 0 ? entry.failed : entry.waiting).formatted())
+                        }
+                    }
+                }
+                .font(.caption2)
+                .minimumScaleFactor(0.6)
+                .lineLimit(1)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(entry.title))
+            .widgetURL(
+                WatchLauncherDefaults.recordingURL(
+                    scheme: Bundle.main.object(forInfoDictionaryKey: "KnotURLScheme") as? String)
+            )
+            .containerBackground(.clear, for: .widget)
         }
-        .configurationDisplayName("Knot")
-        .supportedFamilies([.accessoryCircular, .accessoryCorner, .accessoryRectangular])
+        .configurationDisplayName("Record with Knot")
+        .supportedFamilies([.accessoryCircular])
+    }
+}
+
+struct WatchControlProvider: ControlValueProvider {
+    var previewValue: WatchLauncherEntry { WatchLauncherEntry(date: .now) }
+    func currentValue() async throws -> WatchLauncherEntry { .read(at: .now) }
+}
+
+struct RecordControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "knot.watch.record", provider: WatchControlProvider()) { entry in
+            ControlWidgetButton(action: StartRecordingIntent()) {
+                RecordControlLabel(entry: entry)
+            }
+        }
+        .displayName("Record with Knot")
+        .description("Open Knot and start a recording.")
+    }
+}
+
+struct RecordControlLabel: View {
+    let entry: WatchLauncherEntry
+
+    var body: some View {
+        Label {
+            Text(entry.title)
+        } icon: {
+            Image(systemName: entry.symbol)
+        }
+    }
+}
+
+#Preview("Record complication", as: .accessoryCircular) {
+    RecordComplication()
+} timeline: {
+    WatchLauncherEntry(date: .now)
+    WatchLauncherEntry(date: .now, startedAt: .now.addingTimeInterval(-15))
+    WatchLauncherEntry(date: .now, recordingIsUnknown: true)
+    WatchLauncherEntry(date: .now, waiting: 2)
+    WatchLauncherEntry(date: .now, waiting: 2, failed: 1)
+}
+
+#Preview("Record control states") {
+    VStack {
+        RecordControlLabel(entry: WatchLauncherEntry(date: .now))
+        RecordControlLabel(entry: WatchLauncherEntry(date: .now, startedAt: .now))
+        RecordControlLabel(entry: WatchLauncherEntry(date: .now, waiting: 2))
+        RecordControlLabel(entry: WatchLauncherEntry(date: .now, failed: 1))
     }
 }
