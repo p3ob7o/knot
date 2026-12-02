@@ -318,15 +318,15 @@ final class KnotIOSLaunchTests: XCTestCase {
         let first = "First editable segment"
         let second = "Second editable segment"
         let changed = "Changed segment"
-        let editorTimeout: TimeInterval = 5
         try openTwoSegmentNote(first, second, in: app)
 
         let editors = app.textFields.matching(identifier: "Typed")
         let untouched = editors.element(boundBy: 0)
         let editor = editors.element(boundBy: 1)
+        XCTAssertTrue(editor.waitForExistence(timeout: limit))
         tapCaptureControl(
             editor, named: "Second segment editor", in: app, keyboardVisible: nil,
-            expecting: "keyboard focus in the second segment", timeout: editorTimeout
+            expecting: "keyboard focus in the second segment"
         ) {
             editor.exists && (editor.value(forKey: "hasKeyboardFocus") as? Bool == true)
         }
@@ -337,10 +337,23 @@ final class KnotIOSLaunchTests: XCTestCase {
 
         XCTAssertEqual(editor.value as? String, changed, "The focused edit replaces the second segment.")
         XCTAssertEqual(untouched.value as? String, first, "The first segment is unchanged while the second is edited.")
-        untouched.tap()
+        tapCaptureControl(
+            untouched, named: "First segment editor", in: app, keyboardVisible: nil,
+            expecting: "keyboard focus to move from the second segment to the first"
+        ) {
+            untouched.exists && (untouched.value(forKey: "hasKeyboardFocus") as? Bool == true)
+                && editor.exists && (editor.value(forKey: "hasKeyboardFocus") as? Bool == false)
+        }
         XCTAssertEqual(editor.value as? String, changed)
         XCTAssertEqual(untouched.value as? String, first)
         try app.auditAccessibility()
+
+        app.navigationBars.buttons["Notes"].tap()
+        let updatedNote = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", changed)).firstMatch
+        XCTAssertTrue(updatedNote.waitForExistence(timeout: limit), "The Notes row shows the saved edit.")
+        updatedNote.tap()
+        XCTAssertTrue(segment(changed, in: app).waitForExistence(timeout: limit))
+        XCTAssertTrue(segment(first, in: app).exists)
     }
 
     /// `ui-late-capture-through-preview-iphone`
@@ -514,9 +527,9 @@ final class KnotIOSLaunchTests: XCTestCase {
     }
 
     @MainActor
-    private func waitFor(_ predicate: NSPredicate, on object: Any? = nil, timeout: TimeInterval? = nil) -> Bool {
+    private func waitFor(_ predicate: NSPredicate, on object: Any? = nil) -> Bool {
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: object)
-        return XCTWaiter.wait(for: [expectation], timeout: timeout ?? limit) == .completed
+        return XCTWaiter.wait(for: [expectation], timeout: limit) == .completed
     }
 
     @MainActor
@@ -546,7 +559,7 @@ final class KnotIOSLaunchTests: XCTestCase {
     @MainActor
     private func tapCaptureControl(
         _ control: XCUIElement, named controlName: String, in app: XCUIApplication, keyboardVisible: Bool?,
-        expecting destinationName: String, timeout: TimeInterval? = nil, while canTap: @escaping () -> Bool = { true },
+        expecting destinationName: String, while canTap: @escaping () -> Bool = { true },
         reachedDestination: @escaping () -> Bool
     ) {
         let message = "Tapping \(controlName) shows \(destinationName)."
@@ -573,12 +586,12 @@ final class KnotIOSLaunchTests: XCTestCase {
                 }
                 return !frame.isEmpty && previousFrame == frame && previousKeyboard == visible
             }
-            guard waitFor(settled, timeout: timeout) else { break }
+            guard waitFor(settled) else { break }
             if reachedDestination() { return }
             guard canTap(), control.isHittable, control.isEnabled else { break }
             control.tap()
         }
-        XCTAssertTrue(waitFor(NSPredicate { _, _ in reachedDestination() }, timeout: timeout), message)
+        XCTAssertTrue(waitFor(NSPredicate { _, _ in reachedDestination() }), message)
     }
 
     /// Opens the stream and finds the row of `line`, then audits the stream.
