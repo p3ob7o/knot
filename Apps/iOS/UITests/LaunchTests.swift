@@ -317,15 +317,29 @@ final class KnotIOSLaunchTests: XCTestCase {
         let app = KnotLauncher.launch(.preview)
         let first = "First editable segment"
         let second = "Second editable segment"
+        let changed = "Changed segment"
+        let editorTimeout: TimeInterval = 5
         try openTwoSegmentNote(first, second, in: app)
-        let editor = segment(second, in: app)
-        XCTAssertTrue(editor.waitForExistence(timeout: limit))
-        editor.tap()
-        app.typeKey("a", modifierFlags: .command)
-        app.typeText("Changed segment")
-        segment(first, in: app).tap()
-        XCTAssertTrue(segment("Changed segment", in: app).waitForExistence(timeout: limit))
-        XCTAssertTrue(segment(first, in: app).exists)
+
+        let editors = app.textFields.matching(identifier: "Typed")
+        let untouched = editors.element(boundBy: 0)
+        let editor = editors.element(boundBy: 1)
+        tapCaptureControl(
+            editor, named: "Second segment editor", in: app, keyboardVisible: nil,
+            expecting: "keyboard focus in the second segment", timeout: editorTimeout
+        ) {
+            editor.exists && (editor.value(forKey: "hasKeyboardFocus") as? Bool == true)
+        }
+        XCTAssertEqual(editor.value as? String, second)
+        // A triple tap selects the fixture's single paragraph inside this editor.
+        editor.tap(withNumberOfTaps: 3, numberOfTouches: 1)
+        editor.typeText(changed)
+
+        XCTAssertEqual(editor.value as? String, changed, "The focused edit replaces the second segment.")
+        XCTAssertEqual(untouched.value as? String, first, "The first segment is unchanged while the second is edited.")
+        untouched.tap()
+        XCTAssertEqual(editor.value as? String, changed)
+        XCTAssertEqual(untouched.value as? String, first)
         try app.auditAccessibility()
     }
 
@@ -500,9 +514,9 @@ final class KnotIOSLaunchTests: XCTestCase {
     }
 
     @MainActor
-    private func waitFor(_ predicate: NSPredicate, on object: Any? = nil) -> Bool {
+    private func waitFor(_ predicate: NSPredicate, on object: Any? = nil, timeout: TimeInterval? = nil) -> Bool {
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: object)
-        return XCTWaiter.wait(for: [expectation], timeout: limit) == .completed
+        return XCTWaiter.wait(for: [expectation], timeout: timeout ?? limit) == .completed
     }
 
     @MainActor
@@ -532,7 +546,7 @@ final class KnotIOSLaunchTests: XCTestCase {
     @MainActor
     private func tapCaptureControl(
         _ control: XCUIElement, named controlName: String, in app: XCUIApplication, keyboardVisible: Bool?,
-        expecting destinationName: String, while canTap: @escaping () -> Bool = { true },
+        expecting destinationName: String, timeout: TimeInterval? = nil, while canTap: @escaping () -> Bool = { true },
         reachedDestination: @escaping () -> Bool
     ) {
         let message = "Tapping \(controlName) shows \(destinationName)."
@@ -559,12 +573,12 @@ final class KnotIOSLaunchTests: XCTestCase {
                 }
                 return !frame.isEmpty && previousFrame == frame && previousKeyboard == visible
             }
-            guard waitFor(settled) else { break }
+            guard waitFor(settled, timeout: timeout) else { break }
             if reachedDestination() { return }
             guard canTap(), control.isHittable, control.isEnabled else { break }
             control.tap()
         }
-        XCTAssertTrue(waitFor(NSPredicate { _, _ in reachedDestination() }), message)
+        XCTAssertTrue(waitFor(NSPredicate { _, _ in reachedDestination() }, timeout: timeout), message)
     }
 
     /// Opens the stream and finds the row of `line`, then audits the stream.
