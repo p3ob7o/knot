@@ -104,8 +104,6 @@ public actor StandardCaptureEngine: CaptureEngine {
         var activityContent: RecordingActivityContent?
         var activityHeartbeat: Task<Void, Never>?
         var activitySaving: Task<Void, Never>?
-        /// Held by the stop until it saves directly or hands the save to Inbox ingest.
-        var finishForegroundSave: (@Sendable () -> Void)?
     }
 
     private let notes: any NoteStore
@@ -568,15 +566,12 @@ public actor StandardCaptureEngine: CaptureEngine {
         defer { scheduleHousekeeping() }
         guard entries[capture] != nil else { throw KnotError.notFound.about(capture: capture) }
         let stops = markStopping(capture)
-        if stops, !intent, lifecycle?.isInForeground == true {
-            entries[capture]?.finishForegroundSave = foregroundSaves?.begin(SegmentID(capture))
-        }
+        var finishSave =
+            stops && !intent && lifecycle?.isInForeground == true
+            ? foregroundSaves?.begin(SegmentID(capture)) : nil
         defer {
-            if stops {
-                entries[capture]?.finishForegroundSave?()
-                entries[capture]?.finishForegroundSave = nil
-                entries[capture]?.stopping = false
-            }
+            finishSave?()
+            if stops { entries[capture]?.stopping = false }
         }
         let call = EngineCall()
         var firstWrite = false
@@ -585,7 +580,10 @@ public actor StandardCaptureEngine: CaptureEngine {
             // rule 15 would have ended it, at the start of the first capture that began after it.
             firstWrite = entries[capture]?.startFailed == true
             let at = firstWrite ? startedAfter(capture) : nil
-            let ended = try await endHeld(capture, at: at)
+            let ended = try await endHeld(capture, at: at) {
+                defer { finishSave = nil }
+                return finishSave
+            }
             if firstWrite { log.capture(capture, "capture_started_late") }
             entries[capture]?.startFailed = false
             entries[capture]?.answered = true
@@ -597,7 +595,9 @@ public actor StandardCaptureEngine: CaptureEngine {
 
     /// Ends a capture at `endedAt`, or now: rule 15 ends one at the next one's start. The
     /// caller holds the capture's line.
-    private func endHeld(_ capture: CaptureID, at endedAt: Date?) async throws(KnotError) -> CaptureState {
+    private func endHeld(
+        _ capture: CaptureID, at endedAt: Date?, takeForegroundSave: () -> (@Sendable () -> Void)? = { nil }
+    ) async throws(KnotError) -> CaptureState {
         guard let entry = entries[capture], entry.outcome == .open else { return state(of: capture) }
         switch entry.kind {
         case .typed:
@@ -605,7 +605,7 @@ public actor StandardCaptureEngine: CaptureEngine {
             await reach(.afterTypedEnd, capture)
         default:
             do throws(KnotError) {
-                try await endRecording(capture, at: endedAt)
+                try await endRecording(capture, at: endedAt, takeForegroundSave: takeForegroundSave)
                 await finishActivity(for: capture)
             } catch {
                 await finishActivity(for: capture, failure: error.code)
@@ -1068,7 +1068,9 @@ public actor StandardCaptureEngine: CaptureEngine {
         }
     }
 
-    private func endRecording(_ id: CaptureID, at time: Date?) async throws(KnotError) {
+    private func endRecording(
+        _ id: CaptureID, at time: Date?, takeForegroundSave: () -> (@Sendable () -> Void)?
+    ) async throws(KnotError) {
         guard let entry = entries[id], let session = entry.session else {
             throw KnotError.notFound.about(capture: id)
         }
@@ -1093,7 +1095,7 @@ public actor StandardCaptureEngine: CaptureEngine {
             try? await recorder.removeWorkingFile(of: id)
             return
         }
-        try await storeRecording(id, audio: audio, endedAt: endedAt)
+        try await storeRecording(id, audio: audio, endedAt: endedAt, takeForegroundSave: takeForegroundSave)
     }
 
     /// The same error, saying that the recording or the drawing is kept on the drive.
@@ -1115,7 +1117,10 @@ public actor StandardCaptureEngine: CaptureEngine {
     /// Converts a stopped recording, moves it into the `AssetStore` and ends its capture with
     /// it. A conversion that fails leaves the working file as the recording and the capture
     /// failed, and is tried again (docs/architecture.md §8).
-    private func storeRecording(_ id: CaptureID, audio: RecordedAudio, endedAt: Date) async throws(KnotError) {
+    private func storeRecording(
+        _ id: CaptureID, audio: RecordedAudio, endedAt: Date,
+        takeForegroundSave: () -> (@Sendable () -> Void)? = { nil }
+    ) async throws(KnotError) {
         guard let entry = entries[id] else { throw KnotError.notFound.about(capture: id) }
         await reach(.beforeConversion, id)
         let stored: StoredFile
@@ -1183,9 +1188,7 @@ public actor StandardCaptureEngine: CaptureEngine {
         entries[id]?.session = nil
         await reach(.afterRecordingEnded, id)
         log.capture(id, "recording_ended", .flag("store_path", false), .duration("length", duration))
-        let finishSave = entries[id]?.finishForegroundSave
-        entries[id]?.finishForegroundSave = nil
-        runIngest(id, completing: finishSave)
+        runIngest(id, completing: takeForegroundSave())
     }
 
     /// Keeps a stored recording's peaks and why it ended, together and under one deadline, before

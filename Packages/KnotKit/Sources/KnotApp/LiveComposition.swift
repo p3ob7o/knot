@@ -137,7 +137,7 @@ public final class LiveComposition: Sendable {
     let ingest: InboxIngest?
     let phoneWatchLink: PhoneWatchLink?
     let processingBackgroundRunner: (any BackgroundRunner)?
-    private let foregroundSaves: ForegroundRecordingSaves?
+    let foregroundSaves: ForegroundRecordingSaves?
     private let sequence = LaunchSequenceBox()
 
     /// - Parameter shell: the ports the app shell implements. They are in the environment before

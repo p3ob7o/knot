@@ -1,5 +1,4 @@
 import Foundation
-import KnotCapture
 import KnotFakes
 import KnotStore
 import KnotTestSupport
@@ -7,6 +6,7 @@ import Synchronization
 import Testing
 
 @testable import KnotApp
+@testable import KnotCapture
 @testable import KnotCore
 
 /// What the composition does when the app comes forward (WP-22, row 22b): it ingests `Inbox/`
@@ -289,6 +289,46 @@ struct LifecycleEventTests {
         #expect(finished != nil)
     }
 
+    @Test func aForegroundStopReleasesBackgroundTimeWhenRecorderStartFails() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let recorder = HeldFailingStartRecorder()
+        defer { recorder.release() }
+        let grants = EventCount()
+        let finished = EventCount()
+        let foregroundEvents = EventCount()
+        var seams = Self.seams(lifecycle, handled: foregroundEvents)
+        seams.recorder = recorder
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants, finished: finished)
+        let composition = folder.compose(seams: seams)
+        _ = try #require(await launch(composition))
+        let engine = composition.environment.engine
+        let saves = try #require(composition.foregroundSaves)
+
+        let start = Task { try await engine.begin(CaptureRequest(kind: .voice, surface: .app)) }
+        try #require(await SuiteWait.until("the recorder to wait for input") { recorder.captureID != nil })
+        let capture = try #require(recorder.captureID)
+        let segment = SegmentID(capture)
+        let stop = Task { try await engine.end(capture) }
+        try #require(await SuiteWait.until("the foreground stop to register its save") { saves.contains(segment) })
+
+        lifecycle.send(.wentToBackground)
+        try #require(await SuiteWait.until("background time starts while the stop is waiting") { grants.value == 1 })
+        #expect(finished.value == 0)
+        recorder.release()
+
+        let error = await #expect(throws: KnotError.self) { try await start.value }
+        #expect(error?.code == KnotError.noInputDevice.code)
+        _ = try await stop.value
+        #expect(!saves.contains(segment))
+        await SuiteWait.until("the background grant to finish", limit: .seconds(10)) { finished.value == 1 }
+        lifecycle.send(.cameForward)
+        await SuiteWait.until("the next lifecycle event to be handled", limit: .seconds(10)) {
+            foregroundEvents.value == 1
+        }
+    }
+
     @Test func aColdBackgroundLaunchLeavesProcessingToTheExplicitDrain() async throws {
         let folder = LiveFolder()
         defer { folder.remove() }
@@ -450,11 +490,38 @@ final class WeakComposition: Sendable {
 private struct ObservedBackgroundRunner: BackgroundRunner {
     let name = "test_grace"
     let started: EventCount
+    var finished: EventCount? = nil
 
     func run(_ work: BackgroundWork) async throws(KnotError) {
         started.add()
+        defer { finished?.add() }
         try await work.body { _ in }
     }
+}
+
+private final class HeldFailingStartRecorder: Recorder {
+    private let held = AsyncStream<Void>.makeStream()
+    private let startedCapture = Mutex<CaptureID?>(nil)
+    var captureID: CaptureID? { startedCapture.withLock { $0 } }
+
+    func release() { held.continuation.finish() }
+
+    func prepare() async {}
+
+    func start(_ request: RecordingRequest) async throws(KnotError) -> any RecordingSession {
+        startedCapture.withLock { $0 = request.captureID }
+        var iterator = held.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        throw KnotError.noInputDevice
+    }
+
+    func recoverOrphans(currentLaunch: LaunchID) async throws(KnotError) -> [RecordedAudio] { [] }
+
+    func convert(_ recording: RecordedAudio) async throws(KnotError) -> ConvertedRecording {
+        throw KnotError.portUnavailable
+    }
+
+    func removeWorkingFile(of capture: CaptureID) async throws(KnotError) {}
 }
 
 private struct PausedTranscriber: Transcriber {
