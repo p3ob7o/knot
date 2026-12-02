@@ -50,6 +50,18 @@ import Testing
         #expect(LinkPayload.context(decoded) == context)
     }
 
+    @Test func anOpenCaptureSurvivesEncodingAndHoldsTheWindowOpen() throws {
+        let open = LinkContext(joinableCaptureEndedAt: nil, window: .default, heldOpenByCapture: true)
+        let encoded = LinkPayload.context(open)
+        #expect(Set(encoded.keys) == ["windowSeconds", "heldOpenByCapture"])
+        let bytes = try PropertyListSerialization.data(fromPropertyList: encoded, format: .binary, options: 0)
+        let plist = try #require(
+            PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any])
+        let decoded = try #require(LinkPayload.context(plist))
+        #expect(decoded == open)
+        #expect(decoded.continuesNote(at: .distantFuture))
+    }
+
     @Test(arguments: [true, false])
     func acknowledgementSettlesRegardlessOfSenderCompletionOrder(_ ackFirst: Bool) async throws {
         let harness = LinkHarness()
@@ -163,7 +175,7 @@ import Testing
         var environment = AppEnvironment.unavailable
         environment.notes = notes
         environment.clock = harness.clock
-        let settings = ForecastSettings(settings: Settings(appendWindow: window))
+        let settings = ForecastSettings(settings: Settings(appendWindow: .off))
         environment.settings = settings
 
         let ended = harness.clock.now()
@@ -175,12 +187,12 @@ import Testing
         harness.clock.advance(by: 1)
         try await phone.publishForecast(environment: environment, source: source)
         #expect(watch.receivedContext == LinkContext(joinableCaptureEndedAt: ended, window: window))
-        #expect(settings.loads.value == 1)
+        #expect(settings.loads.value == 0, "A settings read could see a different append window.")
 
         _ = try await notes.delete(.note(receipt.noteID))
         try await phone.publishForecast(environment: environment, source: source)
         #expect(watch.receivedContext == LinkContext(joinableCaptureEndedAt: nil, window: window))
-        #expect(settings.loads.value == 2)
+        #expect(settings.loads.value == 0)
     }
 
     @Test func theThirdDamagedDeliveryIsKeptAndAnIntactDeliveryIsAcknowledgedBeforeIngest() async throws {

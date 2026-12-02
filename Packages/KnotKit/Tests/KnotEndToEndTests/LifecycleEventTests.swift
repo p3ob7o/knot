@@ -1,11 +1,12 @@
 import Foundation
-import KnotCapture
 import KnotFakes
+import KnotStore
 import KnotTestSupport
 import Synchronization
 import Testing
 
 @testable import KnotApp
+@testable import KnotCapture
 @testable import KnotCore
 
 /// What the composition does when the app comes forward (WP-22, row 22b): it ingests `Inbox/`
@@ -183,6 +184,178 @@ struct LifecycleEventTests {
         if speechHeld { #expect(speech.waiting == 1) }
     }
 
+    @Test func movingToBackgroundRequestsGraceForForegroundWork() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let transcriber = PausedTranscriber()
+        defer { transcriber.release.finish() }
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        let composition = folder.compose(seams: seams)
+        try await WiringTests.earlierStore(folder, deviceID: composition.deviceID) { store in
+            _ = try await WiringTests.storedRecording(in: store, ids: SystemIDGenerator())
+        }
+        _ = try #require(await launch(composition))
+        await SuiteWait.until("foreground work starts") { transcriber.starts.value == 1 }
+        lifecycle.send(.wentToBackground)
+        await SuiteWait.until("the composition requests a background grant") { grants.value == 1 }
+    }
+
+    @Test func aForegroundStopBlockedInSaveGetsBackgroundProcessingTime() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let transcriber = ScriptedTranscriber()
+        transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
+        let held = HookHold()
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.recorder = ScriptedRecorder(
+            locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock())
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        seams.storeHooks = StoreHooks(reached: { point in
+            if point == .insideSave { held.hold() }
+        })
+        let composition = folder.compose(seams: seams)
+        _ = try #require(await launch(composition))
+        let engine = composition.environment.engine
+        let states = engine.states()
+        let recording = try await engine.begin(CaptureRequest(kind: .voice, surface: .app))
+        try #require(await recordingHasFrames(recording.captureID, states: states))
+
+        let stop = Task { try await engine.end(recording.captureID) }
+        defer { held.release() }
+        try #require(await SuiteWait.until("the stop to reach the held store save") { held.isReached })
+        let segment = SegmentID(recording.captureID)
+        #expect(try await composition.environment.notes.jobs(for: segment).isEmpty)
+        lifecycle.send(.wentToBackground)
+        try #require(await SuiteWait.until("background time starts before the save finishes") { grants.value == 1 })
+        #expect(transcriber.runCount == 0)
+        held.release()
+
+        #expect(try await stop.value.outcome == .stored)
+        let finished = await job(
+            JobID.transcribe(of: segment), of: segment, in: composition, "processing under the background grant"
+        ) { $0.state == .done }
+        #expect(finished != nil)
+        #expect(grants.value == 1)
+    }
+
+    @Test func foregroundStopKeepsItsBackgroundHandoffThroughInboxIngest() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let transcriber = ScriptedTranscriber()
+        transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
+        let held = HookHold()
+        defer { held.release() }
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.recorder = ScriptedRecorder(
+            locations: folder.locations, layer: PosixFileLayer(), clock: SystemWallClock())
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        seams.storeHooks = StoreHooks(statements: { sql in
+            if sql.hasPrefix("INSERT INTO job ("), !held.isReached { held.hold() }
+        })
+        let composition = folder.compose(seams: seams)
+        let engine = composition.environment.engine
+        let states = engine.states()
+
+        // Start before store open so this recording takes the Inbox path even after launch.
+        let recording = try await engine.begin(CaptureRequest(kind: .voice, surface: .app))
+        #expect(recording.path == .inbox(KnotError.storeNotOpen.code))
+        try #require(await recordingHasFrames(recording.captureID, states: states))
+        _ = try #require(await launch(composition))
+        let stopped = try await engine.end(recording.captureID)
+        #expect(stopped.outcome == .stored)
+        #expect(stopped.path == recording.path)
+        try #require(await SuiteWait.until("Inbox ingest to reach job creation") { held.isReached })
+        let segment = SegmentID(recording.captureID)
+        #expect(try await composition.environment.notes.jobs(for: segment).isEmpty)
+
+        lifecycle.send(.wentToBackground)
+        try #require(await SuiteWait.until("background time starts while Inbox ingest is held") { grants.value == 1 })
+        #expect(transcriber.runCount == 0)
+        held.release()
+
+        let finished = await job(
+            JobID.transcribe(of: segment), of: segment, in: composition, "processing after Inbox ingest"
+        ) { $0.state == .done }
+        #expect(finished != nil)
+    }
+
+    @Test func aForegroundStopReleasesBackgroundTimeWhenRecorderStartFails() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle()
+        let recorder = HeldFailingStartRecorder()
+        defer { recorder.release() }
+        let grants = EventCount()
+        let finished = EventCount()
+        let foregroundEvents = EventCount()
+        var seams = Self.seams(lifecycle, handled: foregroundEvents)
+        seams.recorder = recorder
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants, finished: finished)
+        let composition = folder.compose(seams: seams)
+        _ = try #require(await launch(composition))
+        let engine = composition.environment.engine
+        let saves = try #require(composition.foregroundSaves)
+
+        let start = Task { try await engine.begin(CaptureRequest(kind: .voice, surface: .app)) }
+        try #require(await SuiteWait.until("the recorder to wait for input") { recorder.captureID != nil })
+        let capture = try #require(recorder.captureID)
+        let segment = SegmentID(capture)
+        let stop = Task { try await engine.end(capture) }
+        try #require(await SuiteWait.until("the foreground stop to register its save") { saves.contains(segment) })
+
+        lifecycle.send(.wentToBackground)
+        try #require(await SuiteWait.until("background time starts while the stop is waiting") { grants.value == 1 })
+        #expect(finished.value == 0)
+        recorder.release()
+
+        let error = await #expect(throws: KnotError.self) { try await start.value }
+        #expect(error?.code == KnotError.noInputDevice.code)
+        _ = try await stop.value
+        #expect(!saves.contains(segment))
+        await SuiteWait.until("the background grant to finish", limit: .seconds(10)) { finished.value == 1 }
+        lifecycle.send(.cameForward)
+        await SuiteWait.until("the next lifecycle event to be handled", limit: .seconds(10)) {
+            foregroundEvents.value == 1
+        }
+    }
+
+    @Test func aColdBackgroundLaunchLeavesProcessingToTheExplicitDrain() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let lifecycle = FakeLifecycle(inForeground: false)
+        let transcriber = ScriptedTranscriber()
+        transcriber.scriptUnscriptedFiles(pieces: ScriptedTranscriber.defaultScript)
+        let grants = EventCount()
+        var seams = Self.seams(lifecycle, handled: EventCount())
+        seams.transcriber = transcriber
+        seams.processingBackgroundRunner = ObservedBackgroundRunner(started: grants)
+        let composition = folder.compose(seams: seams)
+        var capture: CaptureID?
+        try await WiringTests.earlierStore(folder, deviceID: composition.deviceID) { store in
+            capture = try await WiringTests.storedRecording(in: store, ids: SystemIDGenerator())
+        }
+        let segment = SegmentID(try #require(capture))
+        _ = try #require(await launch(composition))
+        let queue = composition.environment.queue
+        try await queue.enqueue(segment)
+        #expect(transcriber.runCount == 0)
+        #expect(try await composition.environment.notes.jobs(for: segment).first?.state == .queued)
+        let runner = ScriptedBackgroundRunner(name: "intent")
+        #expect(await queue.drain(using: runner) { _ in } == .idle)
+        #expect(runner.reports.contains { $0.step == .transcribe })
+        #expect(grants.value == 0)
+    }
+
     @Test("A dropped composition is not kept alive by its lifecycle watches")
     func droppedCompositionGoes() async throws {
         let folder = LiveFolder()
@@ -312,4 +485,61 @@ final class WeakComposition: Sendable {
     private let held = Mutex(Reference())
     func set(_ composition: LiveComposition) { held.withLock { $0.value = composition } }
     var alive: Bool { held.withLock { $0.value != nil } }
+}
+
+private struct ObservedBackgroundRunner: BackgroundRunner {
+    let name = "test_grace"
+    let started: EventCount
+    var finished: EventCount? = nil
+
+    func run(_ work: BackgroundWork) async throws(KnotError) {
+        started.add()
+        defer { finished?.add() }
+        try await work.body { _ in }
+    }
+}
+
+private final class HeldFailingStartRecorder: Recorder {
+    private let held = AsyncStream<Void>.makeStream()
+    private let startedCapture = Mutex<CaptureID?>(nil)
+    var captureID: CaptureID? { startedCapture.withLock { $0 } }
+
+    func release() { held.continuation.finish() }
+
+    func prepare() async {}
+
+    func start(_ request: RecordingRequest) async throws(KnotError) -> any RecordingSession {
+        startedCapture.withLock { $0 = request.captureID }
+        var iterator = held.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        throw KnotError.noInputDevice
+    }
+
+    func recoverOrphans(currentLaunch: LaunchID) async throws(KnotError) -> [RecordedAudio] { [] }
+
+    func convert(_ recording: RecordedAudio) async throws(KnotError) -> ConvertedRecording {
+        throw KnotError.portUnavailable
+    }
+
+    func removeWorkingFile(of capture: CaptureID) async throws(KnotError) {}
+}
+
+private struct PausedTranscriber: Transcriber {
+    private let gate = AsyncStream<Void>.makeStream()
+    let starts = EventCount()
+    var release: AsyncStream<Void>.Continuation { gate.continuation }
+    var locale: Locale { Locale(identifier: "en-US") }
+
+    func readiness() async -> TranscriberReadiness { .ready }
+
+    func install(progress: @escaping @Sendable (Double) -> Void) async throws(KnotError) {}
+
+    func transcribe(file: URL, from offset: Duration, budget: Duration?) async throws(KnotError) -> TranscriptionRun {
+        starts.add()
+        var iterator = gate.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        throw KnotError.cancelled
+    }
+
+    func live(_ chunks: AsyncStream<AudioChunk>) -> AsyncStream<LiveTranscriptEvent> { AsyncStream { $0.finish() } }
 }

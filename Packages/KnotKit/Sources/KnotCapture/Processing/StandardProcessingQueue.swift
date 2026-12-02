@@ -31,6 +31,8 @@ public actor StandardProcessingQueue: ProcessingQueue {
     private let device: DeviceID?
     private let layer: any FileLayer
     private let autoDrain: (any BackgroundRunner)?
+    private let autoDrainWhen: @Sendable () -> Bool
+    private let foregroundSaves: ForegroundRecordingSaves?
     private let log: KnotLog
     private let broadcast = Broadcast<Job>()
     private var line = KeyedLine<Int>()
@@ -40,7 +42,10 @@ public actor StandardProcessingQueue: ProcessingQueue {
     /// The jobs this process marked running and has not let go of: `resume()` leaves them
     /// alone, since a job still marked running means a death only when no one here runs it.
     private var runningHere: Set<JobID> = []
-    private var autoDraining = false
+    private var autoDrainTask: Task<Void, Never>?
+    private var autoDrainSegment: SegmentID?
+    private var scheduledForegroundSegments: Set<SegmentID> = []
+    private var holdsBackgroundTime = false
     private var wokenWhileDraining = false
     private var availabilityWatch: Task<Void, Never>?
 
@@ -55,12 +60,14 @@ public actor StandardProcessingQueue: ProcessingQueue {
     ///   - autoDrain: a runner that holds time whenever the queue is woken, such as the
     ///     foreground's. With it, `enqueue` and `wake` start a drain, and a change of the
     ///     cleaner's availability wakes the queue. Without it, only callers drain.
+    ///   - autoDrainWhen: whether new automatic work may start. Explicit drains always run.
     public init(
         notes: any NoteStore, assets: any AssetStore, transcriber: any Transcriber, cleaner: any Cleaner,
         clock: any WallClock, ids: any IDGenerator, runBudget: Duration? = .seconds(60),
         recogniser: (any InkRecogniser)? = nil,
         recognitionLanguage: Locale.Language = Locale.Language(identifier: "en-US"),
         device: DeviceID? = nil, layer: any FileLayer = PosixFileLayer(), autoDrain: (any BackgroundRunner)? = nil,
+        autoDrainWhen: @escaping @Sendable () -> Bool = { true }, foregroundSaves: ForegroundRecordingSaves? = nil,
         log: KnotLog = KnotLog(.capture)
     ) {
         self.notes = notes
@@ -75,6 +82,8 @@ public actor StandardProcessingQueue: ProcessingQueue {
         self.device = device
         self.layer = layer
         self.autoDrain = autoDrain
+        self.autoDrainWhen = autoDrainWhen
+        self.foregroundSaves = foregroundSaves
         self.log = log
     }
 
@@ -145,6 +154,9 @@ public actor StandardProcessingQueue: ProcessingQueue {
     }
 
     public func enqueue(_ segment: SegmentID) async throws(KnotError) {
+        if autoDrain != nil, autoDrainWhen() || foregroundSaves?.contains(segment) == true {
+            scheduledForegroundSegments.insert(segment)
+        }
         wake()
     }
 
@@ -153,31 +165,81 @@ public actor StandardProcessingQueue: ProcessingQueue {
     public func wake() {
         guard let runner = autoDrain else { return }
         watchAvailability()
-        guard !autoDraining else {
+        guard autoDrainWhen() else { return }
+        guard autoDrainTask == nil else {
             wokenWhileDraining = true
             return
         }
-        autoDraining = true
-        Task {
-            repeat {
-                wokenWhileDraining = false
-                _ = await drain(using: runner) { _ in }
-            } while wokenWhileDraining
-            autoDraining = false
+        autoDrainTask = Task { [weak self] in await self?.autoDrain(using: runner) }
+    }
+
+    private func autoDrain(using runner: any BackgroundRunner) async {
+        defer { autoDrainTask = nil }
+        repeat {
+            wokenWhileDraining = false
+            let scheduled = scheduledForegroundSegments
+            _ = await drain(using: runner, automatic: true) { _ in }
+            if autoDrainWhen(), !wokenWhileDraining {
+                scheduledForegroundSegments.subtract(scheduled)
+            }
+        } while wokenWhileDraining && autoDrainWhen() && !Task.isCancelled
+    }
+
+    /// Hold time for an in-flight foreground drain and for recordings whose foreground saves
+    /// have yet to enqueue. Only the snapshotted segments may start under this grant.
+    public func finishForegroundWork(using runner: any BackgroundRunner) async {
+        guard !autoDrainWhen(), !holdsBackgroundTime else { return }
+        let task = autoDrainTask
+        let saves = foregroundSaves?.pending ?? [:]
+        let segments = scheduledForegroundSegments.union(saves.keys)
+        guard task != nil || !segments.isEmpty else { return }
+        holdsBackgroundTime = true
+        defer {
+            holdsBackgroundTime = false
+            scheduledForegroundSegments.subtract(segments)
+        }
+        do throws(KnotError) {
+            try await runner.run(
+                BackgroundWork { [weak self] _ throws(KnotError) in
+                    await withTaskCancellationHandler {
+                        await task?.value
+                    } onCancel: {
+                        task?.cancel()
+                    }
+                    for finished in saves.values {
+                        var iterator = finished.makeAsyncIterator()
+                        _ = await iterator.next()
+                    }
+                    guard !Task.isCancelled, !segments.isEmpty else { return }
+                    _ = await self?.drain(using: StraightThroughRunner(), automatic: false, only: segments) { _ in }
+                })
+        } catch {
+            task?.cancel()
         }
     }
 
     public func drain(using runner: any BackgroundRunner, progress: @escaping @Sendable (BackgroundProgress) -> Void)
         async -> DrainResult
     {
+        await drain(using: runner, automatic: false, progress: progress)
+    }
+
+    private func drain(
+        using runner: any BackgroundRunner, automatic: Bool, only segments: Set<SegmentID>? = nil,
+        progress: @escaping @Sendable (BackgroundProgress) -> Void
+    ) async -> DrainResult {
         await takeLine()
-        defer { releaseLine() }
+        defer {
+            if automatic { autoDrainSegment = nil }
+            releaseLine()
+        }
+        guard !automatic || autoDrainWhen() else { return .yielded }
         deferred = []
-        let inForeground = runner is StraightThroughRunner
+        let inForeground = segments == nil && runner is StraightThroughRunner
         do throws(KnotError) {
             try await runner.run(
                 BackgroundWork { [weak self] report throws(KnotError) in
-                    try await self?.runJobs(inForeground: inForeground) { step in
+                    try await self?.runJobs(inForeground: inForeground, automatic: automatic, only: segments) { step in
                         report(step)
                         progress(step)
                     }
@@ -196,16 +258,19 @@ public actor StandardProcessingQueue: ProcessingQueue {
     // MARK: The drain
 
     private func runJobs(
-        inForeground: Bool, report: (BackgroundProgress) -> Void
+        inForeground: Bool, automatic: Bool, only segments: Set<SegmentID>?, report: (BackgroundProgress) -> Void
     ) async throws(KnotError) {
         var fraction = 0.0
         while true {
             if Task.isCancelled { throw KnotError.cancelled }
             let all = try await notes.jobs(for: nil)
             let now = clock.now()
+            let mayStartSegment = !automatic || autoDrainWhen()
             let runnable = all.filter { job in
                 job.state == .queued && (job.notBefore ?? .distantPast) <= now && !deferred.contains(job.id)
-                    && runsKind(job.kind, inForeground: inForeground)
+                    && (segments?.contains(job.segmentID) ?? true)
+                    && (mayStartSegment || job.segmentID == autoDrainSegment)
+                    && runsKind(job.kind, inForeground: inForeground && mayStartSegment)
                     // A clean job waits for its segment's transcription.
                     && (job.kind == .transcribe
                         || !all.contains {
@@ -221,6 +286,10 @@ public actor StandardProcessingQueue: ProcessingQueue {
                 // Another device runs it: this drain leaves it as it is.
                 deferred.insert(job.id)
                 continue
+            }
+            if automatic {
+                guard autoDrainWhen() || autoDrainSegment == job.segmentID else { continue }
+                autoDrainSegment = job.segmentID
             }
             // Transcribes may add clean jobs. Re-estimate the remaining work from the
             // current fraction and reserve completion for the point when the drain is idle.

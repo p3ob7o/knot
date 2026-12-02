@@ -214,3 +214,11 @@ struct MemoryLaunchState: LaunchStateStorage {
         }
     }
 }
+
+/// Waits for the recorder's own durable revision signal before a test ends a live recording.
+func recordingHasFrames(_ capture: CaptureID, states: AsyncStream<CaptureState>) async -> Bool {
+    await SuiteWait.value("the recording to have durable frames") {
+        for await state in states where state.captureID == capture && state.durableRevision > 0 { return true }
+        return false
+    } == true
+}

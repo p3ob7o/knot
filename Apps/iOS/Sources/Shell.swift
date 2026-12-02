@@ -19,6 +19,11 @@ import UIKit
 final class Shell {
     private static let surfaces = IOSSurfaceRouter()
     static let cues = IOSCueEmitter()
+    static let processApp = EnvironmentFactory.app(
+        shell: ShellPorts(
+            cues: cues, surfaces: surfaces, recordingActivity: LiveRecordingActivity(),
+            lifecycle: SystemLifecycle(initiallyInForeground: UIApplication.shared.applicationState == .active),
+            wrapRecordingState: { IOSControlRecordingState(store: $0) }))
     /// The process's app, from the composition's one call.
     let app: AppComposition
     let capture: NoteViewModel
@@ -56,7 +61,7 @@ final class Shell {
     var context: UIContext { app.context }
 
     init(
-        app: AppComposition = EnvironmentFactory.app(shell: ShellPorts(cues: cues, surfaces: surfaces)),
+        app: AppComposition = processApp,
         intentDependencies: AppDependencyManager = .shared
     ) {
         self.app = app

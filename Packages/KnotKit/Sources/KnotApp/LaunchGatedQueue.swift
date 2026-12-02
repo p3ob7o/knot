@@ -83,6 +83,10 @@ final class LaunchGatedQueue: ProcessingQueue {
         await queue?.wake()
     }
 
+    func finishForegroundWork(using runner: any BackgroundRunner) async {
+        await releasedQueue?.finishForegroundWork(using: runner)
+    }
+
     /// Wakes the queue once it is released, as when the speech model arrives.
     func wake() async {
         await releasedQueue?.wake()

@@ -70,10 +70,32 @@ public struct RecordingActivityContent: Hashable, Sendable, Codable {
     /// When the content is out of date if nothing updates it (docs/architecture.md §8).
     public var staleDate: Date?
 
-    public init(phase: RecordingActivityPhase, startedAt: Date, staleDate: Date? = nil) {
+    public var continuesNote: Bool
+    /// An error catalog code or a terminal `RecordingEnding` value.
+    public var failureCode: String?
+
+    public init(
+        phase: RecordingActivityPhase, startedAt: Date, staleDate: Date? = nil, continuesNote: Bool = false,
+        failureCode: String? = nil
+    ) {
+        self.continuesNote = continuesNote
+        self.failureCode = failureCode
         self.phase = phase
         self.startedAt = startedAt
         self.staleDate = staleDate
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case phase, startedAt, staleDate, continuesNote, failureCode
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        phase = try values.decode(RecordingActivityPhase.self, forKey: .phase)
+        startedAt = try values.decode(Date.self, forKey: .startedAt)
+        staleDate = try values.decodeIfPresent(Date.self, forKey: .staleDate)
+        continuesNote = try values.decodeIfPresent(Bool.self, forKey: .continuesNote) ?? false
+        failureCode = try values.decodeIfPresent(String.self, forKey: .failureCode)
     }
 }
 

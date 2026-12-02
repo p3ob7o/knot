@@ -2,6 +2,18 @@ import Foundation
 import KnotCore
 import Testing
 
+@Suite struct RecordingActivityContentTests {
+    @Test func decodesContentWrittenBeforeAppendAndFailureFields() async throws {
+        let legacy = Data(#"{"phase":"recording","startedAt":42,"staleDate":45}"#.utf8)
+        let decoded = try JSONDecoder().decode(RecordingActivityContent.self, from: legacy)
+        #expect(decoded.phase == .recording)
+        #expect(decoded.startedAt == Date(timeIntervalSinceReferenceDate: 42))
+        #expect(decoded.staleDate == Date(timeIntervalSinceReferenceDate: 45))
+        #expect(!decoded.continuesNote)
+        #expect(decoded.failureCode == nil)
+    }
+}
+
 @Suite struct RecordingPressRuleTests {
     struct Row: Sendable, CustomTestStringConvertible {
         let name: String

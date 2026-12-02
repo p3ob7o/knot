@@ -205,10 +205,13 @@ public struct CaptureState: Hashable, Sendable {
     /// longer open, and for every other kind. A stored property with a default, as
     /// `recordingEnding` is.
     public var liveSince: Date? = nil
+    /// The surface that started this recording, when the engine reports it.
+    public var recordingSurface: CaptureSurface? = nil
 
     public init(
         captureID: CaptureID, kind: SegmentKind, noteID: NoteID?, outcome: CaptureOutcome, path: CapturePath,
-        durableRevision: Int64, recordingEnding: RecordingEndReason? = nil, liveSince: Date? = nil
+        durableRevision: Int64, recordingEnding: RecordingEndReason? = nil, liveSince: Date? = nil,
+        recordingSurface: CaptureSurface? = nil
     ) {
         self.captureID = captureID
         self.kind = kind
@@ -218,5 +221,6 @@ public struct CaptureState: Hashable, Sendable {
         self.durableRevision = durableRevision
         self.recordingEnding = recordingEnding
         self.liveSince = liveSince
+        self.recordingSurface = recordingSurface
     }
 }

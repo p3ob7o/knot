@@ -117,6 +117,12 @@
         public var prepareCount: Int { state.withLock { $0.prepared } }
         public var releasePreparationCount: Int { state.withLock { $0.releasedPreparations } }
 
+        /// Gives a live session an input-side ending at a point the test controls.
+        public func endFromInput(_ capture: CaptureID, ending: RecordingEnding) async {
+            let session = state.withLock { $0.sessions[capture]?.session }
+            await session?.endFromInput(ending)
+        }
+
         // MARK: The port
 
         public func prepare() async { state.withLock { $0.prepared += 1 } }
@@ -443,6 +449,8 @@
             // The first caller's result, as it stood once its file was on the drive.
             return state.withLock { $0.result } ?? result
         }
+
+        func endFromInput(_ ending: RecordingEnding) async { _ = await end(ending, discarding: false) }
 
         func stop() async -> RecordedAudio { await end(.stopped, discarding: false) }
 

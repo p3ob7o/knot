@@ -243,29 +243,6 @@ final class MacCaptureCoordinator {
         }
     }
 
-    func startFromIntent() async throws {
-        guard startTask == nil, stopTask == nil, !isLive, panel.model.recording == .idle else { return }
-        start(held: false)
-        let model = recordingModel ?? panel.model
-        let previous = model.lastRecording
-        await startTask?.value
-        if !model.recording.isRecording, model.lastRecording == previous {
-            throw RecordingIntentError(
-                message: model.problem?.message ?? String(localized: "Knot couldn’t start recording."))
-        }
-    }
-
-    func stopFromIntent() async throws {
-        guard startTask == nil, stopTask == nil else { return }
-        let model = recordingModel ?? panel.model
-        stop()
-        guard let operation = stopTask else { return }
-        await operation.value
-        if model.recording.isRecording || model.recordingOutcome == .saveFailed {
-            throw RecordingIntentError(message: String(localized: "Knot couldn’t stop and save the recording."))
-        }
-    }
-
     private func cancelPolling() {
         polling?.cancel()
         polling = nil
@@ -311,6 +288,10 @@ final class MacCaptureCoordinator {
             if state.outcome == .open {
                 guard state.liveSince != nil, activeID != state.captureID else { continue }
                 activeID = state.captureID
+                if state.recordingSurface == .intent {
+                    recordingModel = panel.model
+                    panel.showRecording(held: false, continuing: nil, presentation: .recording)
+                }
                 setLive(true)
             } else if state.captureID == activeID {
                 activeID = nil
@@ -348,9 +329,4 @@ final class MacCaptureCoordinator {
         cancelMark()
         cancelPolling()
     }
-}
-
-private struct RecordingIntentError: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
 }

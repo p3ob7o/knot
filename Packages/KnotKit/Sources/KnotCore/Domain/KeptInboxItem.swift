@@ -7,7 +7,7 @@ import Foundation
 /// own `Inbox/`, so no caller hands it a folder.
 public struct KeptInboxItem: Hashable, Sendable {
     public var captureID: CaptureID
-    /// Why it is kept: `inbox_item_unreadable` or `inbox_item_newer_version`.
+    /// Why this build could not ingest the item.
     public var reason: ErrorCode
     /// When ingest found it. The failed segment's new note is dated then.
     public var foundAt: Date
@@ -22,9 +22,9 @@ public struct KeptInboxItem: Hashable, Sendable {
         self.fileNames = fileNames
     }
 
-    /// The two reasons an item is kept.
+    /// The reasons an item is kept.
     public static let reasons: Set<ErrorCode> = [
-        KnotError.inboxItemUnreadable.code, KnotError.inboxItemNewerVersion.code,
+        KnotError.inboxItemUnreadable.code, KnotError.inboxItemNewerVersion.code, KnotError.checksumMismatch.code,
     ]
 
     /// Whether `name` names a file of `capture` in `Inbox/`: the capture's ID, a dot and an

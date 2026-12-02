@@ -39,9 +39,11 @@ public enum KnotAudioLive {
     /// its recording in the environment's recording state store.
     public static func wire(
         _ environment: AppEnvironment, locations: StoreLocations, input: any AudioInput = MicrophoneInput(),
-        recordingState: sending UserDefaults? = nil
+        recordingState: sending UserDefaults? = nil,
+        wrapRecordingState: (@Sendable (any RecordingStateStore) -> any RecordingStateStore)? = nil
     ) -> AppEnvironment {
         var wired = wire(environment, recordingState: recordingState)
+        if let wrapRecordingState { wired.recordingState = wrapRecordingState(wired.recordingState) }
         wired.recorder = LiveRecorder(
             locations: locations, clock: environment.clock, input: input, freeSpace: wired.freeSpace,
             cues: environment.cues, state: wired.recordingState)

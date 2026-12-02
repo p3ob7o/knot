@@ -6,6 +6,63 @@ import Synchronization
 import Testing
 
 @Suite struct BackgroundDrainTests {
+    @Test @MainActor func aBackgroundWakeLeavesTheJobToItsExplicitDrain() async throws {
+        let rig = Rig()
+        let segment = try await storedRecording(rig)
+        let lifecycle = FakeLifecycle(inForeground: false)
+        let automatic = BackgroundTaskBackend()
+        let queue = StandardProcessingQueue(
+            notes: rig.notes, assets: rig.assets, transcriber: rig.transcriber, cleaner: rig.cleaner,
+            clock: rig.clock, ids: rig.ids, autoDrain: automatic.runner,
+            autoDrainWhen: { lifecycle.isInForeground })
+        try await queue.enqueue(segment)
+        await queue.wake()
+        #expect(automatic.begins == 0)
+        #expect(try await job(.transcribe, in: rig, segment: segment).state == .queued)
+
+        let explicit = BackgroundTaskBackend()
+        #expect(await queue.drain(using: explicit.runner) { _ in } == .idle)
+        #expect(automatic.begins == 0)
+        #expect(explicit.begins == 1)
+        #expect(try await job(.transcribe, in: rig, segment: segment).state == .done)
+    }
+
+    @Test @MainActor func aBackgroundGrantFinishesTheForegroundSegmentAndLeavesNewJobsQueued() async throws {
+        let rig = Rig()
+        let first = try await storedRecording(rig)
+        let lifecycle = FakeLifecycle()
+        let transcriber = HeldTranscriber(rig.transcriber, heldRunsDie: false)
+        transcriber.holds.hold(1)
+        defer { transcriber.holds.releaseAll() }
+        let queue = StandardProcessingQueue(
+            notes: rig.notes, assets: rig.assets, transcriber: transcriber, cleaner: rig.cleaner,
+            clock: rig.clock, ids: rig.ids, autoDrain: StraightThroughRunner(),
+            autoDrainWhen: { lifecycle.isInForeground })
+        await queue.wake()
+        try #require(await transcriber.holds.untilHeld(1))
+
+        lifecycle.send(.wentToBackground)
+        let grant = BackgroundTaskBackend()
+        let began = AsyncStream<Bool>.makeStream()
+        grant.didBegin = { began.continuation.yield(true) }
+        let grace = Task { await queue.finishForegroundWork(using: grant.runner) }
+        let didBegin = await SuiteWait.value("the UIKit grant starts") {
+            var events = began.stream.makeAsyncIterator()
+            return await events.next() == true
+        }
+        try #require(didBegin == true)
+        let second = try await storedRecording(rig)
+        try await queue.enqueue(second)
+        transcriber.holds.releaseAll()
+        await grace.value
+
+        #expect(grant.ends == 1)
+        #expect(try await job(.clean, in: rig, segment: first).state == .done)
+        #expect(try await job(.transcribe, in: rig, segment: second).state == .queued)
+        #expect(await queue.drain(using: grant.runner) { _ in } == .idle)
+        #expect(try await job(.transcribe, in: rig, segment: second).state == .done)
+    }
+
     @Test func backgroundDrainsSkipRecognitionUntilTheForeground() async throws {
         let rig = Rig()
         let segment = try await RecogniseJobTests.storedDrawing(rig)

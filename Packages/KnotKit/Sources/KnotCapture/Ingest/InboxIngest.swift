@@ -100,8 +100,13 @@ public actor InboxIngest {
     /// launch order of docs/architecture.md §13 holds whoever else started a run (finding 47).
     /// The wait ends with the run in flight, whose store calls end.
     public func ingestAllInLaunchOrder() async -> [CaptureID: ItemOutcome] {
+        await ingestAllAfterCurrentRun(waitingEvent: "launch_ingest_waits_for_run")
+    }
+
+    /// Waits for any active scan and completes a fresh scan, including its queue enqueues.
+    func ingestAllAfterCurrentRun(waitingEvent: StaticString) async -> [CaptureID: ItemOutcome] {
         while inFlight {
-            log.log(.info, "launch_ingest_waits_for_run")
+            log.log(.info, waitingEvent)
             await withCheckedContinuation { runEnded.append($0) }
         }
         return await ingestAll()
@@ -282,6 +287,11 @@ public actor InboxIngest {
             // intact one replaces a damaged copy (docs/architecture.md §12).
             let digest = InboxItems.sha256(payload)
             if let expected = manifest.payloadSHA256, expected != digest {
+                // The Watch receiver has already exhausted its mismatch retries. A capture
+                // already stored remains authoritative if a damaged duplicate arrives.
+                if manifest.origin.surface == .watch {
+                    return await keep(id, reason: KnotError.checksumMismatch.code)
+                }
                 return .kept(KnotError.checksumMismatch.code)
             }
             if let damaged = stored, damaged.sha256 != digest {

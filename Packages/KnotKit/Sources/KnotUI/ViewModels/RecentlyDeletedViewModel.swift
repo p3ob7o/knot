@@ -42,7 +42,7 @@ public struct DeletedItemRow: Hashable, Sendable, Identifiable {
             parentNoteTitle = noteTitle.flatMap { CaptureText.isEmpty($0) ? nil : $0 }
             title =
                 CaptureText.isEmpty(segment.text)
-                ? segment.kind.holding(duration: segment.duration) : StreamRowModel.excerpt(segment.text)
+                ? segment.holdingLabel : StreamRowModel.excerpt(segment.text)
         }
     }
 
