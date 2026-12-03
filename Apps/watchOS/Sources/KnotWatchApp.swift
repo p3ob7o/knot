@@ -118,7 +118,7 @@ struct RecordScreen: View {
         // On the smaller watches the outcome and accessibility text can wrap.
         GeometryReader { geometry in
             ScrollView {
-                content.frame(minHeight: geometry.size.height)
+                content.frame(maxWidth: .infinity, minHeight: geometry.size.height)
             }
         }
         .task(id: model.status) { await model.clearOutcome() }

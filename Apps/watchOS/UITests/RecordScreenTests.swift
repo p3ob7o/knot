@@ -29,10 +29,57 @@ final class RecordScreenTests: XCTestCase {
     }
 
     @MainActor
-    func waitForLabel(_ element: XCUIElement, _ label: String) -> Bool {
+    func waitForLabel(_ element: XCUIElement, _ label: String, timeout: TimeInterval = 30) -> Bool {
         let predicate = NSPredicate(format: "label == %@", label)
-        return XCTWaiter().wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: element)], timeout: 30)
+        return XCTWaiter().wait(
+            for: [XCTNSPredicateExpectation(predicate: predicate, object: element)], timeout: timeout)
             == .completed
+    }
+
+    @MainActor
+    func testRecordScreenCentersItsControlsAndText() throws {
+        let app = launchPreview(gap: 2)
+        // Match the suite's ten-minute allowance while waiting for observable states.
+        let timeout: TimeInterval = 600
+        let window = app.windows.firstMatch
+        let record = app.buttons["knot.record"]
+        XCTAssertTrue(waitForLabel(record, "Start recording", timeout: timeout))
+        XCTAssertTrue(window.exists)
+        attachScreen(app, named: "Watch idle")
+        assertCentered(record, in: window, phase: "idle")
+
+        record.tap()
+        let status = app.staticTexts["knot.status"]
+        let placement = app.staticTexts["knot.placement"]
+        XCTAssertTrue(waitForLabel(record, "Stop recording", timeout: timeout))
+        XCTAssertTrue(waitForLabel(status, "Recording", timeout: timeout))
+        XCTAssertTrue(waitForLabel(placement, "Starts a new note", timeout: timeout))
+        attachScreen(app, named: "Watch recording")
+        assertCentered(record, in: window, phase: "recording")
+        assertCentered(status, in: window, phase: "recording")
+        assertCentered(placement, in: window, phase: "recording")
+        try app.auditAccessibility()
+
+        record.tap()
+        XCTAssertTrue(waitForLabel(status, "Saved", timeout: timeout))
+    }
+
+    @MainActor
+    private func assertCentered(
+        _ element: XCUIElement, in window: XCUIElement, phase: String, file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(
+            element.frame.midX, window.frame.midX, accuracy: 1,
+            "\(element.identifier) should be horizontally centered while \(phase)", file: file, line: line)
+    }
+
+    @MainActor
+    private func attachScreen(_ app: XCUIApplication, named name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     @MainActor
