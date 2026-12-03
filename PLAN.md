@@ -285,6 +285,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-31 | 2 | The Sketch control and the Home Screen and Lock Screen widgets. Held until the keep-gate ruling. | the ruling |
 | WP-32 | 1 | A skeleton that does not depend on the design direction: the owner records on the Watch and sees "Saved" on the Watch | WP-12 PR 1; WP-17a; WP-21 PR 1 |
 | WP-32 | 2 | The Watch app, built from the direction's structure sheet, with its first complication family and its control | SP-2; the design direction; WP-17 PR 2; WP-19 PR 3; WP-21 PR 2 |
+| WP-32 | 32a | The Watch's record screen lies in the centre of the screen: its content spans the screen's width, with a UI test of where the control and the two texts lie | WP-32 PR 2; the owner's report of 2026-12-03 from his Watch |
 | WP-32 | 3 | The complication families beyond the first and the Smart Stack widget. Held until the keep-gate ruling. | the ruling |
 | WP-33 | 1 | A skeleton that does not depend on the design direction: a line typed on the Mac is found in the stream after relaunch | WP-21 PR 1 |
 | WP-33 | 2 | The Mac app, built from the direction's structure sheet: the hotkey, the panel, hold-to-record, the menu bar item, the main window and Settings | the design direction; SP-5; WP-21 PR 2; WP-22 PR 1 |
