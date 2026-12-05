@@ -143,6 +143,16 @@ extension SyncCore {
             throw error
         }
         try checkFence(generation)
+        let counts = batch.reduce(into: (sent: 0, rejected: 0)) { counts, outgoing in
+            switch (outgoing.change, response[outgoing.change.address]) {
+            case (.save, .saved), (.delete, .deleted): counts.sent += 1
+            case (_, .rejected): counts.rejected += 1
+            default: break
+            }
+        }
+        updates.log.log(
+            .notice, "sync_send_completed", .number("records_sent", counts.sent),
+            .number("records_rejected", counts.rejected))
         var sent: [SyncSentRecord] = []
         var limited: [Outgoing] = []
         var failure: KnotError?

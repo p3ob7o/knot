@@ -1,13 +1,14 @@
 import Foundation
 import KnotCore
 import KnotStore
+import Synchronization
 
 actor SyncCore: SyncEngine {
     let repository: SyncRepository
     let transport: any SyncTransport
     private let clock: any WallClock
     let prepareAttachments: (@Sendable (StreamScope, SyncGeneration) async throws(KnotError) -> Void)?
-    private let updates: SyncStatusUpdates
+    let updates: SyncStatusUpdates
     private let beginRun: @Sendable () async throws(KnotError) -> SyncGeneration
     private let endRun: @Sendable (SyncGeneration) async throws(KnotError) -> Void
     private let joiningStartup: (@Sendable () async -> Void)?
@@ -56,6 +57,7 @@ actor SyncCore: SyncEngine {
         let id = UUID()
         run = id
         startupFailure = nil
+        updates.log.log(.notice, "sync_run_started")
         // A start may come from the callback of a send that stop just cancelled.
         // The new run must initialize independently of that caller's cancellation.
         let predecessor = stopping?.task
@@ -81,7 +83,9 @@ actor SyncCore: SyncEngine {
             guard run == id else { return }
             if let generation { _ = await invalidate(generation) }
             guard run == id else { return }
+            updates.recordFailure(error, at: clock.now())
             updates.publish(.failed(error.code))
+            updates.log.log(.notice, "sync_run_stopped")
             startupFailure = error
             generation = nil
             run = nil
@@ -122,6 +126,7 @@ actor SyncCore: SyncEngine {
             let latest = (try? await pendingFence?.value) ?? previous
             if let latest { _ = await self.invalidate(latest) }
             active?.cancel()
+            self.updates.log.log(.notice, "sync_run_stopped")
             if self.stopping?.id == id { self.stopping = nil }
         }
         stopping = (id, task)
@@ -364,9 +369,9 @@ actor SyncCore: SyncEngine {
             try await fetch(scope, for: id, generation: generation, forceInventory: true)
         }
         guard try await repository.question() == nil else { return nil }
-        let pending = try await repository.diagnostics().pending
+        let diagnostics = try await repository.diagnostics()
         try check(id, generation)
-        updates.publish(.sending(remaining: pending))
+        updates.publish(.sending(remaining: diagnostics.pending), diagnostics: diagnostics)
         try await prepareAttachments?(scope, generation)
         return try await send(scope, generation: generation)
     }
@@ -394,11 +399,18 @@ actor SyncCore: SyncEngine {
             checkpoint: { (state) throws(KnotError) in
                 try await self.saveCheckpoint(state, generation: generation)
             })
+        let counts = Mutex((records: 0, deletions: 0))
         try await transport.fetch(request) {
             (event) throws(KnotError) in
             try await self.receive(
                 event, fetch: fetch, scope: scope, for: id, generation: generation,
                 mode: mode)
+            if case .batch(let records, let deletions) = event {
+                counts.withLock {
+                    $0.records += records.count
+                    $0.deletions += deletions.count
+                }
+            }
         }
 
         // Only a successfully completed fetch of this same zone may settle deletions.
@@ -415,6 +427,10 @@ actor SyncCore: SyncEngine {
             try check(id, generation)
             try await repository.saveEngineState(token, generation: generation)
         }
+        let count = counts.withLock { $0 }
+        updates.log.log(
+            .notice, "sync_fetch_completed", .number("records_received", count.records),
+            .number("deletions_received", count.deletions))
     }
 
     func requireInventory(generation: SyncGeneration) async throws(KnotError) {
@@ -536,19 +552,21 @@ actor SyncCore: SyncEngine {
                 }
             guard run == id else { return nil }
             guard revision == questionRevision else { continue }
+            let status: SyncStatus
             if let question {
-                updates.publish(.paused(question), repeatCurrent: repeatQuestion)
+                status = .paused(question)
             } else if let failure, failure.code == KnotError.syncTransient.code {
-                updates.publish(.waiting(until: failure.context.retryAt))
+                status = .waiting(until: failure.context.retryAt)
             } else if let failure, failure.code != KnotError.cancelled.code {
-                updates.publish(.failed(failure.code))
+                status = .failed(failure.code)
             } else if oversizedOpaque {
-                updates.publish(.paused(.recordTooLarge(count: diagnostics.recordTooLarge)))
+                status = .paused(.recordTooLarge(count: diagnostics.recordTooLarge))
             } else if diagnostics.recordTooLarge > 0 {
-                updates.publish(.failed(KnotError.syncLimitExceeded.code))
+                status = .failed(KnotError.syncLimitExceeded.code)
             } else {
-                updates.publish(.idle(lastSuccess: diagnostics.lastSyncAt))
+                status = .idle(lastSuccess: diagnostics.lastSyncAt)
             }
+            updates.publish(status, repeatCurrent: question != nil && repeatQuestion, diagnostics: diagnostics)
             return question
         }
         return nil
