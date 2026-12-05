@@ -44,15 +44,15 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     /// internal delegate-callback TaskLocal is never inherited by work that awaits
     /// CKSyncEngine (fetchChanges, sendChanges, cancelOperations).
     struct DetachedCallbacks: Sendable {
-        let wake: @Sendable () -> Void
+        let wake: @Sendable (SyncWakeCause) -> Void
         let accountChanged: @Sendable (UUID, SyncQuestion) -> Void
 
         static func make(
-            wake: @escaping @Sendable () async -> Void,
+            wake: @escaping @Sendable (SyncWakeCause) async -> Void,
             accountChanged: @escaping @Sendable (UUID, SyncQuestion) async -> Void
         ) -> Self {
             Self(
-                wake: { _ = LiveSyncEngine.detach(wake) },
+                wake: { cause in _ = LiveSyncEngine.detach { await wake(cause) } },
                 accountChanged: { epoch, question in
                     _ = LiveSyncEngine.detach { await accountChanged(epoch, question) }
                 })
@@ -106,11 +106,11 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             }
         }
         changeWatch = Task { [weak self] in
-            for await _ in storeChanges { await self?.wake() }
+            for await cursor in storeChanges { await self?.wake(.storeChange(counter: cursor.counter)) }
         }
         accountWatch = Task { [weak self] in
             for await _ in NotificationCenter.default.notifications(named: .CKAccountChanged) {
-                await self?.wake()
+                await self?.wake(.accountNotification)
             }
         }
     }
@@ -129,7 +129,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             lastSwitch = enabled
             if enabled == false { await stopRun() } else { await start() }
         } else if enabled != false, let previous, Self.syncedSettingsChanged(previous, value) {
-            wake()
+            wake(.settingsChange)
         }
     }
 
@@ -145,7 +145,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             return
         }
         let callbacks = DetachedCallbacks.make(
-            wake: { [weak self] in await self?.wake() },
+            wake: { [weak self] cause in await self?.wake(cause) },
             accountChanged: { [weak self] epoch, question in await self?.accountChanged(epoch, question) })
         let transport = CloudTransport(
             container: CKContainer(identifier: signed.identifier), environment: signed.environment,
@@ -163,7 +163,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         let next = Run(core: core, transport: transport, repository: repository)
         run = next
         await core.start()
-        if run?.id == next.id { wake() }
+        if run?.id == next.id { wake(.runStart) }
     }
 
     func stop() async { await stopRun() }
@@ -228,10 +228,11 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     func answer(_ question: SyncQuestion, _ answer: SyncAnswer) async {
         guard let run else { return }
         await run.core.answer(question, answer)
-        if self.run?.id == run.id, answer == .upload { wake() }
+        if self.run?.id == run.id, answer == .upload { wake(.questionAnswer) }
     }
 
-    func wake() {
+    func wake(_ cause: SyncWakeCause) {
+        cause.log(to: updates.log, passRunning: work != nil)
         guard let run else { return }
         requested = true
         let id = run.id
@@ -285,7 +286,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     }
 
     private func retryWork(run id: UUID) {
-        if run?.id == id { wake() }
+        if run?.id == id { wake(.retryTimer) }
     }
 
     private func accountChanged(_ epoch: UUID, _ question: SyncQuestion) async {
@@ -295,7 +296,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         try? await run.core.pause(question, generation: generation)
         let active = self.run?.id == run.id ? Array(transfers.values) : []
         await Transfer.cancelAndJoin(active) { await run.transport.discardAccount(epoch) }
-        if self.run?.id == run.id { wake() }
+        if self.run?.id == run.id { wake(.accountPause) }
     }
 
     func metadata(_ id: AssetID) async throws(KnotError) -> Asset? {

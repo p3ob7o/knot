@@ -45,7 +45,7 @@ public enum KnotSyncLive {
     }
 
     public static func appCameForward(_ engine: any SyncEngine) async {
-        await (engine as? LiveSyncEngine)?.wake()
+        await (engine as? LiveSyncEngine)?.wake(.appForeground)
     }
 
     public static func close(_ engine: any SyncEngine) async {

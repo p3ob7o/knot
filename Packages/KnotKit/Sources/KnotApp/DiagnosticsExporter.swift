@@ -7,8 +7,8 @@ import KnotSync
 /// docs/product-spec.md §11), and that the owner brings to the keep-gate sitting.
 ///
 /// It holds capture rows without their content hash, job rows, the week's daily counters,
-/// the store's consistency problems, the signpost timings, the launch report, the build and the
-/// OS. It holds no note text, no title, no content hash and no name derived from content: every
+/// the store's consistency problems, the signpost timings, the launch report, the build, the OS
+/// and the sync section. It holds no note text, no title, no content hash and no name derived from content: every
 /// field is an ID, a date, a count, a duration or a word from a closed set. A value that came
 /// from outside, such as an error code a newer Knot wrote, is written only when it is one of
 /// this build's codes. WP-30 and WP-33 put its entry in About.

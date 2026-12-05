@@ -11,7 +11,11 @@ import Testing
     private final class Sink: LogSink {
         private let storage = Mutex<[LogRecord]>([])
         var records: [LogRecord] { storage.withLock { $0 } }
-        func write(_ record: LogRecord) { storage.withLock { $0.append(record) } }
+        let events = AsyncStream.makeStream(of: LogRecord.self)
+        func write(_ record: LogRecord) {
+            storage.withLock { $0.append(record) }
+            events.continuation.yield(record)
+        }
     }
 
     @Test func engineLogsTransitionsAndTransferCounts() async throws {
@@ -122,6 +126,74 @@ import Testing
         #expect(report.lastFailure?.code == "store_not_open")
         #expect(report.lastFailure?.engineCode == 7)
         #expect(report.lastFailure?.at == clock.now())
+    }
+
+    @Test func monitorAndForegroundLogTheirWakeSources() async throws {
+        let sink = Sink()
+        let clock = FakeClock(SimulatedCloud.epoch)
+        let ids = SeededIDGenerator(seed: 29, clock: clock)
+        let notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: ids.make())
+        let settings = InMemorySettingsStore()
+        let ports = AppEnvironment.unavailable
+        let signed = try #require(
+            SignedCloudConfiguration(
+                identifier: "iCloud.synthetic.knot",
+                entitlements: [
+                    "com.apple.developer.icloud-container-identifiers": ["iCloud.synthetic.knot"],
+                    "com.apple.developer.icloud-services": ["CloudKit"],
+                    "com.apple.developer.icloud-container-environment": "Development",
+                ]))
+        let engine = LiveSyncEngine(
+            signed: signed, store: { () throws(KnotError) in throw .storeNotOpen },
+            local: ports.fetcher, files: ports.assets, settings: settings, notes: notes, clock: clock,
+            log: KnotLog(.sync, sink: sink))
+        await engine.monitor()
+        var changed = Settings.defaults
+        changed.cleanupEnabled.toggle()
+        try await settings.save(changed)
+        let now = clock.now()
+        _ = try await notes.record(
+            NewCapture(
+                id: ids.make(), kind: .typed, origin: CaptureOrigin(source: .cli, surface: .app), launchID: ids.make(),
+                placement: .newNote,
+                startedAt: now, endedAt: now, body: .text("Synthetic wake capture"), revision: 1))
+        let cursor = try await notes.cursor()
+        await KnotSyncLive.appCameForward(engine)
+        let expected: Set<String> = [
+            "sync_wake cause=store_change pass_running=false store_counter=\(cursor.counter)",
+            "sync_wake cause=settings_change pass_running=false",
+            "sync_wake cause=app_foreground pass_running=false",
+        ]
+        let observed = await SuiteWait.value("the store, settings and foreground wakes") {
+            var remaining = expected
+            for await record in sink.events.stream {
+                remaining.remove(record.line)
+                if remaining.isEmpty { return true }
+            }
+            return false
+        }
+        await engine.close()
+        #expect(observed == true)
+        #expect(sink.records.allSatisfy { $0.category == .sync && $0.level == .notice })
+    }
+
+    @Test func scheduledTransportWakesHaveDistinctCausesWhilePassIsRunning() async throws {
+        let sink = Sink()
+        let log = KnotLog(.sync, sink: sink)
+        let coordinator = EngineCoordinator(
+            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 },
+            wake: { $0.log(to: log, passRunning: true) }, accountChanged: { _, _ in })
+        await coordinator.beganFetch(scheduled: true)
+        await coordinator.reportedZoneLoss(.purged, zone: WireZone.stream.cloudID)
+        let record = try WireRecord.identity(UUID()).cloudRecord()
+        await coordinator.receivedRecords([(record, SimulatedCloud.epoch)], deleted: [])
+        await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+        #expect(
+            sink.records.map(\.line) == [
+                "sync_wake cause=scheduled_zone_loss pass_running=true",
+                "sync_wake cause=records_without_receiver pass_running=true",
+                "sync_wake cause=scheduled_fetch_replay pass_running=true",
+            ])
     }
 
     @Test func retryFailureLogsTheScheduledDelay() {
