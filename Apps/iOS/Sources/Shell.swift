@@ -19,11 +19,16 @@ import UIKit
 final class Shell {
     private static let surfaces = IOSSurfaceRouter()
     static let cues = IOSCueEmitter()
-    static let processApp = EnvironmentFactory.app(
-        shell: ShellPorts(
-            cues: cues, surfaces: surfaces, recordingActivity: LiveRecordingActivity(),
-            lifecycle: SystemLifecycle(initiallyInForeground: UIApplication.shared.applicationState == .active),
-            wrapRecordingState: { IOSControlRecordingState(store: $0) }))
+    private static let process = {
+        let app = EnvironmentFactory.app(
+            shell: ShellPorts(
+                cues: cues, surfaces: surfaces, recordingActivity: LiveRecordingActivity(),
+                lifecycle: SystemLifecycle(initiallyInForeground: UIApplication.shared.applicationState == .active),
+                wrapRecordingState: { IOSControlRecordingState(store: $0) }))
+        // A background launch can start sync before there is a Notes view.
+        return (app: app, sync: StreamSyncObservation(app.environment.sync))
+    }()
+    static var processApp: AppComposition { process.app }
     /// The process's app, from the composition's one call.
     let app: AppComposition
     let capture: NoteViewModel
@@ -42,7 +47,7 @@ final class Shell {
     var setupRow: SetupRow?
     private(set) var presentsCaptureAtLaunch = true
     private(set) var deletedNote: NoteViewModel?
-    private(set) var syncStatus: SyncStatus = .off
+    private let sync: StreamSyncObservation
     private var preparedLaunch = false
 
     enum Screen: Hashable {
@@ -61,10 +66,17 @@ final class Shell {
     var context: UIContext { app.context }
 
     init(
-        app: AppComposition = processApp,
+        app: AppComposition? = nil,
         intentDependencies: AppDependencyManager = .shared
     ) {
-        self.app = app
+        if let app {
+            self.app = app
+            sync = StreamSyncObservation(app.environment.sync)
+        } else {
+            self.app = Self.process.app
+            sync = Self.process.sync
+        }
+        let app = self.app
         let environment = app.environment
         let context = app.context
         capture = NoteViewModel(
@@ -140,15 +152,15 @@ final class Shell {
     }
 
     var syncQuestion: SyncQuestion? {
-        switch syncStatus {
+        switch sync.indicator.status {
         case .paused(.accountChanged): return .accountChanged
         case .paused(.zoneRemoved(let reason)): return .zoneRemoved(reason)
         default: return nil
         }
     }
 
-    func observeSync() async {
-        for await status in environment.sync.statusUpdates() { syncStatus = status }
+    var isRestoringStream: Bool {
+        sync.indicator.isVisible(hasRows: !stream.rows.isEmpty)
     }
 
     func answer(_ question: SyncQuestion, _ answer: SyncAnswer) {
@@ -281,7 +293,7 @@ struct ShellView: View {
         NavigationStack(path: $shell.path) {
             StreamView(
                 stream: shell.stream, search: shell.search, showsInlineSearch: false,
-                isRestoring: shell.syncStatus == .fetching, openSetupRow: { shell.setupRow = $0 }
+                isRestoring: shell.isRestoringStream, openSetupRow: { shell.setupRow = $0 }
             ) { id in
                 shell.path.append(.note(id))
             }
@@ -363,13 +375,28 @@ struct ShellView: View {
             guard let connection = sceneDelegate.connection else { return }
             await shell.connect(connection.destination)
         }
-        .task { await shell.observeSync() }
         .onChange(of: shell.recentlyDeleted.items) { previousItems, _ in
             shell.reconcileDeletedNote(previousItems: previousItems)
         }
         .task { await shell.capture.observeRecordings(announceStart: false) }
         .sensoryFeedback(trigger: Shell.cues.pulse) { _, pulse in Shell.cues.feedback(for: pulse) }
     }
+}
+
+@MainActor
+@Observable
+private final class StreamSyncObservation {
+    private(set) var indicator = FirstSyncIndicator()
+    @ObservationIgnored private var updates: Task<Void, Never>?
+
+    init(_ engine: any SyncEngine) {
+        let statuses = engine.statusUpdates()
+        updates = Task { [weak self] in
+            for await status in statuses { self?.indicator.update(status) }
+        }
+    }
+
+    deinit { updates?.cancel() }
 }
 
 private struct RecordingNotice: View {
