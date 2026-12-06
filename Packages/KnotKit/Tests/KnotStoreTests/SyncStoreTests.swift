@@ -300,7 +300,7 @@ import Testing
             [replica.incoming(.note(gone), minute: 2, revision: 3)], fetch: fetch, generation: replica.generation)
         #expect(try await replica.notes.note(id)?.note.deletedAt == nil)
         _ = try await replica.sync.settleFetch(
-            fetch, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
+            fetch, everyZoneSucceeded: true, generation: replica.generation)
         #expect(try await replica.notes.note(id)?.note.deletedAt == deleted)
         replica.captures.clock.advance(by: 40 * 86_400)
         _ = try await replica.notes.purge(before: replica.captures.clock.now())
@@ -314,39 +314,116 @@ import Testing
         #expect(try await replica.notes.note(id) == nil)
     }
 
-    @Test func hardDeletesAcrossBatchesPersistAsOneConsentQuestion() async throws {
+    @Test func softAndHardDeletesAcrossBatchesWaitForSuccessfulSettlement() async throws {
         let folders = TemporaryFolders()
         defer { folders.removeAll() }
-        let root = folders.make()
-        let replica = try await Replica(in: root)
-        var receipts: [CaptureReceipt] = []
-        for minute in 0..<10 { try await receipts.append(replica.record(Double(minute * 12))) }
+        let replica = try await Replica(in: folders.make())
+        let soft = try await replica.record()
+        let hard = try await replica.record(2)
         try await replica.fetchReady()
         let send = try await replica.sync.beginSend(generation: replica.generation)
         try await replica.acknowledge(replica.pending(send), send: send)
         let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
-        for receipt in receipts.prefix(2) {
-            let deletion = SyncRemoteDeletion(
-                key: SyncRecordKey(.note, receipt.noteID.description), serverDate: Captures.base)
-            _ = try await replica.sync.applyFetchedBatch(
-                [], deletions: [deletion], fetch: fetch, generation: replica.generation)
-        }
+        var deleted = try #require(await replica.notes.note(soft.noteID)?.note)
+        deleted.deletedAt = replica.captures.at(4)
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 5)], fetch: fetch, generation: replica.generation)
+        let deletion = SyncRemoteDeletion(
+            key: SyncRecordKey(.note, hard.noteID.description), serverDate: replica.captures.at(5))
+        _ = try await replica.sync.applyFetchedBatch(
+            [], deletions: [deletion], fetch: fetch, generation: replica.generation)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: false, generation: replica.generation)
+        #expect(try await replica.notes.stream(after: nil, limit: 10).notes.count == 2)
         #expect(try await replica.sync.question() == nil)
-        #expect(try await replica.notes.note(receipts[0].noteID)?.note.deletedAt == nil)
-        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
-        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 10)
-        #expect(try await replica.sync.question() == question)
-        try replica.db.close()
 
-        let opened = try openStore(in: root)
-        let reopened = SyncRepository(notes: NoteRepository(database: opened))
-        let generation = try await reopened.beginRun()
-        #expect(try await reopened.question() == question)
-        try await reopened.answer(question, .keepPaused, generation: generation)
-        #expect(try await reopened.question() == question)
-        try await reopened.answer(question, .upload, generation: generation)
-        #expect(try await reopened.question() == nil)
-        #expect(try await NoteRepository(database: opened).note(receipts[0].noteID)?.note.deletedAt == nil)
+        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.notes.stream(after: nil, limit: 10).notes.isEmpty)
+        #expect(try await replica.notes.note(soft.noteID)?.note.deletedAt == deleted.deletedAt)
+        #expect(try await replica.notes.note(hard.noteID)?.note.deletedAt == deletion.serverDate)
+        #expect(try await replica.sync.question() == nil)
+        #expect(try await replica.sync.diagnostics().pending == 0)
+        expectConsistent(replica.db)
+    }
+
+    enum LegacyPause: CaseIterable {
+        case matchingFetch, missingFetch, changedZone, inventory, edited
+    }
+
+    @Test(arguments: LegacyPause.allCases)
+    func legacyLargeDeleteClearsQuestionAndSettlesOnlyMatchingStaging(scenario: LegacyPause) async throws {
+        let folders = TemporaryFolders()
+        defer { folders.removeAll() }
+        let replica = try await Replica(in: folders.make())
+        let soft = try await replica.record()
+        let hard = try await replica.record(2)
+        let edited = try #require(hard.segmentIDs.first)
+        try await replica.fetchReady()
+        let send = try await replica.sync.beginSend(generation: replica.generation)
+        try await replica.acknowledge(replica.pending(send), send: send)
+
+        let fetch = try await replica.sync.beginFetch(
+            fullInventory: scenario == .inventory, generation: replica.generation)
+        let date = replica.captures.at(4)
+        var deleted = try #require(await replica.notes.note(soft.noteID)?.note)
+        deleted.deletedAt = date
+        _ = try await replica.sync.applyFetchedBatch(
+            [replica.incoming(.note(deleted), minute: 5)], fetch: fetch, generation: replica.generation)
+        if scenario == .inventory {
+            let segmentID = try #require(soft.segmentIDs.first)
+            let live = try #require(await replica.notes.segment(segmentID)?.segment)
+            _ = try await replica.sync.applyFetchedBatch(
+                [replica.incoming(.segment(live, assetUpload: nil), minute: 5)], fetch: fetch,
+                generation: replica.generation)
+        }
+        let hardKeys = [SyncRecordKey(.note, hard.noteID.description), SyncRecordKey(.segment, edited.description)]
+        if scenario != .inventory {
+            _ = try await replica.sync.applyFetchedBatch(
+                [], deletions: hardKeys.map { SyncRemoteDeletion(key: $0, serverDate: date) },
+                fetch: fetch, generation: replica.generation)
+        }
+        let token = Data([1, 2, 3])
+        try await replica.sync.saveEngineState(token, generation: replica.generation)
+        try await stageLegacyLargeDelete(
+            .largeDelete(notes: 2, ofTotal: 2), fetch: fetch, using: replica.sync, generation: replica.generation)
+
+        if scenario == .missingFetch {
+            try await replica.db.pool.write { db in
+                try db.execute(sql: "UPDATE sync_control SET fetch_id = NULL WHERE singleton = 1")
+            }
+        }
+        if scenario == .edited {
+            replica.captures.clock.advance(by: 6 * 60)
+            _ = try await replica.notes.replaceText(
+                TextReplacement(segment: edited, text: "Local synthetic edit", origin: .edited, writer: .app))
+            #expect(try await replica.sync.diagnostics().pending > 0)
+        }
+
+        let generation = try await replica.sync.beginRun()
+        let zone = scenario == .changedZone ? UUID() : replica.zone
+        let scope = (account: "synthetic-first", environment: SyncEnvironment.development, zone: zone)
+        let applied = scenario != .changedZone && scenario != .missingFetch
+        let recovery = try #require(await replica.sync.recoverLargeDelete(in: scope, generation: generation))
+        #expect(recovery.held == 3)
+        #expect(recovery.applied == applied)
+        #expect(try await replica.sync.question() == nil)
+        #expect(try await replica.sync.diagnostics().pending == 0)
+        #expect(
+            try await replica.sync.engineState(generation: generation)
+                == (applied && scenario != .inventory ? token : nil))
+        #expect(try await replica.notes.note(soft.noteID)?.note.deletedAt == (applied ? date : nil))
+        let hardDate = scenario == .inventory ? replica.captures.at(5) : date
+        #expect(try await replica.notes.note(hard.noteID)?.note.deletedAt == (applied ? hardDate : nil))
+        #expect(try await replica.notes.segment(edited)?.deletedAt == (applied ? hardDate : nil))
+        if scenario == .edited {
+            #expect(try await replica.notes.segment(edited)?.segment.text == "Local synthetic edit")
+        }
+        #expect(
+            try await replica.db.pool.read { db in try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM sync_held") } == 0)
+        let cursor = try await replica.notes.cursor()
+        #expect(try await replica.sync.recoverLargeDelete(in: scope, generation: generation) == nil)
+        #expect(try await replica.notes.cursor() == cursor)
+        #expect(try await replica.sync.diagnostics().pending == 0)
+        expectConsistent(replica.db)
     }
 
     @Test func fullInventoryOnlyDeletesPreviouslySyncedRecordsFromTheMatchingZone() async throws {
@@ -354,6 +431,7 @@ import Testing
         defer { folders.removeAll() }
         let replica = try await Replica(in: folders.make())
         let gone = try await replica.record()
+        let alsoGone = try await replica.record(6)
         let present = try await replica.record(12)
         try await replica.fetchReady()
         let send = try await replica.sync.beginSend(generation: replica.generation)
@@ -370,8 +448,10 @@ import Testing
             _ = try await replica.sync.applyFetchedBatch([fetched], fetch: fetch, generation: replica.generation)
         }
         _ = try await replica.sync.settleFetch(
-            fetch, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
+            fetch, everyZoneSucceeded: true, generation: replica.generation)
+        #expect(try await replica.sync.question() == nil)
         #expect(try await replica.notes.note(gone.noteID)?.note.deletedAt != nil)
+        #expect(try await replica.notes.note(alsoGone.noteID)?.note.deletedAt != nil)
         #expect(try await replica.notes.note(present.noteID)?.note.deletedAt == nil)
         #expect(try await replica.notes.note(neverSent.noteID)?.note.deletedAt == nil)
         _ = try await replica.sync.observeZone(UUID(), generation: replica.generation)

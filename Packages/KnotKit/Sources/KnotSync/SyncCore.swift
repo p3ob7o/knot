@@ -73,11 +73,24 @@ actor SyncCore: SyncEngine {
         do throws(KnotError) {
             if let previous = unendedGeneration, let failure = await invalidate(previous) { throw failure }
             let fence = try await advanceFence(for: id, change: beginRun)
-            if try await repository.question() == .restoredStore, let destination = try await transport.destination() {
+            let question = try await repository.question()
+            if question == .restoredStore, let destination = try await transport.destination() {
                 try checkOwnership(id, fence)
                 _ = try await bindAccount(destination, for: id, generation: fence)
             }
-            try await publishIdleOrPause(for: id)
+            var unavailable: KnotError?
+            if case .largeDelete = question {
+                try await publishIdleOrPause(for: id)
+                try checkOwnership(id, fence)
+                do throws(KnotError) {
+                    let destination = try await transport.destination()
+                    try await recoverLargeDelete(at: destination, for: id, generation: fence)
+                } catch  where error.code == KnotError.syncTransient.code {
+                    // A normal sync pass will retry once the account and zone are reachable.
+                    unavailable = error
+                }
+            }
+            try await publishIdleOrPause(for: id, failure: unavailable)
             if run == id { ready = true }
         } catch {
             guard run == id else { return }
@@ -186,6 +199,7 @@ actor SyncCore: SyncEngine {
     }
 
     func answer(_ question: SyncQuestion, _ answer: SyncAnswer) async {
+        if case .largeDelete = question { return }
         guard let id = run, ready, let generation, fenceChange == nil, pauseWork == nil else { return }
         do {
             guard try await repository.question() == question, run == id, self.generation == generation else { return }
@@ -213,14 +227,6 @@ actor SyncCore: SyncEngine {
                 fence = try await observe(.present(identity), for: id, generation: fence)
             }
             try check(id, fence)
-            if case .largeDelete = question,
-                let token = SyncCheckpoint(try await repository.engineState(generation: fence)).token
-            {
-                try check(id, fence)
-                try await repository.saveEngineState(
-                    SyncCheckpoint.Mode.consent(clock.now()).encode(token), generation: fence)
-                try check(id, fence)
-            }
             try await repository.answer(question, answer, generation: fence)
             questionRevision += 1
             try await publishIdleOrPause(for: id)
@@ -232,6 +238,7 @@ actor SyncCore: SyncEngine {
 
     /// An event received outside a manual sync still carries the fence of its originating run.
     func pause(_ question: SyncQuestion, generation: SyncGeneration) async throws(KnotError) {
+        if case .largeDelete = question { return }
         guard let id = run, self.generation == generation else { return }
         let previousPause = pauseWork?.task
         let previousFence = fenceChange
@@ -264,6 +271,11 @@ actor SyncCore: SyncEngine {
                 fence = try await advanceFence(for: id, change: beginRun)
             }
             try checkOwnership(id, fence)
+            if accountEvent, case .largeDelete = try await repository.question() {
+                // The old staging cannot settle after the authenticated destination changes.
+                try await clearLargeDelete(in: nil, generation: fence)
+                try checkOwnership(id, fence)
+            }
             try await repository.setQuestion(question, generation: fence)
             questionRevision += 1
             if accountEvent {
@@ -296,11 +308,16 @@ actor SyncCore: SyncEngine {
         do {
             guard let initial = generation else { return nil }
             let question = try await repository.question()
+            let recoveringLargeDelete = if case .largeDelete = question { true } else { false }
             // Sign-in can return while its persisted question is on screen.
-            guard question == nil || question == .signedOut else { return nil }
+            guard question == nil || question == .signedOut || recoveringLargeDelete else { return nil }
             try check(id, initial)
             let destination = try await transport.destination()
             try check(id, initial)
+            if recoveringLargeDelete {
+                try await recoverLargeDelete(at: destination, for: id, generation: initial)
+                try check(id, initial)
+            }
             if let destination {
                 let account = try await bindAccount(destination, for: id, generation: initial)
                 try await sync(destination, for: id, generation: account)
@@ -316,6 +333,28 @@ actor SyncCore: SyncEngine {
             let question = try? await publishIdleOrPause(for: id, failure: error)
             guard run == id else { return nil }
             return question != nil && error.code == KnotError.cancelled.code ? nil : error
+        }
+    }
+
+    private func recoverLargeDelete(
+        at destination: SyncDestination?, for id: UUID, generation: SyncGeneration
+    ) async throws(KnotError) {
+        var scope: StreamScope?
+        if let destination, case .present(let identity) = try await transport.observeStream(in: destination) {
+            scope = StreamScope(destination: destination, identity: identity)
+        }
+        try checkOwnership(id, generation)
+        try await clearLargeDelete(in: scope, generation: generation)
+    }
+
+    private func clearLargeDelete(in scope: StreamScope?, generation: SyncGeneration) async throws(KnotError) {
+        if let recovery = try await repository.recoverLargeDelete(
+            in: scope.map { ($0.destination.account, $0.destination.environment, $0.identity) }, generation: generation)
+        {
+            questionRevision += 1
+            updates.log.log(
+                .notice, "sync_legacy_large_delete_cleared",
+                .number("held_deletions", recovery.held), .flag("applied", recovery.applied))
         }
     }
 
@@ -548,7 +587,8 @@ actor SyncCore: SyncEngine {
         while run == id {
             let revision = questionRevision
             let diagnostics = try await repository.diagnostics()
-            let question = try await repository.question()
+            let persisted = try await repository.question()
+            let question: SyncQuestion? = if case .largeDelete = persisted { nil } else { persisted }
             let oversizedOpaque =
                 if diagnostics.recordTooLarge > 0 {
                     try await repository.hasOversizeOpaqueRecords()

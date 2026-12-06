@@ -116,7 +116,7 @@ extension SyncRepository {
     /// settle staging left by earlier batches and earlier launches.
     /// Pass the zone names where the adapter enumerated unknown record kinds in a full inventory.
     public func settleFetch(
-        _ fetch: UUID, everyZoneSucceeded: Bool, largeDeleteShare: Double = 0.1,
+        _ fetch: UUID, everyZoneSucceeded: Bool,
         opaqueInventoryZones: Set<String> = [], generation: SyncGeneration
     ) async throws(KnotError) -> Set<SyncRecordKey> {
         let result: Set<SyncRecordKey> = try await write { tx, control in
@@ -125,7 +125,6 @@ extension SyncRepository {
                 let zone = try control.activeZone(), let partition = control.partition
             else { throw KnotError.cancelled }
             guard everyZoneSucceeded else { return [] }
-            guard (0...1).contains(largeDeleteShare) else { throw KnotError.unexpected }
             return try tx.store.syncTriggers.duringApply {
                 var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString, inventory: control.inventory)
                 let state = try control.state()
@@ -134,22 +133,7 @@ extension SyncRepository {
                     if let newest { try merge.holdMissingInventory(at: Date(stored: newest)) }
                     try merge.holdMissingOpaqueRecords(in: opaqueInventoryZones, newest: newest)
                 }
-                let counts = try merge.deletionCounts()
-                if counts.deleted > 1, Double(counts.deleted) > Double(counts.total) * largeDeleteShare {
-                    if control.inventory {
-                        try tx.db.execute(
-                            sql: """
-                                UPDATE sync_state SET inventory_zone_identity = NULL
-                                WHERE account_digest = ? AND environment = ?
-                                """, arguments: partition)
-                    }
-                    try control.setQuestion(.largeDelete(notes: counts.deleted, ofTotal: counts.total))
-                    return []
-                }
-
-                try merge.applyHeldDeletions()
-                try merge.applyHeldOpaqueDeletions()
-                try merge.settleOrphans()
+                try merge.applySettlement()
                 try control.clearFetch()
                 let requiresInventory = !control.inventory && SyncControl.requiresInventory(state)
                 try tx.db.execute(
@@ -164,6 +148,61 @@ extension SyncRepository {
         }
         if everyZoneSucceeded { await removeRetiredFiles() }
         return result
+    }
+
+    /// The old pause was written only after a completed, same-zone fetch had staged its
+    /// deletions, including any inferred by inventory. Transitions clear the fetch ID.
+    package func recoverLargeDelete(
+        in scope: (account: String, environment: SyncEnvironment, zone: UUID)?, generation: SyncGeneration
+    ) async throws(KnotError) -> (held: Int, applied: Bool)? {
+        let recovery: (held: Int, applied: Bool)? = try await write { tx, control in
+            _ = try control.checked(generation)
+            guard case .largeDelete = control.question else { return nil }
+
+            let held = try Int.fetchOne(tx.db, sql: "SELECT COUNT(*) FROM sync_held") ?? 0
+            let applied: Bool
+            if held > 0, let scope, let fetchID = control.fetchID, let zone = try control.activeZone(),
+                (control.row["account_digest"] as String?) == tx.store.syncPrivacy.partition(scope.account),
+                (control.row["environment"] as String?) == scope.environment.rawValue,
+                (try control.state()?["zone_identity"] as String?) == scope.zone.uuidString,
+                try Bool.fetchOne(
+                    tx.db, sql: "SELECT NOT EXISTS (SELECT 1 FROM sync_held WHERE fetch_id != ?)",
+                    arguments: [fetchID]) == true
+            {
+                try tx.store.syncTriggers.duringApply {
+                    var merge = SyncMerge(tx: tx, zone: zone, fetchID: fetchID, inventory: control.inventory)
+                    try merge.applySettlement()
+                    try control.clearFetch()
+                    _ = try merge.finish()
+                }
+                applied = true
+            } else {
+                // A missing fetch ID can leave rows that clearFetch cannot address.
+                try tx.db.execute(
+                    sql: """
+                        DELETE FROM sync_held;
+                        DELETE FROM sync_seen;
+                        UPDATE sync_opaque_record SET seen_fetch = NULL WHERE seen_fetch IS NOT NULL;
+                        UPDATE sync_control SET fetch_id = NULL, inventory = 0 WHERE singleton = 1;
+                        """)
+                applied = false
+            }
+
+            // The token may already be past dropped deletions. The old inventory pause
+            // also invalidated its inventory marker, so repeat inventory in that case.
+            if !applied || control.inventory, let partition = control.partition {
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_state SET state_serialization = NULL
+                        WHERE account_digest = ? AND environment = ?
+                        """, arguments: partition)
+            }
+            try tx.db.execute(sql: "UPDATE sync_control SET fetch_ready = 0 WHERE singleton = 1")
+            try control.setQuestion(nil)
+            return (held, applied)
+        }
+        if recovery?.applied == true { await removeRetiredFiles() }
+        return recovery
     }
 
     private func removeRetiredFiles() async {
@@ -320,24 +359,10 @@ struct SyncMerge {
                 """, arguments: zone + [key.id, date.stored]) ?? false
     }
 
-    func deletionCounts() throws -> (deleted: Int, total: Int) {
-        let deleted =
-            try Int.fetchOne(
-                db,
-                sql: """
-                    SELECT COUNT(*) FROM sync_held AS h JOIN note AS n ON n.id = h.record_id
-                    WHERE h.fetch_id = ? AND h.record_type = 'note' AND n.deleted_at IS NULL
-                        AND EXISTS (SELECT 1 FROM segment WHERE note_id = n.id AND deleted_at IS NULL)
-                    """, arguments: [fetchID]) ?? 0
-        guard deleted > 1 else { return (deleted, 0) }
-        let total =
-            try Int.fetchOne(
-                db,
-                sql: """
-                    SELECT COUNT(*) FROM note INDEXED BY note_stream WHERE deleted_at IS NULL AND EXISTS (
-                        SELECT 1 FROM segment WHERE note_id = note.id AND deleted_at IS NULL)
-                    """) ?? 0
-        return (deleted, total)
+    mutating func applySettlement() throws {
+        try applyHeldDeletions()
+        try applyHeldOpaqueDeletions()
+        try settleOrphans()
     }
 
     func supersedeHeld(_ key: SyncRecordKey, with serverDate: Date) throws {

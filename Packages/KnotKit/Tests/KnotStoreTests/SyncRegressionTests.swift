@@ -230,7 +230,7 @@ extension SyncStoreTests {
             [replica.incoming(.note(deleted), minute: 4), replica.incoming(.note(deletedDerived), minute: 4)],
             fetch: fetch, generation: replica.generation)
         _ = try await replica.sync.settleFetch(
-            fetch, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
+            fetch, everyZoneSucceeded: true, generation: replica.generation)
         for segment in [lead, copy] {
             let stored = try #require(await replica.notes.segment(segment.id)?.segment)
             #expect(stored.noteID == final)
