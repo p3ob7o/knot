@@ -198,10 +198,10 @@ extension SyncStoreTests {
         _ = try await replica.sync.applyFetchedBatch(
             [], opaqueDeletions: [SyncOpaqueDeletion(key: reported.key, serverDate: replica.captures.at(2))],
             fetch: fetch, generation: replica.generation)
-        _ = try await replica.sync.settleFetch(
-            fetch, everyZoneSucceeded: true, opaqueInventoryZones: ["Stream"], generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await stageLegacyLargeDelete(
+            question, fetch: fetch, using: replica.sync, generation: replica.generation,
+            opaqueInventoryZones: ["Stream"])
         #expect(try await replica.sync.diagnostics().synced == 7)
 
         try await replica.sync.answer(question, .upload, generation: replica.generation)
@@ -281,9 +281,8 @@ extension SyncStoreTests {
             },
             opaqueDeletions: [SyncOpaqueDeletion(key: retained.key, serverDate: cutoff)],
             fetch: fetch, generation: generation)
-        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await sync.question() == question)
+        try await sync.setQuestion(question, generation: generation)
         try await sync.answer(question, .upload, generation: generation)
 
         for minute in [1.5, 2.0, 3.0] {

@@ -253,9 +253,8 @@ extension SyncStoreTests {
         }
         _ = try await replica.sync.applyFetchedBatch(
             [], deletions: deletions, fetch: fetch, generation: replica.generation)
-        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 3)
-        #expect(try await replica.sync.question() == question)
+        try await replica.sync.setQuestion(question, generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         let replay = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
@@ -269,7 +268,7 @@ extension SyncStoreTests {
         #expect(try await replica.pending(retry).isEmpty)
         let inventory = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
         _ = try await replica.sync.settleFetch(
-            inventory, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
+            inventory, everyZoneSucceeded: true, generation: replica.generation)
         try await expectPurged(record.key, on: replica)
         if includesDeletedSetting {
             let send = try await replica.sync.beginSend(generation: replica.generation)
@@ -308,9 +307,8 @@ extension SyncStoreTests {
         let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
         _ = try await replica.sync.applyFetchedBatch(
             [], deletions: deletions, fetch: fetch, generation: replica.generation)
-        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 3)
-        #expect(try await replica.sync.question() == question)
+        try await replica.sync.setQuestion(question, generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         let key = deletions[0].key

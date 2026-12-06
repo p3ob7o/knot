@@ -1,11 +1,12 @@
 import CloudKit
 import Foundation
+import GRDB
 import KnotCore
 import KnotFakes
-import KnotStore
 import KnotTestSupport
 import Testing
 
+@testable import KnotStore
 @testable import KnotSync
 
 @Suite struct SyncRecoveryTests {
@@ -230,69 +231,216 @@ import Testing
         try await sim.checkInvariants([a, b], excludingPurged: Set(purged))
     }
 
-    @Test func wholeFetchHoldsDeletionsUntilUserAnswers() async throws {
+    @Test(arguments: [2, 3])
+    func wholeFetchAppliesMostNoteDeletions(replicaCount: Int) async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
-        let a = try sim.replica(0)
-        let b = try sim.replica(1)
-        let note1 = try await a.capture("First")
-        let note2 = try await a.capture("Second")
-        try await sim.converge([a, b])
-        _ = try await a.notes.delete(.note(note1.noteID))
-        _ = try await a.notes.delete(.note(note2.noteID))
-        try await a.sync()
+        let sink = SyncReportingTests.Sink()
+        let replicas = try (0..<replicaCount).map { try sim.replica($0, log: KnotLog(.sync, sink: sink)) }
+        let source = try #require(replicas.first)
+        let first = try await source.capture("First")
+        let second = try await source.capture("Second")
+        let kept = try await source.capture("Kept")
+        try await sim.converge(replicas)
+        _ = try await source.notes.delete(.note(first.noteID))
+        _ = try await source.notes.delete(.note(second.noteID))
 
-        try await b.sync()
-        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(await b.status() == .paused(question))
-        #expect(try await b.notes.stream(after: nil, limit: 10).notes.count == 2)
-        await b.core.stop()
-        await b.core.start()
-        #expect(await b.status() == .paused(question))
-        await b.core.answer(question, .upload)
-        try await b.sync()
-        #expect(try await b.notes.stream(after: nil, limit: 10).notes.count == 2)
+        try await sim.converge(replicas)
+        for replica in replicas {
+            #expect(try await replica.notes.stream(after: nil, limit: 10).notes.map(\.note.id) == [kept.noteID])
+        }
+        #expect(sink.records.allSatisfy { !$0.event.hasPrefix("sync_status state=paused") })
+        try await sim.checkInvariants(replicas)
     }
 
-    @Test(arguments: [0, 40])
-    func consentAfterLongAbsenceExpiresAcrossRestart(additionalDays: Int) async throws {
+    @Test func inventoryAfterLongAbsenceAppliesMissingKnownAndOpaqueRecordsAcrossRestart() async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let install = FakeInstallIdentity()
         let replica = try sim.replica(0, install: install)
         let destination = ReplicaSimulation.development
-        let first = try await replica.capture("First retained note")
-        let second = try await replica.capture("Second retained note")
+        let first = try await replica.capture("First purged note")
+        let second = try await replica.capture("Second purged note")
         let opaque = WireRecord(
-            address: WireAddress(zone: .stream, kind: "Future", name: "retained-record"),
+            address: WireAddress(zone: .stream, kind: "Future", name: "purged-record"),
             fields: ["value": .data(Data([1, 2, 3]))])
         await sim.cloud.insert(opaque, in: destination)
         try await replica.sync()
         let notes = [first, second].map { WireAddress(.note, $0.noteID.description) }
         let segments = [first, second].flatMap { $0.segmentIDs.map { WireAddress(.segment, $0.description) } }
-        await sim.cloud.advance(days: 31)
-        replica.clock.advance(by: 31 * 86_400)
-        await sim.cloud.purge(notes + segments + [opaque.address], in: destination, keepHistory: false)
-        try await replica.sync()
-        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(await replica.status() == .paused(question))
-        await replica.core.answer(question, .upload)
         await replica.core.stop()
         try replica.store.database.close()
+        await sim.cloud.advance(days: 31)
+        await sim.cloud.purge(notes + segments + [opaque.address], in: destination, keepHistory: false)
 
         let reopened = try sim.replica(0, install: install)
-        reopened.clock.advance(by: Double(31 + additionalDays) * 86_400)
+        reopened.clock.advance(by: 31 * 86_400)
         try await reopened.sync()
-        if additionalDays > 0 {
-            #expect(await reopened.transport.operations() == [.fetch(inventory: true)])
-            #expect(await reopened.status() == .paused(question))
+        #expect(await reopened.transport.operations() == [.fetch(inventory: true)])
+        #expect(try await reopened.notes.stream(after: nil, limit: 10).notes.isEmpty)
+        #expect(try await reopened.store.sync.question() == nil)
+        #expect(try await reopened.store.sync.diagnostics().pending == 0)
+        #expect(
+            try await reopened.store.sync.opaqueRecord(opaque.address.opaqueKey, generation: reopened.fence()) == nil)
+        try await sim.checkInvariants([reopened], excludingPurged: Set(notes + segments))
+    }
+
+    enum LegacyPause: CaseIterable {
+        case matchingFetch, missingFetch, inventory, offline
+    }
+
+    @Test(arguments: LegacyPause.allCases)
+    func legacyLargeDeleteRecoveryConvergesOnFirstReachablePass(scenario: LegacyPause) async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let source = try sim.replica(0)
+        let sink = SyncReportingTests.Sink()
+        let replica = try sim.replica(1, log: KnotLog(.sync, sink: sink))
+        let first = try await source.capture("First purged note")
+        let second = try await source.capture("Second purged note")
+        _ = try await source.capture("Kept note")
+        try await sim.converge([source, replica])
+
+        let purged = [first, second].flatMap { receipt in
+            [WireAddress(.note, receipt.noteID.description)]
+                + receipt.segmentIDs.map { WireAddress(.segment, $0.description) }
+        }
+        let destination = ReplicaSimulation.development
+        await sim.cloud.advance(days: 1)
+        await sim.cloud.purge(purged, in: destination, keepHistory: true)
+        let sync = replica.store.sync
+        let held = try await stageLegacyPause(
+            on: replica, cloud: sim.cloud, inventory: scenario == .inventory, totalNotes: 3)
+
+        await replica.core.stop()
+        try await source.sync()
+        if scenario == .missingFetch {
+            _ = try await replica.notes.write { tx in
+                try tx.db.execute(sql: "UPDATE sync_control SET fetch_id = NULL WHERE singleton = 1")
+                return .commit(())
+            }
+        }
+        let reads = await replica.transport.scopeReads
+        await replica.core.start()
+        guard case .idle = await replica.status() else {
+            Issue.record("Expected an idle startup before recovery")
             return
         }
-        #expect(await reopened.transport.operations() == [.fetch(inventory: false), .send(4), .send(1)])
-        let records = await sim.cloud.records(in: destination)
-        #expect((notes + segments).allSatisfy { records[$0] != nil })
-        #expect(records[opaque.address]?.record.fields == opaque.fields)
-        #expect(try await reopened.store.sync.diagnostics().pending == 0)
+        #expect(await replica.transport.scopeReads == reads)
+        #expect(try await sync.question() == .largeDelete(notes: 2, ofTotal: 3))
+        #expect(try await replica.notes.stream(after: nil, limit: 10).notes.count == 3)
+        if scenario == .offline {
+            await replica.transport.failNextDestination(.syncTransient)
+            await #expect(throws: KnotError.syncTransient) { try await replica.core.syncNow() }
+            #expect(await replica.status() == .waiting(until: nil))
+            #expect(try await sync.question() == .largeDelete(notes: 2, ofTotal: 3))
+        }
+
+        let before = await replica.transport.operations().count
+        try await replica.sync()
+        guard case .idle = await replica.status() else {
+            Issue.record("Expected idle after the first reachable pass")
+            return
+        }
+        #expect(try await sync.question() == nil)
+        #expect(try await sync.diagnostics().pending == 0)
+        let operations = Array(await replica.transport.operations().dropFirst(before))
+        #expect(operations == [.fetch(inventory: scenario == .missingFetch || scenario == .inventory)])
+        #expect(sink.records.allSatisfy { !$0.event.hasPrefix("sync_status state=paused") })
+        let recovery = sink.records.filter { $0.event == "sync_legacy_large_delete_cleared" }
+        #expect(recovery.count == 1)
+        #expect(
+            recovery.first?.fields == [
+                .number("held_deletions", held), .flag("applied", scenario != .missingFetch),
+            ])
+        #expect(recovery.first?.category == .sync && recovery.first?.level == .notice)
+        let visible = try await replica.notes.stream(after: nil, limit: 10).notes.map(\.note.id)
+        #expect(visible == (try await source.notes.stream(after: nil, limit: 10).notes.map(\.note.id)))
+        #expect(visible.count == 1)
+        try await sim.checkInvariants([source, replica], excludingPurged: Set(purged))
+        if scenario == .missingFetch {
+            // Inventory dates its local tombstones at the verified server horizon.
+            // Advance the server clock and verify raw equality after both copies purge.
+            await sim.cloud.advance(days: 31)
+            for device in [source, replica] { device.clock.advance(by: 32 * 86_400) }
+            _ = try await source.capture("A later server modification")
+            try await sim.converge([source, replica])
+            for device in [source, replica] { _ = try await device.notes.purge(before: device.clock.now()) }
+            try await sim.converge([source, replica])
+        }
+        let snapshot = try await replica.snapshot()
+        #expect(snapshot == (try await source.snapshot()))
+        if scenario == .missingFetch {
+            #expect(purged.allSatisfy { snapshot[$0] == nil })
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func accountEventWinsDuringLegacyRecovery(destinationAlreadyChanged: Bool) async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let first = try await replica.capture("One held note")
+        let second = try await replica.capture("Another held note")
+        try await replica.sync()
+
+        let old = ReplicaSimulation.development
+        let new = SyncDestination(account: "synthetic-recovery-account", environment: .development)
+        let purged = [first, second].flatMap { receipt in
+            [WireAddress(.note, receipt.noteID.description)]
+                + receipt.segmentIDs.map { WireAddress(.segment, $0.description) }
+        }
+        await sim.cloud.purge(purged, in: old, keepHistory: true)
+        _ = try await stageLegacyPause(on: replica, cloud: sim.cloud, totalNotes: 2)
+        _ = try await replica.capture("Pending while the question is open")
+        let pendingBefore = try await replica.store.sync.diagnostics().pending
+        #expect(pendingBefore > 0)
+        await replica.core.stop()
+        await replica.core.start()
+        let generation = try await replica.fence()
+        let before = await replica.transport.operations()
+
+        // The callback runs inside the recovery's Stream read, before that read returns.
+        await replica.transport.onNextObservation { () throws(KnotError) in
+            if destinationAlreadyChanged { await replica.transport.changeDestination(new) }
+            try await replica.core.pause(.accountChanged, generation: generation)
+        }
+        try await replica.core.syncNow()
+        #expect(try await replica.store.sync.question() == .accountChanged)
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(try await replica.notes.note(first.noteID)?.note.deletedAt == nil)
+        #expect(try await replica.notes.note(second.noteID)?.note.deletedAt == nil)
+        #expect(try await replica.store.sync.diagnostics().pending == pendingBefore)
+
+        await replica.transport.changeDestination(new)
+        try await replica.core.syncNow()
+        #expect(await replica.transport.operations() == before)
+        #expect(await sim.cloud.records(in: new).isEmpty)
+    }
+
+    private func stageLegacyPause(
+        on replica: Replica, cloud: SimulatedCloud, inventory: Bool = false, totalNotes: Int
+    ) async throws -> Int {
+        let destination = ReplicaSimulation.development
+        let sync = replica.store.sync
+        let generation = try await replica.fence()
+        let identity = try #require(try await sync.zoneIdentity(generation: generation))
+        let scope = StreamScope(destination: destination, identity: identity)
+        let prior = try #require(try await sync.engineState(generation: generation))
+        let batch = try await cloud.fetch(WireFetch(scope: scope, state: prior), replayInventory: false)
+        let fetch = try await sync.beginFetch(fullInventory: inventory, generation: generation)
+        let deletions = batch.deletions.compactMap { deletion in
+            deletion.address.storeKey.map { SyncRemoteDeletion(key: $0, serverDate: deletion.serverDate) }
+        }
+        #expect(deletions.count == 4)
+        _ = try await sync.applyFetchedBatch([], deletions: deletions, fetch: fetch, generation: generation)
+        try await sync.saveEngineState(batch.state, generation: generation)
+        try await sync.setQuestion(.largeDelete(notes: 2, ofTotal: totalNotes), generation: generation)
+        let afterCheckpoint = try await cloud.fetch(
+            WireFetch(scope: scope, state: batch.state), replayInventory: false)
+        #expect(afterCheckpoint.deletions.isEmpty)
+
+        return deletions.count
     }
 
     @Test func operationUnknownItemFetchesFullInventoryBeforeRetrying() async throws {
@@ -563,14 +711,22 @@ import Testing
         #expect(try await replica.store.sync.diagnostics().pending == 2)
     }
 
-    @Test(arguments: [SyncQuestion.accountChanged, .environmentChanged])
-    func accountEventBindsBeforeFirstConsent(question: SyncQuestion) async throws {
+    @Test(arguments: [SyncQuestion.accountChanged, .environmentChanged], [false, true])
+    func accountEventBindsBeforeFirstConsent(question: SyncQuestion, legacyPause: Bool) async throws {
         let sim = try ReplicaSimulation()
         defer { sim.close() }
         let replica = try sim.replica(0)
         try await replica.sync()
         let receipt = try await replica.capture("Pending before a destination change")
-        try await replica.store.sync.setQuestion(.largeDelete(notes: 2, ofTotal: 2), generation: replica.fence())
+        if legacyPause {
+            try await replica.store.sync.setQuestion(.largeDelete(notes: 2, ofTotal: 2), generation: replica.fence())
+            await replica.core.stop()
+            await replica.core.start()
+            guard case .idle = await replica.status() else {
+                Issue.record("Expected an idle startup before recovery")
+                return
+            }
+        }
         let next =
             question == .environmentChanged
             ? ReplicaSimulation.production : SyncDestination(account: "synthetic-new", environment: .development)

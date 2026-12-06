@@ -8,7 +8,7 @@ public struct SyncEngineSubject: Sendable {
     public let engine: any SyncEngine
     /// How many records wait to go up, which a send reports as remaining.
     public let setPending: @Sendable (Int) async -> Void
-    /// The source meets a pause: an account change, a removed zone, a large delete.
+    /// The source meets a pause, such as an account change or a removed zone.
     public let pause: @Sendable (SyncQuestion) async -> Void
     /// The next manual sync meets this condition.
     public let failNextSync: @Sendable (KnotError) async -> Void
@@ -105,11 +105,19 @@ public enum SyncEngineContract {
             await engine.answer(.zoneRemoved(loss), .upload)
         }
 
+        let beforeRetiredQuestion = await first(of: engine)
+        await subject.pause(.largeDelete(notes: 40, ofTotal: 100))
+        #expect(await first(of: engine) == beforeRetiredQuestion)
+        await subject.failNextSync(.syncQuotaExceeded)
+        await refuses(.syncQuotaExceeded, "A retired large-delete event leaves manual sync available.") {
+            try await engine.syncNow()
+        }
+        try await engine.syncNow()
+
         // Every pause holds until it is answered, an account change first of all: a real engine
         // that went on could upload under another iCloud account (finding 14).
         let questions: [SyncQuestion] = [
-            .accountChanged, .signedOut, .largeDelete(notes: 40, ofTotal: 100), .restoredStore, .environmentChanged,
-            .recordTooLarge(count: 2),
+            .accountChanged, .signedOut, .restoredStore, .environmentChanged, .recordTooLarge(count: 2),
         ]
         for asked in questions {
             await subject.pause(asked)
