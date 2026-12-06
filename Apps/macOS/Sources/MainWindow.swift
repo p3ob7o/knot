@@ -14,15 +14,13 @@ struct MainWindow: View {
     @State private var noteActionsPresented = false
     @State private var sharedFile: ShareFile?
     @State private var shareFailed = false
-    @State private var syncStatus: SyncStatus = .off
-    @State private var restoredStream = false
 
     var body: some View {
         @Bindable var shell = shell
         NavigationSplitView {
             StreamView(
                 stream: shell.stream, search: shell.search, showsInlineSearch: false,
-                isRestoring: syncStatus == .fetching && !restoredStream, open: shell.open
+                isRestoring: shell.isRestoringStream, open: shell.open
             )
             #if DEBUG
                 .gateStreamAccessibility(enabled: TwoProcessGate.isEnabled)
@@ -36,7 +34,7 @@ struct MainWindow: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                if case .paused(let pause) = syncStatus {
+                if case .paused(let pause) = shell.syncIndicator.status {
                     syncQuestion(pause)
                 }
                 NoteView(model: shell.detailModel, player: shell.player, shareSegment: shareSegment)
@@ -128,12 +126,6 @@ struct MainWindow: View {
                 shell.enterLaunchLine()
                 await shell.runPreviewScenario()
             #endif
-        }
-        .task {
-            for await status in shell.environment.sync.statusUpdates() {
-                syncStatus = status
-                if !shell.stream.rows.isEmpty { restoredStream = true }
-            }
         }
         #if DEBUG
             .task {

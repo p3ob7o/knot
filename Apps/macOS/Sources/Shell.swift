@@ -38,12 +38,14 @@ final class Shell {
     let cues: MacCues
     var searchRequested = false
     var showsRecentlyDeleted = false
+    private(set) var syncIndicator = FirstSyncIndicator()
     private var cursor: StoreCursor?
     private var checkingCursor = false
     private var launch: Task<Void, Never>?
     private var observers: [Task<Void, Never>] = []
 
     var environment: AppEnvironment { composition.environment }
+    var isRestoringStream: Bool { syncIndicator.isVisible(hasRows: !stream.rows.isEmpty) }
     var detailModel: NoteViewModel { openNote ?? capture }
     var isTestLaunch: Bool {
         #if DEBUG
@@ -115,7 +117,15 @@ final class Shell {
 
     func start() {
         guard launch == nil else { return }
+        // Subscribe before launch can publish the stored success date and then start a fetch.
+        let syncStatuses = environment.sync.statusUpdates()
         observers = [
+            Task { [weak self] in
+                for await status in syncStatuses {
+                    guard let self else { return }
+                    self.syncIndicator.update(status)
+                }
+            },
             Task { [recording] in await recording.observeStates() },
             Task { [recording] in await recording.observeOutcome() },
             Task { [panel] in await panel.model.observeRecordings(announceStart: false) },
