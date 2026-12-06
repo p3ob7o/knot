@@ -248,6 +248,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-15 | 2 | The hooks for background execution on iOS | SP-1 |
 | WP-16 | 1 | CloudKit-free merge core and wire record mapping. Conflict, placement, tombstone, ownership, account, and zone rules. Two- and three-replica simulation with all invariants and named cases. `SyncEngine` contract suite on the core. | WP-10 PR 2 |
 | WP-16 | 2 | Live `SyncEngine` through the two-layer CKSyncEngine adapter. Batch budgets, fetch scope excluding `Attachments`, persisted pauses, and generation fencing. Syncing `AssetFetcher` for on-demand metadata and file downloads, wiring in `KnotSyncLive`, and the remaining adapter and failure-path tests. | WP-16 PR 1 |
+| WP-16 | 16a | Sync says what state it is in: log lines of category `sync` for every status, wake, failed run and completed fetch or send, and a sync section in the diagnostics file, as words, counts and codes only | WP-16 PR 2; the owner's report of 2026-12-06 |
 | WP-17 | 1 | The outbox, and the coordinator that records, converts and sends | WP-02 PR 3 |
 | WP-17 | 17a | The Watch's own entry point, over a stand-in for an iPhone that is never in reach, and the endings a recording comes to by itself. Pull request 71, merged. | WP-17 PR 1 |
 | WP-17 | 2 | The transport | SP-2; WP-02 PR 3 |
