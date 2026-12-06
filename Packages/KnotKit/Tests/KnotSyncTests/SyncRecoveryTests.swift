@@ -393,6 +393,8 @@ import Testing
         await sim.cloud.purge(purged, in: old, keepHistory: true)
         _ = try await stageLegacyPause(on: replica, cloud: sim.cloud, totalNotes: 2)
         _ = try await replica.capture("Pending while the question is open")
+        let pendingBefore = try await replica.store.sync.diagnostics().pending
+        #expect(pendingBefore > 0)
         await replica.core.stop()
         await replica.core.start()
         let generation = try await replica.fence()
@@ -408,7 +410,7 @@ import Testing
         #expect(await replica.status() == .paused(.accountChanged))
         #expect(try await replica.notes.note(first.noteID)?.note.deletedAt == nil)
         #expect(try await replica.notes.note(second.noteID)?.note.deletedAt == nil)
-        #expect(try await replica.store.sync.diagnostics().pending == 2)
+        #expect(try await replica.store.sync.diagnostics().pending == pendingBefore)
 
         await replica.transport.changeDestination(new)
         try await replica.core.syncNow()
