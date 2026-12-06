@@ -356,9 +356,8 @@ extension SyncStoreTests {
                     serverDate: replica.captures.at(9)))
         }
         _ = try await replica.sync.applyFetchedBatch(deletions, fetch: fetch, generation: replica.generation)
-        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await replica.sync.setQuestion(question, generation: replica.generation)
         #expect(
             try await replica.db.pool.read { db in
                 try Int.fetchOne(

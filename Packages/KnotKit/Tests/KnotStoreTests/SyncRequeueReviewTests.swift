@@ -19,9 +19,8 @@ extension SyncStoreTests {
         let first = try makeReviewPair(in: replica)
         let second = try makeReviewPair(in: replica)
         try await fetchKnownRecords(first + second, sync: sync, generation: generation)
-        try await fetchReviewDeletes([first[0], second[0]], in: replica, minute: 5)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await sync.question() == question)
+        try await fetchReviewDeletes([first[0], second[0]], in: replica, minute: 5, legacyPause: question)
         try await sync.answer(question, .upload, generation: generation)
 
         replica.captures.clock.advance(by: 30 * 86_400)
@@ -43,8 +42,7 @@ extension SyncStoreTests {
             deletions.append(SyncRemoteDeletion(key: first[0].value.key, serverDate: replica.captures.at(5)))
         }
         _ = try await sync.applyFetchedBatch(records, deletions: deletions, fetch: fetch, generation: generation)
-        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
-        #expect(try await sync.question() == question)
+        try await stageLegacyLargeDelete(question, fetch: fetch, using: sync, generation: generation)
         try await sync.answer(question, .upload, generation: generation)
 
         let pending = try await reviewPending(in: replica, generation: generation)
@@ -64,16 +62,15 @@ extension SyncStoreTests {
         let first = try makeReviewPair(in: replica)
         let second = try makeReviewPair(in: replica)
         try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
-        try await fetchReviewDeletes([first[0], second[0]], in: replica, minute: 5)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await fetchReviewDeletes([first[0], second[0]], in: replica, minute: 5, legacyPause: question)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         replica.captures.clock.advance(by: 30 * 86_400)
         let older = try [first[0], second[0]].map { try reviewSoftDelete($0, in: replica, minute: 3) }
         try await fetchKnownRecords(
-            older + [first[1], second[1]], inventory: true, sync: replica.sync, generation: replica.generation)
-        #expect(try await replica.sync.question() == question)
+            older + [first[1], second[1]], inventory: true, legacyPause: question, sync: replica.sync,
+            generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         try await fetchReviewDeletes([first[0]], in: replica, minute: 5)
@@ -92,9 +89,9 @@ extension SyncStoreTests {
         let first = try makeReviewPair(in: replica)
         let second = try makeReviewPair(in: replica)
         try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
-        try await fetchKnownRecords([], inventory: true, sync: replica.sync, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await fetchKnownRecords(
+            [], inventory: true, legacyPause: question, sync: replica.sync, generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         let original = first[0]
@@ -128,9 +125,8 @@ extension SyncStoreTests {
         }
         _ = try await replica.sync.applyFetchedBatch(
             [], deletions: deletions, fetch: fetch, generation: replica.generation)
-        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await stageLegacyLargeDelete(question, fetch: fetch, using: replica.sync, generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         let pending = try await reviewPending(in: replica, generation: replica.generation)
@@ -149,9 +145,8 @@ extension SyncStoreTests {
         let first = try makeReviewPair(in: replica)
         let second = try makeReviewPair(in: replica)
         try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
-        try await fetchReviewDeletes(first + second, in: replica, minute: 5)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await fetchReviewDeletes(first + second, in: replica, minute: 5, legacyPause: question)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         for minute in [4.0, 5.0] {
@@ -184,9 +179,8 @@ extension SyncStoreTests {
         let second = try makeReviewPair(in: replica)
         try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
         let held = try [first[0], second[0]].map { try reviewSoftDelete($0, in: replica, minute: 5) }
-        try await fetchKnownRecords(held, sync: replica.sync, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await fetchKnownRecords(held, legacyPause: question, sync: replica.sync, generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         let newer = try reviewSoftDelete(first[0], in: replica, minute: 6)
@@ -223,17 +217,17 @@ extension SyncStoreTests {
         let first = try makeReviewPair(in: replica)
         let second = try makeReviewPair(in: replica)
         try await fetchKnownRecords(first + second, sync: replica.sync, generation: replica.generation)
+        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
         let inventoryRecords: [SyncFetchedRecord]
         if softDeletion {
             let deleted = try [first[0], second[0]].map { try reviewSoftDelete($0, in: replica, minute: 5) }
-            try await fetchKnownRecords(deleted, sync: replica.sync, generation: replica.generation)
+            try await fetchKnownRecords(
+                deleted, legacyPause: question, sync: replica.sync, generation: replica.generation)
             inventoryRecords = deleted + [first[1], second[1]]
         } else {
             inventoryRecords = []
-            try await fetchReviewDeletes(first + second, in: replica, minute: 5)
+            try await fetchReviewDeletes(first + second, in: replica, minute: 5, legacyPause: question)
         }
-        let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
 
         replica.captures.clock.advance(by: 30 * 86_400 - 1)
@@ -250,8 +244,8 @@ extension SyncStoreTests {
         replica.captures.clock.advance(by: 1)
         try await fetchKnownRecords(
             inventoryRecords, inventory: true, sync: replica.sync, generation: replica.generation)
-        #expect(try await replica.sync.question() == question)
-        #expect(try await replica.notes.stream(after: nil, limit: 10).notes.count == 2)
+        #expect(try await replica.sync.question() == nil)
+        #expect(try await replica.notes.stream(after: nil, limit: 10).notes.isEmpty)
         expectConsistent(replica.db)
     }
 
@@ -272,9 +266,8 @@ extension SyncStoreTests {
             return SyncFetchedRecord(
                 value: .note(note), systemFields: Data([2]), opaqueFields: fields, serverDate: replica.captures.at(5))
         }
-        try await fetchKnownRecords(soft, sync: replica.sync, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await fetchKnownRecords(soft, legacyPause: question, sync: replica.sync, generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
         try await fetchKnownRecords([soft[0]], inventory: true, sync: replica.sync, generation: replica.generation)
 
@@ -306,9 +299,8 @@ extension SyncStoreTests {
         try await fetchKnownRecords(
             pairs.flatMap { $0 }, sync: replica.sync, generation: replica.generation)
         try await fetchReviewDeletes(pairs[0], in: replica, minute: 1)
-        try await fetchReviewDeletes(pairs.flatMap { $0 }, in: replica, minute: 2)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await fetchReviewDeletes(pairs.flatMap { $0 }, in: replica, minute: 2, legacyPause: question)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
         let send = try await replica.sync.beginSend(generation: replica.generation)
         let pending = try await replica.pending(send)
@@ -611,13 +603,20 @@ extension SyncStoreTests {
         )
     }
 
-    private func fetchReviewDeletes(_ records: [SyncFetchedRecord], in replica: Replica, minute: Double) async throws {
+    private func fetchReviewDeletes(
+        _ records: [SyncFetchedRecord], in replica: Replica, minute: Double, legacyPause: SyncQuestion? = nil
+    ) async throws {
         let fetch = try await replica.sync.beginFetch(fullInventory: false, generation: replica.generation)
         _ = try await replica.sync.applyFetchedBatch(
             [],
             deletions: records.map { SyncRemoteDeletion(key: $0.value.key, serverDate: replica.captures.at(minute)) },
             fetch: fetch, generation: replica.generation)
-        _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        if let legacyPause {
+            try await stageLegacyLargeDelete(
+                legacyPause, fetch: fetch, using: replica.sync, generation: replica.generation)
+        } else {
+            _ = try await replica.sync.settleFetch(fetch, everyZoneSucceeded: true, generation: replica.generation)
+        }
     }
 
     private func enterReviewAccount(in replica: Replica) async throws -> SyncGeneration {
