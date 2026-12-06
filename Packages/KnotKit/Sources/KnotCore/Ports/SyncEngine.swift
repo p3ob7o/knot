@@ -23,8 +23,8 @@ public enum SyncQuestion: Hashable, Sendable {
     /// The notes were removed from iCloud. After `purged` or `encryptedDataReset` the user asked
     /// iCloud to forget, so the prompt's default keeps sync paused.
     case zoneRemoved(ZoneLoss)
-    /// Sync no longer raises this question. It clears the pause from an earlier build at the next start,
-    /// as soon as it can reach iCloud.
+    /// Sync no longer raises this question. The first sync pass that reaches iCloud clears the pause
+    /// from an earlier build.
     case largeDelete(notes: Int, ofTotal: Int)
     /// A restored store waits for consent before it uploads.
     case restoredStore

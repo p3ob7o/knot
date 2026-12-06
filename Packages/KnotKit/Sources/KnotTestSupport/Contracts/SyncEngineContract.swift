@@ -105,6 +105,15 @@ public enum SyncEngineContract {
             await engine.answer(.zoneRemoved(loss), .upload)
         }
 
+        let beforeRetiredQuestion = await first(of: engine)
+        await subject.pause(.largeDelete(notes: 40, ofTotal: 100))
+        #expect(await first(of: engine) == beforeRetiredQuestion)
+        await subject.failNextSync(.syncQuotaExceeded)
+        await refuses(.syncQuotaExceeded, "A retired large-delete event leaves manual sync available.") {
+            try await engine.syncNow()
+        }
+        try await engine.syncNow()
+
         // Every pause holds until it is answered, an account change first of all: a real engine
         // that went on could upload under another iCloud account (finding 14).
         let questions: [SyncQuestion] = [

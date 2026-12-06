@@ -309,22 +309,8 @@ import Testing
         await sim.cloud.advance(days: 1)
         await sim.cloud.purge(purged, in: destination, keepHistory: true)
         let sync = replica.store.sync
-        let generation = try await replica.fence()
-        let identity = try #require(try await sync.zoneIdentity(generation: generation))
-        let scope = StreamScope(destination: destination, identity: identity)
-        let prior = try #require(try await sync.engineState(generation: generation))
-        let batch = try await sim.cloud.fetch(WireFetch(scope: scope, state: prior), replayInventory: false)
-        let fetch = try await sync.beginFetch(fullInventory: scenario == .inventory, generation: generation)
-        let deletions = batch.deletions.compactMap { deletion in
-            deletion.address.storeKey.map { SyncRemoteDeletion(key: $0, serverDate: deletion.serverDate) }
-        }
-        #expect(deletions.count == 4)
-        _ = try await sync.applyFetchedBatch([], deletions: deletions, fetch: fetch, generation: generation)
-        try await sync.saveEngineState(batch.state, generation: generation)
-        try await sync.setQuestion(.largeDelete(notes: 2, ofTotal: 3), generation: generation)
-        let afterCheckpoint = try await sim.cloud.fetch(
-            WireFetch(scope: scope, state: batch.state), replayInventory: false)
-        #expect(afterCheckpoint.deletions.isEmpty)
+        let held = try await stageLegacyPause(
+            on: replica, cloud: sim.cloud, inventory: scenario == .inventory, totalNotes: 3)
 
         await replica.core.stop()
         try await source.sync()
@@ -334,26 +320,22 @@ import Testing
                 return .commit(())
             }
         }
+        let reads = await replica.transport.scopeReads
+        await replica.core.start()
+        guard case .idle = await replica.status() else {
+            Issue.record("Expected an idle startup before recovery")
+            return
+        }
+        #expect(await replica.transport.scopeReads == reads)
+        #expect(try await sync.question() == .largeDelete(notes: 2, ofTotal: 3))
+        #expect(try await replica.notes.stream(after: nil, limit: 10).notes.count == 3)
         if scenario == .offline {
             await replica.transport.failNextDestination(.syncTransient)
-            await replica.core.start()
-            #expect(try await sync.question() == .largeDelete(notes: 2, ofTotal: 3))
-            #expect(try await replica.notes.stream(after: nil, limit: 10).notes.count == 3)
-            await replica.transport.failNextDestination(.syncTransient)
             await #expect(throws: KnotError.syncTransient) { try await replica.core.syncNow() }
-            guard case .waiting = await replica.status() else {
-                Issue.record("Expected the normal offline status")
-                return
-            }
+            #expect(await replica.status() == .waiting(until: nil))
+            #expect(try await sync.question() == .largeDelete(notes: 2, ofTotal: 3))
         }
 
-        if scenario != .offline {
-            await replica.core.start()
-            #expect(try await sync.question() == nil)
-            if scenario != .missingFetch {
-                #expect(try await replica.notes.stream(after: nil, limit: 10).notes.count == 1)
-            }
-        }
         let before = await replica.transport.operations().count
         try await replica.sync()
         guard case .idle = await replica.status() else {
@@ -369,7 +351,7 @@ import Testing
         #expect(recovery.count == 1)
         #expect(
             recovery.first?.fields == [
-                .number("held_deletions", deletions.count), .flag("applied", scenario != .missingFetch),
+                .number("held_deletions", held), .flag("applied", scenario != .missingFetch),
             ])
         #expect(recovery.first?.category == .sync && recovery.first?.level == .notice)
         let visible = try await replica.notes.stream(after: nil, limit: 10).notes.map(\.note.id)
@@ -391,6 +373,72 @@ import Testing
         if scenario == .missingFetch {
             #expect(purged.allSatisfy { snapshot[$0] == nil })
         }
+    }
+
+    @Test(arguments: [false, true])
+    func accountEventWinsDuringLegacyRecovery(destinationAlreadyChanged: Bool) async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let first = try await replica.capture("One held note")
+        let second = try await replica.capture("Another held note")
+        try await replica.sync()
+
+        let old = ReplicaSimulation.development
+        let new = SyncDestination(account: "synthetic-recovery-account", environment: .development)
+        let purged = [first, second].flatMap { receipt in
+            [WireAddress(.note, receipt.noteID.description)]
+                + receipt.segmentIDs.map { WireAddress(.segment, $0.description) }
+        }
+        await sim.cloud.purge(purged, in: old, keepHistory: true)
+        _ = try await stageLegacyPause(on: replica, cloud: sim.cloud, totalNotes: 2)
+        _ = try await replica.capture("Pending while the question is open")
+        await replica.core.stop()
+        await replica.core.start()
+        let generation = try await replica.fence()
+        let before = await replica.transport.operations()
+
+        // The callback runs inside the recovery's Stream read, before that read returns.
+        await replica.transport.onNextObservation { () throws(KnotError) in
+            if destinationAlreadyChanged { await replica.transport.changeDestination(new) }
+            try await replica.core.pause(.accountChanged, generation: generation)
+        }
+        try await replica.core.syncNow()
+        #expect(try await replica.store.sync.question() == .accountChanged)
+        #expect(await replica.status() == .paused(.accountChanged))
+        #expect(try await replica.notes.note(first.noteID)?.note.deletedAt == nil)
+        #expect(try await replica.notes.note(second.noteID)?.note.deletedAt == nil)
+        #expect(try await replica.store.sync.diagnostics().pending == 2)
+
+        await replica.transport.changeDestination(new)
+        try await replica.core.syncNow()
+        #expect(await replica.transport.operations() == before)
+        #expect(await sim.cloud.records(in: new).isEmpty)
+    }
+
+    private func stageLegacyPause(
+        on replica: Replica, cloud: SimulatedCloud, inventory: Bool = false, totalNotes: Int
+    ) async throws -> Int {
+        let destination = ReplicaSimulation.development
+        let sync = replica.store.sync
+        let generation = try await replica.fence()
+        let identity = try #require(try await sync.zoneIdentity(generation: generation))
+        let scope = StreamScope(destination: destination, identity: identity)
+        let prior = try #require(try await sync.engineState(generation: generation))
+        let batch = try await cloud.fetch(WireFetch(scope: scope, state: prior), replayInventory: false)
+        let fetch = try await sync.beginFetch(fullInventory: inventory, generation: generation)
+        let deletions = batch.deletions.compactMap { deletion in
+            deletion.address.storeKey.map { SyncRemoteDeletion(key: $0, serverDate: deletion.serverDate) }
+        }
+        #expect(deletions.count == 4)
+        _ = try await sync.applyFetchedBatch([], deletions: deletions, fetch: fetch, generation: generation)
+        try await sync.saveEngineState(batch.state, generation: generation)
+        try await sync.setQuestion(.largeDelete(notes: 2, ofTotal: totalNotes), generation: generation)
+        let afterCheckpoint = try await cloud.fetch(
+            WireFetch(scope: scope, state: batch.state), replayInventory: false)
+        #expect(afterCheckpoint.deletions.isEmpty)
+
+        return deletions.count
     }
 
     @Test func operationUnknownItemFetchesFullInventoryBeforeRetrying() async throws {
@@ -671,9 +719,11 @@ import Testing
         if legacyPause {
             try await replica.store.sync.setQuestion(.largeDelete(notes: 2, ofTotal: 2), generation: replica.fence())
             await replica.core.stop()
-            await replica.transport.failNextDestination(.syncTransient)
             await replica.core.start()
-            #expect(await replica.status() == .waiting(until: nil))
+            guard case .idle = await replica.status() else {
+                Issue.record("Expected an idle startup before recovery")
+                return
+            }
         }
         let next =
             question == .environmentChanged

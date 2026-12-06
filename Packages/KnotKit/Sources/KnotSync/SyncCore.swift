@@ -73,24 +73,11 @@ actor SyncCore: SyncEngine {
         do throws(KnotError) {
             if let previous = unendedGeneration, let failure = await invalidate(previous) { throw failure }
             let fence = try await advanceFence(for: id, change: beginRun)
-            let question = try await repository.question()
-            if question == .restoredStore, let destination = try await transport.destination() {
+            if try await repository.question() == .restoredStore, let destination = try await transport.destination() {
                 try checkOwnership(id, fence)
                 _ = try await bindAccount(destination, for: id, generation: fence)
             }
-            var unavailable: KnotError?
-            if case .largeDelete = question {
-                try await publishIdleOrPause(for: id)
-                try checkOwnership(id, fence)
-                do throws(KnotError) {
-                    let destination = try await transport.destination()
-                    try await recoverLargeDelete(at: destination, for: id, generation: fence)
-                } catch  where error.code == KnotError.syncTransient.code {
-                    // A normal sync pass will retry once the account and zone are reachable.
-                    unavailable = error
-                }
-            }
-            try await publishIdleOrPause(for: id, failure: unavailable)
+            try await publishIdleOrPause(for: id)
             if run == id { ready = true }
         } catch {
             guard run == id else { return }
@@ -343,7 +330,7 @@ actor SyncCore: SyncEngine {
         if let destination, case .present(let identity) = try await transport.observeStream(in: destination) {
             scope = StreamScope(destination: destination, identity: identity)
         }
-        try checkOwnership(id, generation)
+        try check(id, generation)
         try await clearLargeDelete(in: scope, generation: generation)
     }
 
