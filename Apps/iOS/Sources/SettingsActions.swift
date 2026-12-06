@@ -189,7 +189,10 @@ struct AboutScreen: View {
         List {
             LabeledContent(
                 "Version",
-                value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+                value: versionRowValue(
+                    version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                    build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+                )
             )
             .font(theme.type[.body])
             Text("GNU General Public License v3 or later")
