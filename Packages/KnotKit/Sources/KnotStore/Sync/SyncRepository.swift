@@ -241,6 +241,11 @@ public struct SyncRepository: Sendable {
         }
     }
 
+    /// A signed-out store can still retain the previous binding.
+    public func hasBoundAccount() async throws(KnotError) -> Bool {
+        try await read { $0.partition != nil }
+    }
+
     public func diagnostics() async throws(KnotError) -> SyncDiagnostics {
         try await read { control in
             let db = control.db

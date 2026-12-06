@@ -18,7 +18,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     private let settings: any SettingsStore
     private let notes: any NoteStore
     private let clock: any WallClock
-    private let updates = SyncStatusUpdates()
+    private let updates: SyncStatusUpdates
     private var run: Run?
     private var stopping: (id: UUID, task: Task<Void, Never>)?
     private var settingsWatch: Task<Void, Never>?
@@ -44,15 +44,15 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     /// internal delegate-callback TaskLocal is never inherited by work that awaits
     /// CKSyncEngine (fetchChanges, sendChanges, cancelOperations).
     struct DetachedCallbacks: Sendable {
-        let wake: @Sendable () -> Void
+        let wake: @Sendable (SyncWakeCause) -> Void
         let accountChanged: @Sendable (UUID, SyncQuestion) -> Void
 
         static func make(
-            wake: @escaping @Sendable () async -> Void,
+            wake: @escaping @Sendable (SyncWakeCause) async -> Void,
             accountChanged: @escaping @Sendable (UUID, SyncQuestion) async -> Void
         ) -> Self {
             Self(
-                wake: { _ = LiveSyncEngine.detach(wake) },
+                wake: { cause in _ = LiveSyncEngine.detach { await wake(cause) } },
                 accountChanged: { epoch, question in
                     _ = LiveSyncEngine.detach { await accountChanged(epoch, question) }
                 })
@@ -72,7 +72,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     init(
         signed: SignedCloudConfiguration, store: @escaping @Sendable () throws(KnotError) -> SyncRepository,
         local: any AssetFetcher, files: any AssetStore, settings: any SettingsStore, notes: any NoteStore,
-        clock: any WallClock
+        clock: any WallClock, log: KnotLog = KnotLog(.sync)
     ) {
         self.signed = signed
         self.store = store
@@ -81,6 +81,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         self.settings = settings
         self.notes = notes
         self.clock = clock
+        self.updates = SyncStatusUpdates(log: log)
     }
 
     deinit {
@@ -93,6 +94,8 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
 
     nonisolated func statusUpdates() -> AsyncStream<SyncStatus> { updates.subscribe() }
 
+    nonisolated var diagnosticsSnapshot: (SyncStatus, SyncDiagnosticsReport.Failure?) { updates.snapshot }
+
     func monitor() {
         guard !closed, settingsWatch == nil else { return }
         let settingsChanges = settings.changes()
@@ -103,11 +106,11 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             }
         }
         changeWatch = Task { [weak self] in
-            for await _ in storeChanges { await self?.wake() }
+            for await cursor in storeChanges { await self?.wake(.storeChange(counter: cursor.counter)) }
         }
         accountWatch = Task { [weak self] in
             for await _ in NotificationCenter.default.notifications(named: .CKAccountChanged) {
-                await self?.wake()
+                await self?.wake(.accountNotification)
             }
         }
     }
@@ -126,7 +129,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             lastSwitch = enabled
             if enabled == false { await stopRun() } else { await start() }
         } else if enabled != false, let previous, Self.syncedSettingsChanged(previous, value) {
-            wake()
+            wake(.settingsChange)
         }
     }
 
@@ -137,11 +140,12 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         do throws(KnotError) {
             repository = try store()
         } catch {
+            updates.recordFailure(error, at: clock.now())
             updates.publish(.failed(error.code))
             return
         }
         let callbacks = DetachedCallbacks.make(
-            wake: { [weak self] in await self?.wake() },
+            wake: { [weak self] cause in await self?.wake(cause) },
             accountChanged: { [weak self] epoch, question in await self?.accountChanged(epoch, question) })
         let transport = CloudTransport(
             container: CKContainer(identifier: signed.identifier), environment: signed.environment,
@@ -159,7 +163,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         let next = Run(core: core, transport: transport, repository: repository)
         run = next
         await core.start()
-        if run?.id == next.id { wake() }
+        if run?.id == next.id { wake(.runStart) }
     }
 
     func stop() async { await stopRun() }
@@ -200,7 +204,18 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     }
 
     func syncNow() async throws(KnotError) {
+        do throws(KnotError) {
+            try await syncOnce()
+        } catch {
+            updates.recordFailure(error, at: clock.now())
+            throw error
+        }
+    }
+
+    private func syncOnce() async throws(KnotError) {
         guard let run else { return }
+        updates.beginPass()
+        defer { updates.endPass() }
         await run.transport.refreshPending()
         do throws(KnotError) {
             try await run.core.syncNow()
@@ -215,10 +230,11 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     func answer(_ question: SyncQuestion, _ answer: SyncAnswer) async {
         guard let run else { return }
         await run.core.answer(question, answer)
-        if self.run?.id == run.id, answer == .upload { wake() }
+        if self.run?.id == run.id, answer == .upload { wake(.questionAnswer) }
     }
 
-    func wake() {
+    func wake(_ cause: SyncWakeCause) {
+        updates.recordWake(cause)
         guard let run else { return }
         requested = true
         let id = run.id
@@ -229,26 +245,34 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         while requested, run?.id == id, !Task.isCancelled {
             requested = false
             do {
-                try await syncNow()
+                try await syncOnce()
                 guard run?.id == id else { return }
                 retry?.cancel()
                 retry = nil
                 retryDelay = 2
-            } catch  where error.code == KnotError.syncTransient.code {
-                scheduleRetry(run: id, retryAt: error.context.retryAt)
-            } catch  where error.code == KnotError.syncServerRecordChanged.code {
-                scheduleRetry(run: id, retryAt: nil)
             } catch {
+                let delay: TimeInterval?
+                switch error.code {
+                case KnotError.syncTransient.code:
+                    delay = scheduleRetry(run: id, retryAt: error.context.retryAt)
+                case KnotError.syncServerRecordChanged.code:
+                    delay = scheduleRetry(run: id, retryAt: nil)
+                default:
+                    delay = nil
+                    if run?.id == id {
+                        retry?.cancel()
+                        retry = nil
+                    }
+                }
+                updates.recordFailure(error, at: clock.now(), retryDelay: delay)
                 guard run?.id == id else { return }
-                retry?.cancel()
-                retry = nil
             }
         }
         if run?.id == id { work = nil }
     }
 
-    private func scheduleRetry(run id: UUID, retryAt: Date?) {
-        guard run?.id == id else { return }
+    private func scheduleRetry(run id: UUID, retryAt: Date?) -> TimeInterval? {
+        guard run?.id == id else { return nil }
         retry?.cancel()
         let delay = max(retryDelay, retryAt?.timeIntervalSince(clock.now()) ?? 0)
         retryDelay = min(retryDelay * 2, 60)
@@ -260,10 +284,11 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
                 // A stop or a later retry superseded this request.
             }
         }
+        return delay
     }
 
     private func retryWork(run id: UUID) {
-        if run?.id == id { wake() }
+        if run?.id == id { wake(.retryTimer) }
     }
 
     private func accountChanged(_ epoch: UUID, _ question: SyncQuestion) async {
@@ -273,7 +298,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         try? await run.core.pause(question, generation: generation)
         let active = self.run?.id == run.id ? Array(transfers.values) : []
         await Transfer.cancelAndJoin(active) { await run.transport.discardAccount(epoch) }
-        if self.run?.id == run.id { wake() }
+        if self.run?.id == run.id { wake(.accountPause) }
     }
 
     func metadata(_ id: AssetID) async throws(KnotError) -> Asset? {

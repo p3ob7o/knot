@@ -211,6 +211,7 @@ actor SimulatedTransport: SyncTransport {
     private var interruptRecovery = false
     private var interruptInventory = false
     private var replay = false
+    private var sendInventoryRemovals = false
     private var replayed: [WireSave] = []
     private var ordered: [WireSave] = []
 
@@ -241,6 +242,10 @@ actor SimulatedTransport: SyncTransport {
     func onNextDestination(_ hook: @escaping @Sendable () async -> Void) { destinationHook = hook }
     func failNextDestination(_ error: KnotError) { destinationFailure = error }
     func replayNextFetch() { replay = true }
+    func deliverNextFetchDeletionsAsInventoryRemovals() {
+        replay = true
+        sendInventoryRemovals = true
+    }
     func replay(_ record: WireSave) { replayed.append(record) }
     func deliverNextFetch(inOrder records: [WireSave]) { ordered = records }
     func operations() -> [Operation] { log }
@@ -297,9 +302,15 @@ actor SimulatedTransport: SyncTransport {
                 try await hook()
             }
         }
-        for deletion in delivery.deletions {
-            try await receive(.batch(records: [], deletions: [deletion]))
-            deletionsDelivered += 1
+        if sendInventoryRemovals {
+            sendInventoryRemovals = false
+            try await receive(.inventoryRemovals(delivery.deletions.map(\.address)))
+            deletionsDelivered += delivery.deletions.count
+        } else {
+            for deletion in delivery.deletions {
+                try await receive(.batch(records: [], deletions: [deletion]))
+                deletionsDelivered += 1
+            }
         }
         try check(request.scope.destination)
         try await receive(.state(delivery.state))

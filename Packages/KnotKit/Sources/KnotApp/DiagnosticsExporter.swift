@@ -1,13 +1,14 @@
 import Foundation
 import KnotCore
 import KnotStore
+import KnotSync
 
 /// The diagnostics file that a test build exports from About (docs/architecture.md §19;
 /// docs/product-spec.md §11), and that the owner brings to the keep-gate sitting.
 ///
 /// It holds capture rows without their content hash, job rows, the week's daily counters,
-/// the store's consistency problems, the signpost timings, the launch report, the build and the
-/// OS. It holds no note text, no title, no content hash and no name derived from content: every
+/// the store's consistency problems, the signpost timings, the launch report, the build, the OS
+/// and the sync section. It holds no note text, no title, no content hash and no name derived from content: every
 /// field is an ID, a date, a count, a duration or a word from a closed set. A value that came
 /// from outside, such as an error code a newer Knot wrote, is written only when it is one of
 /// this build's codes. WP-30 and WP-33 put its entry in About.
@@ -26,6 +27,7 @@ public struct DiagnosticsFile: Hashable, Sendable, Codable {
     public var weekCounts: [String: [String: Int]]
     /// The signpost timings, by moment.
     public var timings: [String: TimingSummary]
+    public var sync: SyncDiagnosticsReport?
 
     public struct OSInfo: Hashable, Sendable, Codable {
         public var platform: String
@@ -83,6 +85,12 @@ public struct DiagnosticsExporter: Sendable {
     public static let captureLimit = 5000
 
     let composition: LiveComposition
+    private let sync: any SyncEngine
+
+    init(composition: LiveComposition, sync: (any SyncEngine)? = nil) {
+        self.composition = composition
+        self.sync = sync ?? composition.environment.sync
+    }
 
     /// The file, as JSON with sorted keys and dates in ISO 8601.
     public func exportData() async -> Data {
@@ -115,8 +123,10 @@ public struct DiagnosticsExporter: Sendable {
             ports = try composition.gate.ports()
         } catch {
             file.store.problem = Self.listed(error.code) == nil ? nil : error.code
+            file.sync = await syncReport(repository: nil)
             return file
         }
+        file.sync = await syncReport(repository: ports.opened.sync)
         file.store.open = true
         file.store.schemaVersion = StoreSchema.currentVersion
         let database = ports.opened.database
@@ -125,6 +135,12 @@ public struct DiagnosticsExporter: Sendable {
         file.captures = await Self.captureRows(ports.notes).map(Self.row)
         file.jobs = ((try? await ports.notes.jobs(for: nil)) ?? []).map(Self.row)
         return file
+    }
+
+    private func syncReport(repository: SyncRepository?) async -> SyncDiagnosticsReport {
+        await KnotSyncLive.diagnostics(
+            sync, gateOpen: composition.environment.gates.isOpen(.sync),
+            settings: composition.environment.settings, repository: repository)
     }
 
     // MARK: Rows

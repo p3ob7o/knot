@@ -28,7 +28,7 @@ actor EngineCoordinator {
     let epoch: UUID
     private let expectedAccount: String
     private let pendingCount: @Sendable () async throws(KnotError) -> Int
-    private let wake: @Sendable () -> Void
+    private let wake: @Sendable (SyncWakeCause) -> Void
     private let accountChanged: @Sendable (UUID, SyncQuestion) -> Void
     private var valid = true
     private var fetch: Fetch?
@@ -42,7 +42,8 @@ actor EngineCoordinator {
 
     init(
         epoch: UUID, expectedAccount: String, pendingCount: @escaping @Sendable () async throws(KnotError) -> Int,
-        wake: @escaping @Sendable () -> Void, accountChanged: @escaping @Sendable (UUID, SyncQuestion) -> Void
+        wake: @escaping @Sendable (SyncWakeCause) -> Void,
+        accountChanged: @escaping @Sendable (UUID, SyncQuestion) -> Void
     ) {
         self.epoch = epoch
         self.expectedAccount = expectedAccount
@@ -73,7 +74,7 @@ actor EngineCoordinator {
         // A fresh engine may replay a historical loss. The next sentinel read
         // decides whether this applies to the current Stream.
         zoneLoss = loss
-        if scheduledFetch { wake() }
+        if scheduledFetch { wake(.scheduledZoneLoss) }
     }
 
     func reportedLoss() -> ZoneLoss? { zoneLoss }
@@ -108,7 +109,7 @@ actor EngineCoordinator {
         guard let fetch, !fetch.finished else {
             if !deletions.isEmpty || records.contains(where: { $0.record.recordID.zoneID == WireZone.stream.cloudID }) {
                 replayRequired = true
-                wake()
+                wake(.recordsWithoutReceiver)
             }
             return
         }
@@ -155,7 +156,7 @@ actor EngineCoordinator {
         guard valid else { return }
         scheduledFetch = false
         if fetch != nil { fetch?.finished = true }
-        if scheduled && (replayRequired || streamHasChanges) { wake() }
+        if scheduled && (replayRequired || streamHasChanges) { wake(.scheduledFetchReplay) }
     }
 
     func endFetch(operationError: KnotError?) throws(KnotError) {
