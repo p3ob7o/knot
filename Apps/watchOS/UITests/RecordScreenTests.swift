@@ -43,7 +43,7 @@ final class RecordScreenTests: XCTestCase {
         let timeout: TimeInterval = 600
         let window = app.windows.firstMatch
         let record = app.buttons["knot.record"]
-        XCTAssertTrue(waitForLabel(record, "Start recording", timeout: timeout))
+        XCTAssertTrue(waitForLabel(record, "Record", timeout: timeout))
         XCTAssertTrue(window.exists)
         attachScreen(app, named: "Watch idle")
         assertCentered(record, in: window, phase: "idle")
@@ -87,7 +87,7 @@ final class RecordScreenTests: XCTestCase {
         let app = launchPreview(gap: 2)
         let record = app.buttons["knot.record"]
         XCTAssertTrue(record.waitForExistence(timeout: 30))
-        XCTAssertEqual(record.label, "Start recording")
+        XCTAssertEqual(record.label, "Record")
         XCTAssertFalse(app.staticTexts["knot.status"].exists, "Nothing is said before the first press.")
         record.tap()
         XCTAssertTrue(waitForLabel(record, "Stop recording"))
@@ -97,7 +97,7 @@ final class RecordScreenTests: XCTestCase {
         try app.auditAccessibility()
         record.tap()
         XCTAssertTrue(waitForLabel(app.staticTexts["knot.status"], "Saved"))
-        XCTAssertTrue(waitForLabel(record, "Start recording"))
+        XCTAssertTrue(waitForLabel(record, "Saved"))
         try app.auditAccessibility()
     }
 
@@ -110,7 +110,7 @@ final class RecordScreenTests: XCTestCase {
         XCTAssertTrue(waitForLabel(record, "Stop recording"))
         record.tap()
         XCTAssertTrue(waitForLabel(app.staticTexts["knot.status"], "Too short. Nothing was kept."))
-        XCTAssertTrue(waitForLabel(record, "Start recording"))
+        XCTAssertTrue(waitForLabel(record, "Record"))
         try app.auditAccessibility()
     }
 
@@ -120,11 +120,13 @@ final class RecordScreenTests: XCTestCase {
         let record = app.buttons["knot.record"]
         XCTAssertTrue(record.waitForExistence(timeout: 30))
         record.tap()
-        XCTAssertTrue(
-            waitForLabel(
-                app.staticTexts["knot.status"],
-                "Couldn't start recording. Allow the microphone for Knot in Settings."))
-        XCTAssertEqual(record.label, "Start recording", "Nothing implies that Knot records.")
+        XCTAssertTrue(status(app, is: "Couldn’t start."))
+        let detail = app.staticTexts["knot.status.detail"]
+        XCTAssertTrue(waitForLabel(detail, "Allow the microphone in Settings."))
+        assertCentered(app.staticTexts["knot.status"], in: app.windows.firstMatch, phase: "failed to start")
+        assertCentered(detail, in: app.windows.firstMatch, phase: "failed to start")
+        assertCentered(record, in: app.windows.firstMatch, phase: "failed to start")
+        XCTAssertEqual(record.label, "Record", "Nothing implies that Knot records.")
         try app.auditAccessibility()
         // The next press starts, as the failure was for one start only.
         record.tap()
@@ -142,10 +144,9 @@ extension RecordScreenTests {
         let record = app.buttons["knot.record"]
         XCTAssertTrue(record.waitForExistence(timeout: 30))
         record.tap()
-        XCTAssertTrue(
-            waitForLabel(
-                app.staticTexts["knot.status"], "Recording stopped. It reached the 30-minute limit. Saved"))
-        XCTAssertTrue(waitForLabel(record, "Start recording"))
+        XCTAssertTrue(status(app, is: "Saved"))
+        XCTAssertTrue(waitForLabel(app.staticTexts["knot.status.detail"], "Stopped at 30 minutes."))
+        XCTAssertTrue(waitForLabel(record, "Saved"))
         try app.auditAccessibility()
     }
 }
@@ -161,14 +162,14 @@ extension RecordScreenTests {
         XCTAssertTrue(record.waitForExistence(timeout: 30))
         record.tap()
         // Conversion cannot finish before the next start. The immediate reason must be visible.
-        XCTAssertTrue(status(app, is: "Recording stopped. It reached the 30-minute limit."))
-        XCTAssertTrue(waitForLabel(record, "Start recording"))
+        let detail = app.staticTexts["knot.status.detail"]
+        XCTAssertTrue(status(app, is: "Recording stopped."))
+        XCTAssertTrue(waitForLabel(detail, "Stopped at 30 minutes."))
+        XCTAssertTrue(waitForLabel(record, "Record"))
         try app.auditAccessibility()
         record.tap()
-        XCTAssertTrue(
-            waitForLabel(
-                app.staticTexts["knot.status"],
-                "Recording. The recording before stopped. It reached the 30-minute limit. Saved"))
+        XCTAssertTrue(status(app, is: "Recording"))
+        XCTAssertTrue(waitForLabel(detail, "Previous recording: Stopped at 30 minutes. Saved"))
         XCTAssertTrue(waitForLabel(record, "Stop recording"))
         try app.auditAccessibility()
         // Finish the second recording before XCTest tears down the Watch app.
@@ -195,7 +196,8 @@ extension RecordScreenTests {
         let app = launchPreview(gap: 2, [WatchLaunch.startFailsArgument], scenario: .lowStorage)
         XCTAssertTrue(app.descendants(matching: .any)["knot.storage"].firstMatch.waitForExistence(timeout: 30))
         app.buttons["knot.record"].tap()
-        XCTAssertTrue(status(app, is: "Couldn't start recording. There isn't enough space on this Watch."))
+        XCTAssertTrue(status(app, is: "Couldn’t start."))
+        XCTAssertTrue(waitForLabel(app.staticTexts["knot.status.detail"], "There isn’t enough space on this Watch."))
         try app.auditAccessibility()
     }
 
@@ -225,7 +227,7 @@ final class RealCompositionSmokeTests: XCTestCase {
         let status = app.staticTexts["knot.status"]
         let composition = app.staticTexts["knot.composition"]
         let suite = app.staticTexts["knot.recording-suite"]
-        XCTAssertTrue(record.waitForExistence(timeout: 30))
+        XCTAssertTrue(waitForLabel(record, "Record"))
         XCTAssertTrue(waitForLabel(composition, Self.composed(outbox: 0)), composition.label)
         XCTAssertTrue(waitForLabel(suite, "Recording suite idle"))
         record.tap()
@@ -240,7 +242,7 @@ final class RealCompositionSmokeTests: XCTestCase {
         _ = XCTWaiter().wait(for: [atLeastASecond], timeout: 1.5)
         record.tap()
         XCTAssertTrue(waitForLabel(status, "Saved"))
-        XCTAssertTrue(waitForLabel(record, "Start recording"))
+        XCTAssertTrue(waitForLabel(record, "Saved"))
         XCTAssertTrue(waitForLabel(composition, Self.composed(outbox: 1)), composition.label)
         XCTAssertTrue(waitForLabel(suite, "Recording suite idle"))
         try app.auditAccessibility()

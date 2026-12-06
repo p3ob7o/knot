@@ -14,18 +14,24 @@ struct RecordingLiveActivity: Widget {
             let presentation = RecordingPresentation(context: context)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    presentation.symbol.accessibilityHidden(true)
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    if presentation.isRecording {
-                        presentation.timer
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(presentation.title)
+                            .font(.headline)
+                        if presentation.isRecording {
+                            presentation.timer
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
+                DynamicIslandExpandedRegion(.trailing) {
+                    presentation.action(openURL: Self.captureURL)
+                }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack {
-                        presentation.status
-                        Spacer()
-                        presentation.action(openURL: Self.captureURL)
+                    if let detail = presentation.detail {
+                        Text(detail)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
                 }
             } compactLeading: {
@@ -58,48 +64,52 @@ private struct RecordingActivityCard: View {
     @Environment(\.activityFamily) private var family
     let presentation: RecordingPresentation
 
+    private let spacing = Spacing.designed
+
     var body: some View {
         if family == .small {
-            HStack(spacing: 8) {
+            HStack(spacing: spacing.space2) {
                 presentation.symbol.accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text(presentation.title)
-                            .font(.headline)
-                        if presentation.isRecording {
-                            presentation.timer
-                        }
-                    }
-                    if let detail = presentation.detail {
-                        Text(detail)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .lineLimit(2)
+                labels
+                    .lineLimit(2)
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal)
+            .padding(.horizontal, spacing.space3)
         } else {
-            HStack(spacing: 12) {
+            HStack(spacing: spacing.space3) {
                 if presentation.isRecording {
                     Circle()
                         .fill(ColorPalette.designed[.record])
-                        .frame(width: 8, height: 8)
+                        .frame(width: 10, height: 10)
                         .accessibilityHidden(true)
                 } else {
                     presentation.symbol.accessibilityHidden(true)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    presentation.status
-                    if presentation.isRecording {
-                        presentation.timer
-                    }
-                }
+                labels
                 Spacer(minLength: 0)
                 presentation.action(openURL: RecordingLiveActivity.captureURL)
             }
-            .padding()
+            .padding(spacing.space4)
+        }
+    }
+
+    private var labels: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(presentation.title)
+                .font(.headline)
+            if presentation.isRecording {
+                HStack(spacing: spacing.space1) {
+                    presentation.timer
+                    Text("·").accessibilityHidden(true)
+                    Text(presentation.detail ?? "Knot")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            } else if let detail = presentation.detail {
+                Text(detail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
@@ -111,7 +121,6 @@ private struct RecordingPresentation {
     let compactTitle: LocalizedStringResource
     let detail: LocalizedStringResource?
     let systemImage: String
-    private let phase: RecordingActivityPhase
     private var offersOpen = false
 
     init(context: ActivityViewContext<KnotRecordingAttributes>) {
@@ -120,7 +129,6 @@ private struct RecordingPresentation {
 
     init(state: KnotRecordingAttributes.ContentState, isStale: Bool) {
         startedAt = state.startedAt
-        phase = state.phase
         isRecording = state.phase == .recording && !isStale
 
         switch state.phase {
@@ -139,31 +147,40 @@ private struct RecordingPresentation {
             title = "Saving"
             compactTitle = title
             detail = nil
-            systemImage = "ellipsis"
+            systemImage = "ellipsis.circle"
         case .saved:
             let reason = Self.stopReason(state.failureCode)
             title = "Saved"
             compactTitle = reason == nil ? title : "Stopped"
-            detail = reason
+            detail = reason ?? "Saved, text on its way"
             systemImage = "checkmark"
         case .failed where state.failureCode == RecordingEnding.discarded.rawValue:
-            title = "Short recording discarded"
+            title = "Too short. Nothing was kept."
             compactTitle = "Discarded"
-            detail = "Nothing was kept."
+            detail = nil
             systemImage = "mic.slash"
         case .failed:
-            title = "Could not start"
+            title = "Couldn’t start."
             compactTitle = "Failed"
             detail = Self.failureReason(state.failureCode)
-            systemImage = "exclamationmark.triangle"
+            systemImage = "exclamationmark.triangle.fill"
             offersOpen = true
         }
     }
 
     var symbol: some View {
         Image(systemName: systemImage)
-            .foregroundStyle(isRecording ? ColorPalette.designed[.record] : .primary)
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(symbolColor)
             .accessibilityLabel(Text(title))
+    }
+
+    private var symbolColor: Color {
+        switch systemImage {
+        case "mic.fill": ColorPalette.designed[.record]
+        case "exclamationmark.triangle.fill": ColorPalette.designed[.attention]
+        default: .primary
+        }
     }
 
     var timer: some View {
@@ -175,25 +192,15 @@ private struct RecordingPresentation {
         .fixedSize(horizontal: true, vertical: false)
     }
 
-    var status: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.headline)
-            if let detail = detail ?? (phase == .saved ? "Text is on its way." : nil) {
-                Text(detail)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
     @ViewBuilder
     func action(openURL: URL?) -> some View {
         if isRecording {
             Button(intent: StopRecordingIntent()) {
-                Label("Stop", systemImage: "stop.fill")
+                Image(systemName: "stop.fill")
+                    .foregroundStyle(ColorPalette.designed[.onRecord])
             }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.circle)
             .tint(ColorPalette.designed[.record])
             .accessibilityLabel("Stop recording")
         } else if offersOpen, let openURL {
@@ -205,7 +212,7 @@ private struct RecordingPresentation {
     /// The app sends the raw RecordingEnding value for terminal recorder outcomes.
     private static func stopReason(_ code: String?) -> LocalizedStringResource? {
         switch code.flatMap(RecordingEnding.init(rawValue:)) {
-        case .limitReached: "Stopped at the 30-minute limit."
+        case .limitReached: "Stopped at 30 minutes."
         case .interrupted: "Recording was interrupted."
         case .inputLost: "The microphone disconnected."
         case .diskFull: "This device ran out of space."
@@ -217,7 +224,7 @@ private struct RecordingPresentation {
 
     private static func failureReason(_ code: String?) -> LocalizedStringResource {
         switch code {
-        case KnotError.microphonePermissionRefused.code.rawValue: "Allow microphone access in Settings."
+        case KnotError.microphonePermissionRefused.code.rawValue: "Allow the microphone in Settings."
         case KnotError.noInputDevice.code.rawValue: "No microphone is connected."
         case KnotError.tooLittleSpace.code.rawValue, KnotError.diskFull.code.rawValue:
             "There isn’t enough space to record."

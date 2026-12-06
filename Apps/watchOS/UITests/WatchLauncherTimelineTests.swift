@@ -11,11 +11,36 @@ final class WatchLauncherTimelineTests: XCTestCase {
         XCTAssertEqual(timeline.policy, .after(expiry))
         XCTAssertEqual(timeline.entries.count, 2)
         XCTAssertEqual(String(localized: timeline.entries[0].title), "Recording")
+        XCTAssertEqual(timeline.entries[0].symbol, "mic.fill")
+        XCTAssertFalse(timeline.entries[0].showsMark)
         let pastExpiry = expiry.addingTimeInterval(1)
         let fallback = try XCTUnwrap(timeline.entries.last { $0.date <= pastExpiry })
         XCTAssertEqual(fallback.date, expiry)
         XCTAssertNil(fallback.startedAt)
         XCTAssertEqual(String(localized: fallback.title), "Knot")
+        XCTAssertFalse(fallback.showsMark)
         XCTAssertNotEqual(fallback.symbol, WatchLauncherEntry(date: pastExpiry).symbol)
+    }
+
+    func testIdleAndDeliveryStatesHaveDistinctLabelsAndSymbols() {
+        let date = Date(timeIntervalSinceReferenceDate: 1_000)
+        let idle = WatchLauncherEntry(date: date)
+        XCTAssertEqual(String(localized: idle.title), "Record")
+        XCTAssertTrue(idle.showsMark)
+
+        let waiting = WatchLauncherEntry(date: date, waiting: 2)
+        XCTAssertEqual(String(localized: waiting.title), "2 waiting")
+        XCTAssertEqual(waiting.symbol, "arrow.up.circle")
+        XCTAssertFalse(waiting.showsMark)
+
+        let failed = WatchLauncherEntry(date: date, failed: 1)
+        XCTAssertEqual(String(localized: failed.title), "1 needs you")
+        XCTAssertEqual(failed.symbol, "exclamationmark.triangle.fill")
+        XCTAssertFalse(failed.showsMark)
+
+        let mixed = WatchLauncherEntry(date: date, waiting: 2, failed: 1)
+        XCTAssertEqual(String(localized: mixed.title), "2 waiting, 1 needs you")
+        XCTAssertEqual(mixed.symbol, failed.symbol)
+        XCTAssertFalse(mixed.showsMark)
     }
 }

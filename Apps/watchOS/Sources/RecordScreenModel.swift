@@ -24,22 +24,40 @@ enum RecordStatus: Equatable, Sendable {
     /// became of it.
     case recordingAfterEarlyStop(EarlyStop, RecordFate)
 
-    /// The words on the screen, or `nil` for none.
-    var text: String? {
+    var primaryText: String? {
         switch self {
         case .ready: nil
-        case .recording: String(localized: "Recording")
-        case .stopped(let fate): fate.text
+        case .recording, .recordingAfterEarlyStop: String(localized: "Recording")
+        case .stopped(let fate), .stoppedEarly(_, let fate?): fate.primaryText
         case .tooShort: String(localized: "Too short. Nothing was kept.")
-        case .couldNotStart(let failure): String(localized: "Couldn't start recording. \(failure.text)")
+        case .couldNotStart: String(localized: "Couldn’t start.")
+        case .stoppedEarly(_, nil): String(localized: "Recording stopped.")
+        }
+    }
+
+    var detailText: String? {
+        switch self {
+        case .ready, .recording, .tooShort: nil
+        case .stopped(let fate): fate.detailText
+        case .couldNotStart(let failure): failure.text
         case .stoppedEarly(let reason, let fate):
-            if let fate {
-                String(localized: "Recording stopped. \(reason.text) \(fate.text)")
+            if let detail = fate?.detailText {
+                String(localized: "\(reason.text) \(detail)")
             } else {
-                String(localized: "Recording stopped. \(reason.text)")
+                reason.text
             }
         case .recordingAfterEarlyStop(let reason, let fate):
-            String(localized: "Recording. The recording before stopped. \(reason.text) \(fate.text)")
+            String(localized: "Previous recording: \(reason.text) \(fate.text)")
+        }
+    }
+
+    var usesOutcomeTitle: Bool {
+        switch self {
+        case .recording, .recordingAfterEarlyStop, .stopped(.saved), .stoppedEarly(_, .saved?),
+            .stoppedEarly(_, nil):
+            true
+        default:
+            false
         }
     }
 }
@@ -61,12 +79,21 @@ enum RecordFate: Equatable, Sendable {
         }
     }
 
-    var text: String {
+    var primaryText: String {
         switch self {
         case .saved: String(localized: "Saved")
-        case .savedNotSendable: String(localized: "Saved on this Watch. It can't be sent to the iPhone.")
+        case .savedNotSendable: String(localized: "Saved on this Watch.")
         case .nothingRecorded: String(localized: "Nothing was kept.")
         }
+    }
+
+    var detailText: String? {
+        self == .savedNotSendable ? String(localized: "It can’t be sent to the iPhone.") : nil
+    }
+
+    var text: String {
+        guard let detailText else { return primaryText }
+        return String(localized: "\(primaryText) \(detailText)")
     }
 
     /// What VoiceOver says of it.
@@ -95,11 +122,11 @@ enum EarlyStop: Equatable, Sendable {
 
     var text: String {
         switch self {
-        case .limitReached: String(localized: "It reached the 30-minute limit.")
+        case .limitReached: String(localized: "Stopped at 30 minutes.")
         case .interrupted: String(localized: "A call or another app took the microphone.")
         case .inputLost: String(localized: "The microphone went away.")
         case .diskFull: String(localized: "This Watch is full.")
-        case .writeFailed: String(localized: "It couldn't be written further.")
+        case .writeFailed: String(localized: "It couldn’t be written further.")
         case .other: String(localized: "It ended.")
         }
     }
@@ -127,11 +154,11 @@ enum RecordFailure: Equatable, Sendable {
 
     var text: String {
         switch self {
-        case .microphoneRefused: String(localized: "Allow the microphone for Knot in Settings.")
+        case .microphoneRefused: String(localized: "Allow the microphone in Settings.")
         case .noMicrophone: String(localized: "No microphone is available.")
         case .microphoneBusy: String(localized: "The microphone is busy. Try again in a moment.")
-        case .tooLittleSpace: String(localized: "There isn't enough space on this Watch.")
-        case .notReady: String(localized: "Knot can't record on this Watch right now.")
+        case .tooLittleSpace: String(localized: "There isn’t enough space on this Watch.")
+        case .notReady: String(localized: "Knot can’t record on this Watch right now.")
         case .other: String(localized: "Try again.")
         }
     }

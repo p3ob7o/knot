@@ -28,25 +28,34 @@ struct RecordComplication: Widget {
         StaticConfiguration(kind: "knot.placeholder", provider: WatchLauncherProvider()) { entry in
             ZStack {
                 AccessoryWidgetBackground()
-                VStack(spacing: 1) {
-                    Image(systemName: entry.symbol)
-                    if let startedAt = entry.startedAt {
-                        Text(
-                            timerInterval: startedAt...max(startedAt, entry.expiresAt ?? .distantFuture),
-                            countsDown: false, showsHours: false
-                        )
-                        .monospacedDigit()
-                    } else if entry.waiting > 0 || entry.failed > 0 {
-                        if entry.waiting > 0 && entry.failed > 0 {
+                if entry.showsMark {
+                    Image("KnotMark")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 24, height: 28)
+                        .widgetAccentable()
+                } else {
+                    VStack(spacing: 1) {
+                        Image(systemName: entry.symbol)
+                            .font(.body)
+                            .foregroundStyle(entry.startedAt != nil ? Color.red : Color.primary)
+                            .widgetAccentable()
+                        if let startedAt = entry.startedAt {
+                            Text(
+                                timerInterval: startedAt...max(startedAt, entry.expiresAt ?? .distantFuture),
+                                countsDown: false, showsHours: false
+                            )
+                            .monospacedDigit()
+                        } else if entry.waiting > 0 && entry.failed > 0 {
                             Text("\(entry.waiting) / \(entry.failed)")
-                        } else {
-                            Text((entry.failed > 0 ? entry.failed : entry.waiting).formatted())
+                        } else if entry.waiting > 0 || entry.failed > 0 {
+                            Text(max(entry.failed, entry.waiting).formatted())
                         }
                     }
+                    .font(.footnote)
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
                 }
-                .font(.caption2)
-                .minimumScaleFactor(0.6)
-                .lineLimit(1)
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(entry.title))
@@ -72,6 +81,7 @@ struct RecordControl: ControlWidget {
             ControlWidgetButton(action: StartRecordingIntent()) {
                 RecordControlLabel(entry: entry)
             }
+            .tint(entry.startedAt != nil ? Color.red : nil)
         }
         .displayName("Record with Knot")
         .description("Open Knot and start a recording.")
@@ -82,10 +92,12 @@ struct RecordControlLabel: View {
     let entry: WatchLauncherEntry
 
     var body: some View {
+        let isRecording = entry.startedAt != nil
         Label {
-            Text(entry.title)
+            Text(isRecording ? "Recording" : "Record")
         } icon: {
-            Image(systemName: entry.symbol)
+            Image(systemName: isRecording ? "stop.fill" : "mic")
+                .foregroundStyle(isRecording ? Color.red : Color.primary)
         }
     }
 }
@@ -104,7 +116,5 @@ struct RecordControlLabel: View {
     VStack {
         RecordControlLabel(entry: WatchLauncherEntry(date: .now))
         RecordControlLabel(entry: WatchLauncherEntry(date: .now, startedAt: .now))
-        RecordControlLabel(entry: WatchLauncherEntry(date: .now, waiting: 2))
-        RecordControlLabel(entry: WatchLauncherEntry(date: .now, failed: 1))
     }
 }
