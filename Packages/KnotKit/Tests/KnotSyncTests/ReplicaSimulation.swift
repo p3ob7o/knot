@@ -26,7 +26,7 @@ struct Replica: Sendable {
 
     init(
         root: URL, seed: UInt64, transport: SimulatedTransport, install: FakeInstallIdentity,
-        clock: FakeClock, acknowledgements: CaptureAcknowledgements
+        clock: FakeClock, acknowledgements: CaptureAcknowledgements, log: KnotLog
     ) throws {
         self.clock = clock
         self.acknowledgements = acknowledgements
@@ -36,7 +36,8 @@ struct Replica: Sendable {
         store = try OpenedStore.open(
             locations: .testing(root: root), role: .app, settingsSuite: root.appending(path: "settings").path,
             clock: clock, ids: ids, installIdentity: install)
-        core = SyncCore(repository: store.sync, transport: transport, clock: clock)
+        core = SyncCore(
+            repository: store.sync, transport: transport, clock: clock, updates: SyncStatusUpdates(log: log))
     }
 
     var notes: NoteRepository { store.notes }
@@ -85,12 +86,13 @@ struct ReplicaSimulation {
     func close() { try? FileManager.default.removeItem(at: root) }
 
     func replica(
-        _ number: Int, install: FakeInstallIdentity = FakeInstallIdentity(), in location: URL? = nil
+        _ number: Int, install: FakeInstallIdentity = FakeInstallIdentity(), in location: URL? = nil,
+        log: KnotLog = KnotLog(.sync)
     ) throws -> Replica {
         try Replica(
             root: location ?? root.appending(path: "replica-\(number)"), seed: UInt64(100 + number),
             transport: SimulatedTransport(cloud, destination: Self.development),
-            install: install, clock: FakeClock(SimulatedCloud.epoch), acknowledgements: acknowledgements)
+            install: install, clock: FakeClock(SimulatedCloud.epoch), acknowledgements: acknowledgements, log: log)
     }
 
     func capturePair(_ replica: Replica) async throws -> (note: NoteID, segment: SegmentID) {

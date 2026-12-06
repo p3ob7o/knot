@@ -180,7 +180,7 @@ import Testing
             [replica.incoming(.note(Note(id: parent, createdAt: Captures.base)))],
             fetch: fetch, generation: replica.generation)
         _ = try await replica.sync.settleFetch(
-            fetch, everyZoneSucceeded: true, largeDeleteShare: 1, generation: replica.generation)
+            fetch, everyZoneSucceeded: true, generation: replica.generation)
         #expect(try await replica.notes.note(receipt.noteID)?.note.deletedAt != nil)
         let opaque = SyncStoreTests.opaque()
         let opaqueFetch = try await replica.sync.beginFetch(fullInventory: true, generation: replica.generation)
@@ -201,11 +201,10 @@ import Testing
         let queries = Set(
             statements.all.filter {
                 Self.isQuery($0)
-                    && ($0.contains("sync_") || $0.contains("change_log") || $0.contains("COUNT(*) FROM note"))
+                    && ($0.contains("sync_") || $0.contains("change_log"))
             })
         let plans = try await Self.explain(queries, in: replica.db)
         #expect(plans.count > 15)
-        #expect(plans.contains { $0.0.contains("COUNT(*) FROM note") })
         for (sql, plan) in plans {
             let scans = Self.unindexedScans(in: plan)
             // The diagnostic explicitly totals the entire pending queue.

@@ -45,8 +45,9 @@
         }
 
         /// The engine meets a pause, as its source reports one: an account change, a removed
-        /// zone, a large delete. A stopped engine has no source, and the event is dropped.
+        /// zone, or a restored store. A stopped engine drops the event.
         public func pause(_ question: SyncQuestion) {
+            if case .largeDelete = question { return }
             let generation = state.withLock { $0.generation }
             deliver(.paused(question), from: generation)
         }

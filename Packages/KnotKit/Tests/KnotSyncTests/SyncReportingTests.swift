@@ -9,7 +9,7 @@ import Testing
 @testable import KnotSync
 
 @Suite struct SyncReportingTests {
-    private final class Sink: LogSink {
+    final class Sink: LogSink {
         private let storage = Mutex<[LogRecord]>([])
         var records: [LogRecord] { storage.withLock { $0 } }
         let events = AsyncStream.makeStream(of: LogRecord.self)
