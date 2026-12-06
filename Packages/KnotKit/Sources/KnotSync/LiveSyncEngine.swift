@@ -214,6 +214,8 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
 
     private func syncOnce() async throws(KnotError) {
         guard let run else { return }
+        updates.beginPass()
+        defer { updates.endPass() }
         await run.transport.refreshPending()
         do throws(KnotError) {
             try await run.core.syncNow()
@@ -232,7 +234,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     }
 
     func wake(_ cause: SyncWakeCause) {
-        cause.log(to: updates.log, passRunning: work != nil)
+        updates.recordWake(cause)
         guard let run else { return }
         requested = true
         let id = run.id

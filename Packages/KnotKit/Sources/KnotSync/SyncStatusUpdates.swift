@@ -8,8 +8,7 @@ final class SyncStatusUpdates: Sendable {
     private struct State {
         var status = SyncStatus.off
         var listeners: [UUID: AsyncStream<SyncStatus>.Continuation] = [:]
-        var pending: Int?
-        var lastSuccessKnown = false
+        var activePasses = 0
         var lastFailure: SyncDiagnosticsReport.Failure?
     }
 
@@ -36,37 +35,42 @@ final class SyncStatusUpdates: Sendable {
     }
 
     func publish(_ status: SyncStatus, repeatCurrent: Bool = false, diagnostics: SyncDiagnostics? = nil) {
-        state.withLock {
-            // Only reuse values the sync path already read. Reporting must never introduce
-            // another store read or suspension into a transition.
-            if let diagnostics {
-                $0.pending = diagnostics.pending
-                $0.lastSuccessKnown = diagnostics.lastSyncAt != nil
-            }
-            if case .sending(let remaining) = status { $0.pending = remaining }
-            if $0.status != status {
-                logStatus(status, pending: $0.pending, lastSuccessKnown: $0.lastSuccessKnown)
-            } else if !repeatCurrent {
-                return
-            }
+        let changed = state.withLock {
+            let changed = $0.status != status
+            guard changed || repeatCurrent else { return false }
             $0.status = status
             for listener in $0.listeners.values { listener.yield(status) }
+            return changed
+        }
+        if changed { logStatus(status, diagnostics: diagnostics) }
+    }
+
+    private func logStatus(_ status: SyncStatus, diagnostics: SyncDiagnostics?) {
+        let words = SyncStatusWords(status)
+        if let diagnostics {
+            let pending = LogField.number("pending", diagnostics.pending)
+            let success = LogField.flag("last_success_known", diagnostics.lastSyncAt != nil)
+            if let error = words.error {
+                log.log(.notice, words.event, pending, success, .code(error))
+            } else {
+                log.log(.notice, words.event, pending, success)
+            }
+        } else if case .sending(let remaining) = status {
+            log.log(.notice, words.event, .number("pending", remaining))
+        } else if let error = words.error {
+            log.log(.notice, words.event, .code(error))
+        } else {
+            log.log(.notice, words.event)
         }
     }
 
-    private func logStatus(_ status: SyncStatus, pending: Int?, lastSuccessKnown: Bool) {
-        let words = SyncStatusWords(status)
-        let success = LogField.flag("last_success_known", lastSuccessKnown)
-        switch (pending, words.error) {
-        case (let count?, let code?):
-            log.log(.notice, words.event, .number("pending", count), success, .code(code))
-        case (let count?, nil):
-            log.log(.notice, words.event, .number("pending", count), success)
-        case (nil, let code?):
-            log.log(.notice, words.event, success, .code(code))
-        case (nil, nil):
-            log.log(.notice, words.event, success)
-        }
+    func beginPass() { state.withLock { $0.activePasses += 1 } }
+
+    func endPass() { state.withLock { $0.activePasses -= 1 } }
+
+    func recordWake(_ cause: SyncWakeCause) {
+        let running = state.withLock { $0.activePasses > 0 }
+        cause.log(to: log, passRunning: running)
     }
 
     func recordFailure(_ error: KnotError, at time: Date, retryDelay: TimeInterval? = nil) {

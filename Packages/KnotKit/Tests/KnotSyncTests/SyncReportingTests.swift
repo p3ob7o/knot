@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import KnotCore
 import KnotFakes
@@ -12,7 +13,9 @@ import Testing
         private let storage = Mutex<[LogRecord]>([])
         var records: [LogRecord] { storage.withLock { $0 } }
         let events = AsyncStream.makeStream(of: LogRecord.self)
+        let onWrite = Mutex<(@Sendable () -> Void)?>(nil)
         func write(_ record: LogRecord) {
+            onWrite.withLock { $0 }?()
             storage.withLock { $0.append(record) }
             events.continuation.yield(record)
         }
@@ -72,8 +75,11 @@ import Testing
             records.contains {
                 $0.event == "sync_fetch_completed" && $0.fields.contains(.number("deletions_received", 1))
             })
-        #expect(records.map(\.line).contains("sync_send_completed records_sent=2 records_rejected=0"))
-        #expect(records.map(\.line).contains("sync_send_completed records_sent=0 records_rejected=2"))
+        #expect(
+            records.filter { $0.event == "sync_send_completed" }.map(\.line) == [
+                "sync_send_completed records_sent=2 records_rejected=0",
+                "sync_send_completed records_sent=0 records_rejected=0",
+            ])
         #expect(records.allSatisfy { $0.category == .sync && $0.level == .notice })
         for record in records {
             for field in record.fields {
@@ -87,6 +93,90 @@ import Testing
         #expect(!lines.contains("canary"))
         #expect(!lines.contains(ReplicaSimulation.development.account))
         #expect(!lines.contains(segment.description))
+    }
+
+    @Test func statusSinkCanReadThePublishedSnapshotWithoutStaleCounts() async throws {
+        let simulation = try ReplicaSimulation()
+        defer { simulation.close() }
+        let replica = try simulation.replica(1)
+        let diagnostics = try await replica.store.sync.diagnostics()
+        let sink = Sink()
+        let updates = SyncStatusUpdates(log: KnotLog(.sync, sink: sink))
+        let snapshots = Mutex<[SyncStatus]>([])
+        sink.onWrite.withLock {
+            $0 = { [weak updates] in
+                guard let updates else { return }
+                let status = updates.snapshot.0
+                snapshots.withLock { $0.append(status) }
+            }
+        }
+
+        // If the sink reenters a held lock, the suite wait can still end the test.
+        DispatchQueue.global().async {
+            updates.publish(.idle(lastSuccess: nil), diagnostics: diagnostics)
+            updates.publish(.fetching)
+            updates.publish(.fetching, repeatCurrent: true)
+            sink.events.continuation.finish()
+        }
+
+        let records = try #require(
+            await SuiteWait.value("the sink to read both snapshots and finish") {
+                var lines: [String] = []
+                for await record in sink.events.stream { lines.append(record.line) }
+                return lines
+            })
+        #expect(
+            records == [
+                "sync_status state=idle pending=0 last_success_known=false",
+                "sync_status state=fetching",
+            ])
+        #expect(snapshots.withLock { $0 } == [.idle(lastSuccess: nil), .fetching])
+    }
+
+    @Test func fetchCountsInventoryRemovals() async throws {
+        let simulation = try ReplicaSimulation()
+        defer { simulation.close() }
+        let replica = try simulation.replica(1)
+        let sink = Sink()
+        let engine = SyncCore(
+            repository: replica.store.sync, transport: replica.transport, clock: replica.clock,
+            updates: SyncStatusUpdates(log: KnotLog(.sync, sink: sink)))
+        let receipt = try await replica.capture("Synthetic inventory removal")
+        let segment = try #require(receipt.segmentIDs.first)
+        await engine.start()
+        try await engine.syncNow()
+
+        await simulation.cloud.purge(
+            [WireAddress(.segment, segment.description)], in: ReplicaSimulation.development, keepHistory: true)
+        let generation = try #require(await engine.generation)
+        try await engine.requireInventory(generation: generation)
+        await replica.transport.deliverNextFetchDeletionsAsInventoryRemovals()
+        try await engine.syncNow()
+
+        #expect(
+            sink.records.last { $0.event == "sync_fetch_completed" }?.fields.contains(
+                .number("deletions_received", 1)) == true)
+        await engine.stop()
+    }
+
+    @Test func completedSendTotalsIncludeBothBatches() async throws {
+        let simulation = try ReplicaSimulation()
+        defer { simulation.close() }
+        let replica = try simulation.replica(1)
+        let sink = Sink()
+        let engine = SyncCore(
+            repository: replica.store.sync, transport: replica.transport, clock: replica.clock,
+            updates: SyncStatusUpdates(log: KnotLog(.sync, sink: sink)))
+        _ = try await replica.capture("Synthetic send split")
+        await replica.transport.partiallyLimitNextBatch()
+        await engine.start()
+        try await engine.syncNow()
+        #expect(await replica.transport.operations() == [.fetch(inventory: true), .send(2), .send(1)])
+        #expect(
+            sink.records.filter { $0.event == "sync_send_completed" }.map(\.line) == [
+                "sync_send_completed records_sent=2 records_rejected=1"
+            ])
+        await engine.stop()
     }
 
     @Test func failedStartRetainsOnlySafeFields() async throws {
@@ -115,7 +205,7 @@ import Testing
         #expect(
             records.map(\.line) == [
                 "sync_run_failed code=store_not_open engine_code=7",
-                "sync_status state=failed last_success_known=false code=store_not_open",
+                "sync_status state=failed code=store_not_open",
                 "sync_run_failed code=store_not_open engine_code=7",
             ])
         #expect(records.map(\.level) == [.error, .notice, .error])
@@ -179,20 +269,28 @@ import Testing
 
     @Test func scheduledTransportWakesHaveDistinctCausesWhilePassIsRunning() async throws {
         let sink = Sink()
-        let log = KnotLog(.sync, sink: sink)
+        let updates = SyncStatusUpdates(log: KnotLog(.sync, sink: sink))
         let coordinator = EngineCoordinator(
             epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 },
-            wake: { $0.log(to: log, passRunning: true) }, accountChanged: { _, _ in })
+            wake: updates.recordWake, accountChanged: { _, _ in })
+        updates.recordWake(.appForeground)
+        updates.beginPass()
+        updates.beginPass()
+        updates.endPass()
         await coordinator.beganFetch(scheduled: true)
         await coordinator.reportedZoneLoss(.purged, zone: WireZone.stream.cloudID)
         let record = try WireRecord.identity(UUID()).cloudRecord()
         await coordinator.receivedRecords([(record, SimulatedCloud.epoch)], deleted: [])
         await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+        updates.endPass()
+        updates.recordWake(.appForeground)
         #expect(
             sink.records.map(\.line) == [
+                "sync_wake cause=app_foreground pass_running=false",
                 "sync_wake cause=scheduled_zone_loss pass_running=true",
                 "sync_wake cause=records_without_receiver pass_running=true",
                 "sync_wake cause=scheduled_fetch_replay pass_running=true",
+                "sync_wake cause=app_foreground pass_running=false",
             ])
     }
 

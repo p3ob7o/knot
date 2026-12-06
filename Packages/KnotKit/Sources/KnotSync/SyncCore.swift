@@ -405,11 +405,16 @@ actor SyncCore: SyncEngine {
             try await self.receive(
                 event, fetch: fetch, scope: scope, for: id, generation: generation,
                 mode: mode)
-            if case .batch(let records, let deletions) = event {
+            switch event {
+            case .batch(let records, let deletions):
                 counts.withLock {
                     $0.records += records.count
                     $0.deletions += deletions.count
                 }
+            case .inventoryRemovals(let addresses):
+                counts.withLock { $0.deletions += addresses.count }
+            case .state:
+                break
             }
         }
 
