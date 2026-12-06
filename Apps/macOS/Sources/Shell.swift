@@ -121,7 +121,10 @@ final class Shell {
         let syncStatuses = environment.sync.statusUpdates()
         observers = [
             Task { [weak self] in
-                for await status in syncStatuses { self?.syncIndicator.update(status) }
+                for await status in syncStatuses {
+                    guard let self else { return }
+                    self.syncIndicator.update(status)
+                }
             },
             Task { [recording] in await recording.observeStates() },
             Task { [recording] in await recording.observeOutcome() },
