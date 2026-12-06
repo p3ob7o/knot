@@ -127,7 +127,11 @@ struct MacAbout: View {
             List {
                 LabeledContent(
                     "Version",
-                    value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+                    value: versionRowValue(
+                        version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                        build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+                    )
+                )
                 Text("GNU General Public License v3 or later")
                 if let text = Bundle.main.object(forInfoDictionaryKey: "KnotSourceURL") as? String,
                     let source = URL(string: text)
