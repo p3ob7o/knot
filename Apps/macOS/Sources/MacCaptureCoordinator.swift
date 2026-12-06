@@ -193,7 +193,11 @@ final class MacCaptureCoordinator {
         let model = panel.model.fieldText.isEmpty ? (mainDraft?() ?? panel.model) : panel.model
         recordingModel = model
         holdReleasedWhileStarting = false
-        let prior = model.noteID
+        // A hidden panel can hold a note from a recording it only observed, such as the main
+        // window's. A recording that brings the panel up starts a new note.
+        let startsFresh = model === panel.model && !panel.isVisible
+        if startsFresh { model.prepareNewCapture() }
+        let prior = startsFresh ? nil : model.noteID
         panel.showRecording(held: held, continuing: prior != nil, presentation: presentation)
         model.press(held ? .holdStart : .tap)
         startTask = Task { [weak self] in

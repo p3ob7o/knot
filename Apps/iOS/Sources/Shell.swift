@@ -80,8 +80,8 @@ final class Shell {
         let environment = app.environment
         let context = app.context
         capture = NoteViewModel(
-            environment: environment, context: context, surface: .app, announcer: VoiceOverAnnouncer(),
-            fetchAttachmentMetadata: app.attachmentMetadata)
+            environment: environment, context: context, surface: .app, followsAppendWindow: false,
+            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: app.attachmentMetadata)
         let applicable: [SetupRow] =
             UIDevice.current.userInterfaceIdiom == .pad ? [.lockScreenControl] : SetupRow.allCases
         let setupSuite = app.live.map { $0.configuration.launchStateSuitePrefix + ".setup" }
@@ -145,10 +145,18 @@ final class Shell {
         startLaunchSequence()
     }
 
+    /// Opens the capture sheet on a blank page, or on the recording that runs.
     func showCapture() {
-        if sheet != .capture { capture.followWindowOnPresentation() }
+        if sheet != .capture { capture.prepareNewCapture() }
         isSearching = false
         sheet = .capture
+    }
+
+    /// The record control on Notes: one tap starts a recording in a new note, on the capture
+    /// sheet, or stops the one that runs.
+    func toggleRecordingFromNotes() {
+        if capture.recording == .idle { showCapture() }
+        capture.toggleRecording()
     }
 
     var syncQuestion: SyncQuestion? {
@@ -231,7 +239,12 @@ final class Shell {
     func captureDismissed() {
         Task {
             await capture.settle()
-            if !capture.fieldText.isEmpty { showCapture() }
+            if !capture.fieldText.isEmpty {
+                showCapture()
+            } else if sheet != .capture {
+                // The finished note leaves with the sheet, so the next one starts blank.
+                capture.prepareNewCapture()
+            }
         }
     }
 
@@ -275,11 +288,12 @@ final class Shell {
         }
     }
 
-    /// A model for a note opened from the stream. Its field appends to that note (rule 5).
+    /// A model for a note opened from the stream. Its field appends to that note (rule 5), until
+    /// "New note" makes it a capture surface.
     func noteModel(_ id: NoteID) -> NoteViewModel {
         NoteViewModel(
-            environment: environment, context: context, surface: .app, opening: id, announcer: VoiceOverAnnouncer(),
-            fetchAttachmentMetadata: app.attachmentMetadata)
+            environment: environment, context: context, surface: .app, opening: id, followsAppendWindow: false,
+            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: app.attachmentMetadata)
     }
 }
 
@@ -328,7 +342,9 @@ struct ShellView: View {
                 PhoneNotesToolbar(
                     openSettings: { shell.sheet = .settings },
                     showRecentlyDeleted: shell.showRecentlyDeleted,
-                    showCapture: shell.showCapture)
+                    showCapture: shell.showCapture, recording: shell.capture.recording,
+                    outcome: shell.capture.recordingOutcome, elapsed: { shell.capture.recordingElapsed },
+                    toggleRecording: shell.toggleRecordingFromNotes)
             }
             .navigationDestination(for: Shell.Screen.self) { screen in
                 switch screen {
@@ -348,8 +364,12 @@ struct ShellView: View {
             switch sheet {
             case .capture:
                 NavigationStack {
-                    NoteScreen(model: shell.capture, player: shell.player)
-                        .toolbar { CaptureSheetToolbar(showNotes: shell.dismissCapture) }
+                    // A sheet that opens on a recording keeps the keyboard down.
+                    NoteScreen(
+                        model: shell.capture, player: shell.player,
+                        initialFocus: shell.capture.recording == .idle ? .capture : NoteView.InitialFocus.none
+                    )
+                    .toolbar { CaptureSheetToolbar(showNotes: shell.dismissCapture) }
                 }
                 .presentationDetents([.large])
                 .interactiveDismissDisabled(shell.capture.isEnding)
@@ -526,27 +546,32 @@ struct NoteScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     let model: NoteViewModel
     let player: PlayerViewModel
+    let initialFocus: NoteView.InitialFocus?
     @State private var share: SegmentShare?
     @State private var shareUnavailable = false
     @Environment(\.timeZone) private var timeZone
 
-    init(model: NoteViewModel, player: PlayerViewModel) {
+    init(model: NoteViewModel, player: PlayerViewModel, initialFocus: NoteView.InitialFocus? = nil) {
         self.model = model
         self.player = player
+        self.initialFocus = initialFocus
     }
 
     var body: some View {
-        NoteView(model: model, player: player, shareSegment: shareSegment, observesRecordings: model.mode != .capture)
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .background { Flush.run(model) }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
-                Flush.run(model)
-            }
-            .sheet(item: $share) { share in SegmentShareSheet(share: share) }
-            .alert("Couldn’t share the file", isPresented: $shareUnavailable) {
-                Button("OK", role: .cancel) {}
-            }
+        NoteView(
+            model: model, player: player, initialFocus: initialFocus, shareSegment: shareSegment,
+            observesRecordings: model.mode != .capture
+        )
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { Flush.run(model) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            Flush.run(model)
+        }
+        .sheet(item: $share) { share in SegmentShareSheet(share: share) }
+        .alert("Couldn’t share the file", isPresented: $shareUnavailable) {
+            Button("OK", role: .cancel) {}
+        }
     }
 
     private func shareSegment(_ id: SegmentID) {

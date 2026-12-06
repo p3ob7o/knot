@@ -53,9 +53,20 @@ public struct RecordButton: View {
 
     @ViewBuilder private var styledButton: some View {
         if usesRecordingTint {
-            button
-                .buttonStyle(.glassProminent)
-                .tint(theme.colors[.recording])
+            #if os(iOS)
+                if toolbar {
+                    // In a toolbar the prominent glass shrinks below the hit target, and the
+                    // bar's own glass is already behind the control.
+                    button
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.colors[.onRecord])
+                        .background(theme.colors[.recording], in: .circle)
+                } else {
+                    prominentButton
+                }
+            #else
+                prominentButton
+            #endif
         } else {
             #if os(iOS)
                 if toolbar {
@@ -68,6 +79,12 @@ public struct RecordButton: View {
                 button.buttonStyle(.glass).foregroundStyle(idleInk)
             #endif
         }
+    }
+
+    private var prominentButton: some View {
+        button
+            .buttonStyle(.glassProminent)
+            .tint(theme.colors[.recording])
     }
 
     private var idleInk: Color {

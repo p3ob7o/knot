@@ -84,20 +84,21 @@ public struct EditConflict: Hashable, Sendable {
     }
 }
 
-/// The view model of a note and of the capture surface: one, because with the append window
-/// open the capture surface is that note with its field focused (docs/product-spec.md §7,
-/// assumption A27). A note is a stack of segments, each edited on its own, and new text enters
-/// through the capture field, the last element of every open note.
+/// The view model of a note and of the capture surface: one, because a capture surface that
+/// shows a note is that note with its field focused (docs/product-spec.md §7, assumption A27).
+/// A note is a stack of segments, each edited on its own, and new text enters through the
+/// capture field, the last element of every open note.
 ///
-/// It talks to ports only. It never applies the append rule: the note a capture surface shows
-/// comes from `NoteStore.predictPlacement`, which calls the same rule as the store's
-/// record-a-capture transaction, and the store decides where a capture lands
-/// (docs/architecture.md §5).
+/// It talks to ports only. It never applies the append rule: the note that a surface following
+/// the window shows comes from `NoteStore.predictPlacement`, which calls the same rule as the
+/// store's record-a-capture transaction, and the store decides where a capture lands
+/// (docs/architecture.md §5). The apps' own surfaces do not follow the window
+/// (`followsAppendWindow`).
 @MainActor
 @Observable
 public final class NoteViewModel {
     public enum Mode: Hashable, Sendable {
-        /// The capture surface: it shows the note a capture would join, following the window.
+        /// The capture surface: it shows the note a capture would join, or a blank page.
         case capture
         /// An open note: its field always appends to it (rule 5).
         case note(NoteID)
@@ -106,6 +107,10 @@ public final class NoteViewModel {
     public private(set) var mode: Mode
     /// The surface captures start on: the app, the Mac panel or the Mac window.
     public let surface: CaptureSurface
+    /// Whether a blank capture surface takes up the note the append window is open on. In the
+    /// apps it does not: the surface starts a new note, and then adds to the note it shows
+    /// (docs/product-spec.md §3, rule 4).
+    public let followsAppendWindow: Bool
     /// The note on screen, or `nil` for a blank capture surface.
     public private(set) var record: NoteRecord?
     /// The note's segments, without the one the field is typing.
@@ -206,12 +211,13 @@ public final class NoteViewModel {
 
     public init(
         environment: AppEnvironment, context: UIContext, surface: CaptureSurface = .app, opening note: NoteID? = nil,
-        announcer: any Announcer, recordingClock: RecordingClock = .continuous,
+        followsAppendWindow: Bool = true, announcer: any Announcer, recordingClock: RecordingClock = .continuous,
         fetchAttachmentMetadata: (@Sendable (AssetID) async throws(KnotError) -> Asset?)? = nil
     ) {
         self.environment = environment
         self.context = context
         self.surface = surface
+        self.followsAppendWindow = followsAppendWindow
         self.announcer = announcer
         self.recordingClock = recordingClock
         self.fetchAttachmentMetadata = fetchAttachmentMetadata
@@ -228,10 +234,11 @@ public final class NoteViewModel {
 
     // MARK: Loading
 
-    /// Reads what the surface shows. On the capture surface with nothing typed, it asks the
-    /// store which note a capture would join now, so that when the window runs out while the
-    /// field is still empty, the earlier note leaves the surface (docs/product-spec.md §4.1).
-    /// Once the first keystroke has fixed the destination, it only reads that note again.
+    /// Reads what the surface shows. A capture surface that follows the window, with nothing
+    /// typed, asks the store which note a capture would join now, so that when the window runs
+    /// out while the field is still empty, the earlier note leaves the surface. Once the first
+    /// keystroke has fixed the destination, it only reads that note again. A surface that does
+    /// not follow the window only ever reads the note it already shows.
     public func refresh() async {
         speech = await environment.transcriber.readiness()
         switch mode {
@@ -247,10 +254,24 @@ public final class NoteViewModel {
                 if let id = record?.note.id { await show(id) }
             } else if isNewNote {
                 clearNote()
-            } else {
+            } else if followsAppendWindow {
                 await followWindow()
+            } else {
+                await refreshShownNote()
             }
         }
+    }
+
+    /// Reads the capture surface's own note again. A note that is deleted, or has no segment
+    /// left, can take no capture, so it leaves the surface.
+    private func refreshShownNote() async {
+        // A read on its way to the surface counts: clearing now would drop its answer.
+        guard let id = requestedNoteID ?? record?.note.id else {
+            clearNote()
+            return
+        }
+        await show(id)
+        if draft == nil, recording == .idle, let record, record.note.id == id, !record.isShown { clearNote() }
     }
 
     /// Reads the surface again after each change the store publishes, such as text that
@@ -264,8 +285,9 @@ public final class NoteViewModel {
     }
 
     /// Asks the store again every `interval` while the field is empty, so the surface follows
-    /// the window as time passes.
+    /// the window as time passes. A surface that does not follow it has nothing to ask.
     public func followWindow(every interval: Duration) async {
+        guard followsAppendWindow else { return }
         while !Task.isCancelled {
             do { try await Task.sleep(for: interval) } catch { return }
             if draft == nil, fieldText.isEmpty, recording == .idle, mode == .capture { await refresh() }
@@ -411,14 +433,39 @@ public final class NoteViewModel {
         }
     }
 
-    /// The Notes compose button opens the capture sheet as at launch. An unused force-new
-    /// choice belongs to the sheet that was dismissed.
+    /// A capture surface is presented. One that follows the window shows its note again: an
+    /// unused force-new choice belongs to the presentation that was dismissed. Any other starts
+    /// blank.
     public func followWindowOnPresentation() {
+        guard followsAppendWindow else {
+            prepareNewCapture()
+            return
+        }
         enqueue { model in
             guard model.mode == .capture, model.draft == nil, model.fieldText.isEmpty, model.recording == .idle
             else { return }
             model.isNewNote = false
             await model.refresh()
+        }
+    }
+
+    /// Makes the capture surface a blank page whose next capture starts a new note. It leaves
+    /// text that is not saved yet, and a recording that runs, as they are.
+    ///
+    /// A press of the record control may follow at once: its recording is sent after this has
+    /// run, so it starts the new note.
+    public func prepareNewCapture() {
+        guard recording == .idle else { return }
+        enqueue { model in
+            // `.starting` is that press, which came after this call and waits behind it.
+            guard model.mode == .capture, model.draft == nil, model.fieldText.isEmpty,
+                model.recording == .idle || model.recording == .starting
+            else { return }
+            model.isNewNote = true
+            model.lastRecording = nil
+            model.recordingEndNotice = nil
+            model.undoOffer = nil
+            model.clearNote()
         }
     }
 
@@ -442,7 +489,16 @@ public final class NoteViewModel {
     private var placement: CapturePlacement {
         switch mode {
         case .note(let id): .named(id)
-        case .capture: isNewNote ? .newNote : .window
+        case .capture:
+            if isNewNote {
+                .newNote
+            } else if followsAppendWindow {
+                .window
+            } else if let id = record?.note.id {
+                .named(id)
+            } else {
+                .newNote
+            }
         }
     }
 

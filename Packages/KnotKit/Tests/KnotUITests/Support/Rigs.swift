@@ -34,8 +34,10 @@ final class PreviewRig {
         return rig
     }
 
-    func capture(surface: CaptureSurface = .app) -> NoteViewModel {
-        NoteViewModel(environment: environment, context: context, surface: surface, announcer: announcer)
+    func capture(surface: CaptureSurface = .app, followsAppendWindow: Bool = true) -> NoteViewModel {
+        NoteViewModel(
+            environment: environment, context: context, surface: surface, followsAppendWindow: followsAppendWindow,
+            announcer: announcer)
     }
 
     /// A capture surface whose presses are timed on `clock`, a clock the test moves itself.

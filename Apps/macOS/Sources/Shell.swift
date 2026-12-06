@@ -15,7 +15,7 @@ import SwiftUI
 final class Shell {
     /// What the window's detail column shows.
     enum Detail: Hashable {
-        /// The capture surface, which follows the append window.
+        /// The capture surface: a new note, or the note it made or recorded last.
         case capture
         /// A note opened from the stream. Its field appends to it (rule 5).
         case note(NoteID)
@@ -68,14 +68,14 @@ final class Shell {
         let environment = composition.environment
         let context = composition.context
         capture = NoteViewModel(
-            environment: environment, context: context, surface: .macWindow, announcer: VoiceOverAnnouncer(),
-            fetchAttachmentMetadata: composition.attachmentMetadata)
+            environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
+            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
         stream = StreamViewModel(environment: environment, context: context)
         search = SearchViewModel(environment: environment, context: context)
         player = PlayerViewModel(player: environment.player)
         let panelModel = NoteViewModel(
-            environment: environment, context: context, surface: .macPanel, announcer: VoiceOverAnnouncer(),
-            fetchAttachmentMetadata: composition.attachmentMetadata)
+            environment: environment, context: context, surface: .macPanel, followsAppendWindow: false,
+            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
         panel = CapturePanel(model: panelModel)
         let recording = MacCaptureCoordinator(
             panel: panel, environment: environment,
@@ -110,7 +110,8 @@ final class Shell {
         guard captureFinished(outgoing) else { return false }
         openNote = NoteViewModel(
             environment: composition.environment, context: composition.context, surface: .macWindow, opening: id,
-            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
+            followsAppendWindow: false, announcer: VoiceOverAnnouncer(),
+            fetchAttachmentMetadata: composition.attachmentMetadata)
         detail = .note(id)
         return true
     }
@@ -307,6 +308,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func mainWindowClosed() {
         shell.leave()
+        // The finished note leaves with the window, so the next one starts blank.
+        shell.capture.prepareNewCapture()
         NSApp.setActivationPolicy(.accessory)
     }
 

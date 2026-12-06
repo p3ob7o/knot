@@ -118,7 +118,7 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     }
 
     func showTyping(_ presentation: PanelPresentation = .typing) {
-        if !isVisible { model.followWindowOnPresentation() }
+        if !isVisible { model.prepareNewCapture() }
         if model.recording == .idle {
             finished = nil
             externalProblem = nil
@@ -243,8 +243,8 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
                 closeTask = nil
                 return
             }
-            // Process the reset before hiding so the next hold sees append-window placement.
-            model.followWindowOnPresentation()
+            // Process the reset before hiding so the next hold starts a new note.
+            model.prepareNewCapture()
             await model.settle()
             guard !Task.isCancelled, model.recording == .idle else {
                 if !Task.isCancelled { closeTask = nil }

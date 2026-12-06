@@ -147,7 +147,7 @@ The handoff is the prototype: [`handoff/`](handoff/README.md), with the design s
 
 For the owner:
 
-1. The name of the button on Notes that brings the capture surface back. The design system calls it New note. In the spec, New note is the control that forces a new note inside the append window, and this button does not: it presents the capture surface as it is at launch, which follows the window. It needs a name of its own for VoiceOver and for the menus.
+1. Settled on 2026-12-06: the button on Notes that brings the capture surface back is New note, as the design system calls it. The owner decided that it always starts a new note, inside the append window too (product spec §3, rule 4), and that Record stands beside it.
 2. The order under "Which source rules".
 3. The five decisions prepared for the design sitting, G2-01 to G2-05, and the review of the brief in pull request 114. `handoff-check.md` says what the handoff implies for each.
 4. Whether the secondary ink is the system's own. The brand book asks for the system's secondary label colour and says itself that it is below 4.5:1 on light paper. The brief asks for 4.5:1, and the accessibility audit that runs in every UI smoke test fails small text below it. Until he rules, the theme keeps a secondary ink that passes the audit.

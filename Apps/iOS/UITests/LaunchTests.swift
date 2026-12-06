@@ -12,7 +12,8 @@ final class KnotIOSLaunchTests: XCTestCase {
     }
 
     /// On `.preview`: Knot launches straight into capture with the field focused, a typed line
-    /// is saved, and the stream shows it.
+    /// is saved, and the stream shows it. New note then opens a blank page, whose line is a
+    /// second note, and opening the first note adds to it.
     @MainActor
     func testLaunchIntoCaptureTypeAndFindTheLineInTheStream() throws {
         let line = "A synthetic line for the stream"
@@ -36,12 +37,74 @@ final class KnotIOSLaunchTests: XCTestCase {
         try assertStreamShows(line, in: app)
         XCTAssertTrue(app.navigationBars["Notes"].exists)
 
-        // Capture follows the window. The earlier line is on the page and typing
-        // goes straight into the new field.
+        // New note opens a blank page inside the append window too, and typing goes straight
+        // into its field.
+        let second = "One more thought"
         app.buttons["shell.compose"].tap()
+        assertCaptureIsReady(in: app)
+        XCTAssertFalse(segment(line, in: app).exists, "The earlier note is not on the capture page.")
+        app.typeText(second)
+        XCTAssertEqual(field.value as? String, second)
+        XCTAssertFalse(segment(line, in: app).exists)
+        try assertStreamShows(second, in: app)
+        let firstRow = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", line)).firstMatch
+        XCTAssertTrue(firstRow.exists, "The first note keeps a row of its own.")
+        XCTAssertFalse(firstRow.label.contains(second))
+
+        // Opening the first note adds to it.
+        let added = "Added to the first note"
+        firstRow.tap()
         XCTAssertTrue(segment(line, in: app).waitForExistence(timeout: limit))
-        app.typeText("One more thought")
-        XCTAssertEqual(field.value as? String, "One more thought")
+        let keyboard = app.keyboards.firstMatch
+        tapCaptureControl(field, named: "Capture field", in: app, keyboardVisible: false, expecting: "the keyboard") {
+            keyboard.exists
+        }
+        app.typeText(added)
+        XCTAssertEqual(field.value as? String, added)
+        XCTAssertTrue(segment(line, in: app).exists)
+        XCTAssertFalse(segment(second, in: app).exists)
+        app.navigationBars.buttons["Notes"].tap()
+        // A row previews its note's latest segment.
+        let grown = NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", line, added)
+        XCTAssertTrue(app.buttons.containing(grown).firstMatch.waitForExistence(timeout: limit))
+    }
+
+    /// One tap on Record, beside New note on Notes, starts a recording in a new note.
+    @MainActor
+    func testRecordsFromNotesWithOneTapIntoANewNote() throws {
+        let line = "A synthetic line before the recording"
+        let app = KnotLauncher.launch(.preview)
+        assertCaptureIsReady(in: app)
+        app.typeText(line)
+        try assertStreamShows(line, in: app)
+
+        let compose = app.buttons["shell.compose"]
+        let record = app.buttons["shell.record"]
+        keepScreenshot("Notes with Record", of: app)
+        XCTAssertEqual(compose.label, "New note")
+        XCTAssertEqual(record.label, "Record")
+        for control in [compose, record] {
+            XCTAssertTrue(control.isHittable, "\(control.label) can be tapped.")
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44, "\(control.label) is at least 44 points wide.")
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44, "\(control.label) is at least 44 points high.")
+        }
+
+        record.tap()
+        XCTAssertTrue(app.staticTexts["Recording. Typing waits until you stop."].waitForExistence(timeout: limit))
+        XCTAssertFalse(app.keyboards.firstMatch.exists)
+        XCTAssertFalse(segment(line, in: app).exists, "The recording does not join the earlier note.")
+        let stop = stopButton(in: app)
+        waitForElapsedTime(on: stop)
+        stop.tap()
+        XCTAssertTrue(segment("a scripted transcript of a recording", in: app).waitForExistence(timeout: limit))
+        XCTAssertFalse(segment(line, in: app).exists)
+
+        showNotes(in: app, keyboardVisible: nil)
+        let transcript = NSPredicate(format: "label CONTAINS %@", "a scripted transcript of a recording")
+        XCTAssertTrue(app.buttons.containing(transcript).firstMatch.waitForExistence(timeout: limit))
+        let first = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", line)).firstMatch
+        XCTAssertTrue(first.exists)
+        XCTAssertFalse(first.label.contains("a scripted transcript"))
     }
 
     @MainActor
@@ -49,8 +112,8 @@ final class KnotIOSLaunchTests: XCTestCase {
         let app = KnotLauncher.launch(.preview)
         assertCaptureIsReady(in: app)
         let keyboard = app.keyboards.firstMatch
-        let record = app.buttons["Record"]
-        let newNote = app.buttons["New note"]
+        let record = captureControl("Record", in: app)
+        let newNote = captureControl("New note", in: app)
         app.typeText("Ask for the roof estimate.")
         XCTAssertTrue(newNote.waitForExistence(timeout: limit))
         XCTAssertTrue(newNote.isHittable)
@@ -114,11 +177,7 @@ final class KnotIOSLaunchTests: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: limit))
         try app.auditAccessibility()
 
-        // The visible elapsed time is the witness that this was a deliberate stop.
-        let elapsed = expectation(
-            for: NSPredicate(format: "label BEGINSWITH %@ AND NOT label ENDSWITH %@", "Stop recording,", "0:00"),
-            evaluatedWith: stop)
-        wait(for: [elapsed], timeout: limit)
+        waitForElapsedTime(on: stop)
         stop.tap()
         XCTAssertTrue(segment("a scripted transcript of a recording", in: app).waitForExistence(timeout: limit))
         try app.auditAccessibility()
@@ -171,13 +230,20 @@ final class KnotIOSLaunchTests: XCTestCase {
         XCTAssertFalse(notice.exists)
         let stop = startRecording(in: app)
         XCTAssertTrue(stop.waitForExistence(timeout: limit))
-        let newNote = app.buttons["New note"]
+        let newNote = captureControl("New note", in: app)
         XCTAssertTrue(newNote.exists)
         XCTAssertFalse(newNote.isEnabled)
         showNotes(in: app, keyboardVisible: false)
 
         XCTAssertTrue(notice.waitForExistence(timeout: limit))
         XCTAssertTrue(stop.waitForNonExistence(timeout: limit))
+        // Record on Notes shows the same recording, and stops it.
+        let record = app.buttons["shell.record"]
+        keepScreenshot("Notes while recording", of: app)
+        XCTAssertTrue(record.label.hasPrefix("Stop recording"))
+        XCTAssertTrue(record.isHittable)
+        XCTAssertGreaterThanOrEqual(record.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(record.frame.height, 44)
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: limit))
         XCTAssertTrue(notice.label.hasPrefix("Recording, "))
         XCTAssertTrue(notice.label.hasSuffix(", Show"))
@@ -185,14 +251,14 @@ final class KnotIOSLaunchTests: XCTestCase {
         try app.auditAccessibility()
 
         notice.tap()
-        XCTAssertTrue(stop.waitForExistence(timeout: limit))
         XCTAssertTrue(app.staticTexts["Recording. Typing waits until you stop."].waitForExistence(timeout: limit))
-        stop.tap()
-        XCTAssertTrue(segment("a scripted transcript of a recording", in: app).waitForExistence(timeout: limit))
-        // Returning to the capture field can restore focus after Stop.
-        showNotes(in: app, keyboardVisible: nil)
-        XCTAssertTrue(app.buttons["shell.compose"].waitForExistence(timeout: limit))
+        showNotes(in: app, keyboardVisible: false)
+        waitForElapsedTime(on: record)
+        record.tap()
         XCTAssertTrue(notice.waitForNonExistence(timeout: limit))
+        XCTAssertTrue(app.buttons["shell.compose"].isHittable, "Stopping on Notes opens no sheet.")
+        let transcript = NSPredicate(format: "label CONTAINS %@", "a scripted transcript of a recording")
+        XCTAssertTrue(app.buttons.containing(transcript).firstMatch.waitForExistence(timeout: limit))
     }
 
     @MainActor
@@ -533,10 +599,41 @@ final class KnotIOSLaunchTests: XCTestCase {
     }
 
     @MainActor
+    private func stopButton(in app: XCUIApplication) -> XCUIElement {
+        captureControl("Stop recording", in: app)
+    }
+
+    /// A control of the capture sheet, by the start of its label. Notes stays in the tree behind
+    /// the sheet, with a New note and a Record of its own.
+    @MainActor
+    private func captureControl(_ label: String, in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@ AND NOT identifier BEGINSWITH %@", label, "shell.")
+        ).firstMatch
+    }
+
+    /// The visible elapsed time is the witness that the stop which follows is a deliberate one.
+    @MainActor
+    private func waitForElapsedTime(on stop: XCUIElement) {
+        let elapsed = expectation(
+            for: NSPredicate(format: "label BEGINSWITH %@ AND NOT label ENDSWITH %@", "Stop recording,", "0:00"),
+            evaluatedWith: stop)
+        wait(for: [elapsed], timeout: limit)
+    }
+
+    @MainActor
+    private func keepScreenshot(_ name: String, of app: XCUIApplication) {
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = name
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
+    @MainActor
     private func startRecording(in app: XCUIApplication) -> XCUIElement {
-        let stop = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Stop recording")).firstMatch
+        let stop = stopButton(in: app)
         tapCaptureControl(
-            app.buttons["Record"], named: "Record", in: app, keyboardVisible: true,
+            captureControl("Record", in: app), named: "Record", in: app, keyboardVisible: true,
             expecting: "Stop recording"
         ) {
             stop.isHittable

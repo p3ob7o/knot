@@ -48,7 +48,8 @@
                     .searchable(text: Binding(get: { loaded.search.query }, set: loaded.search.setQuery))
                     .toolbar(removing: .search)
                     .toolbar {
-                        PhoneNotesToolbar(openSettings: {}, showRecentlyDeleted: {}, showCapture: {})
+                        PhoneNotesToolbar(
+                            openSettings: {}, showRecentlyDeleted: {}, showCapture: {}, toggleRecording: {})
                     }
                     .safeAreaInset(edge: .top) {
                         if let syncQuestion {

@@ -26,17 +26,17 @@ Three promises, in priority order:
 | Note | One entry in the stream: an ordered list of segments and an optional title. |
 | Capture | One act of input: a typing session, a recording, or a drawing. |
 | Segment | What a capture becomes inside a note. There are three kinds: typed, voice and ink. |
-| Append window | A number of minutes, X, set by the user. It decides whether a capture joins the previous note or starts a new one. |
+| Append window | A number of minutes, X, set by the user. It decides whether a capture made outside Knot's own windows joins the previous note or starts a new one (§3, rule 1). |
 | Pending | A segment whose processing is unfinished: still on the watch, or not yet transcribed. A recording whose transcript is there is Ready while cleanup runs (§5). |
 
 ## 3. Notes and the append window
 
 A note is a series of captures made close together.
 
-1. When a capture starts, Knot looks at the most recent capture in this device's copy of the stream. If that capture ended less than X minutes ago, the new one becomes the next segment of the same note. Otherwise it starts a new note.
+1. When a capture that follows the window starts, Knot looks at the most recent capture in this device's copy of the stream. If that capture ended less than X minutes ago, the new one becomes the next segment of the same note. Otherwise it starts a new note. Recordings from the Watch, the Action Button, a widget, a Lock Screen or Control Center control, Siri and Shortcuts follow the window, and so does text from the command line and MCP. A capture started in the app does not (rule 4). The owner decided it on 2026-12-06.
 2. X is a setting, in minutes. The default is 5. Zero turns appending off, so every capture is its own note. The one exception is a capture that ends an open one on the same device (rules 13 and 15): it stays in that capture's note.
 3. The gap runs from the end of the previous capture to the start of the new one. A long recording keeps its note open while it runs. A gap that comes out negative, because a clock moved back, counts as inside the window when it is negative by less than X. A larger negative gap starts a new note.
-4. "New note" forces a new note inside the window. It is one action away wherever the capture surface shows the note: the iPhone and iPad capture surface, the Mac panel and an open note. A capture started from the Action Button, a control, the Watch or a held key follows the window, and its surface shows whether it continues a note or starts a new one, without showing any text. A capture made from inside a note that "New note" closed joins that note, by rule 5, and does not reopen it: the next capture that follows the window still starts a new note.
+4. In the app a new note is a new note, inside the window too: New note and Record on Notes, the capture surface when it opens, the Mac panel and the Mac's held key each start one. While the capture surface stays open on the note it made, or on a recording that began elsewhere, the next capture there adds to that note. "New note" starts another, and is one action away wherever the surface shows a note: the iPhone and iPad capture surface, the Mac panel and an open note. To add to an earlier note, open it (rule 5). A capture started from the Action Button, a control or the Watch follows the window, and its surface shows whether it continues a note or starts a new one, without showing any text. A capture made from inside a note that "New note" closed joins that note, by rule 5, and does not reopen it: the next capture that follows the window still starts a new note.
 5. Capturing from inside an open note always appends to that note, whatever the window says.
 6. Modes mix. A typed line, then a recording, then a sketch, all inside the window, are three segments of one note.
 7. A capture that arrives late, such as a watch recording delivered an hour afterwards, is placed by its own timestamps. With the window at zero it is its own note (rule 2). Otherwise Knot looks at the captures that started before it. If one of them was still running when the late one started, the late one joins that capture's note, as rule 3 keeps a note open while a recording runs, and if several were running, the one that started last decides. If none was running, the earlier capture that ended last decides: when it ended less than X minutes before the late one started, the late one joins its note. The late capture takes its place in the note in time order. When no note qualifies, or rule 10 rules out the one that does, it becomes a new note dated when it was recorded, and Knot looks no further back. A deleted capture counts here as rule 14 says. Existing notes are never regrouped. Late captures that arrive together are placed in the order they started. Those that arrive at different times are placed as they arrive, so two of them can land differently depending on which arrives first.
@@ -58,7 +58,7 @@ A note is a series of captures made close together.
 - Text is saved as you type, at most 150 ms behind the last keystroke. It is saved again whenever the surface hides, the app goes to the background, or the app quits.
 - There is no save button. A typing capture ends when you dismiss the surface, press ⌘↩ or Done, or leave the app. An empty capture leaves nothing in the stream, and text that is only spaces and line breaks is empty.
 - If saving fails, Knot writes the text to a fallback file, shows the capture as failed and retries.
-- If the append window is open, the earlier segments of the note are visible with the field, so you can see what you are adding to. That display follows the window: when the window runs out while the field is still empty, the earlier note leaves the surface. The destination is fixed at the first keystroke and does not change after it.
+- The surface opens blank, whatever the append window says. When a capture on it ends, its segments stay visible with the field, so you can see what you are adding to, until you press New note or dismiss the surface. The destination is fixed at the first keystroke and does not change after it.
 
 ### 4.2 Speaking
 
@@ -145,7 +145,7 @@ Typed and handwritten segments use the same names. A typed segment is Ready. One
 | Action Button, Lock Screen control, Control Center control | Recording starts without opening the app. A Live Activity shows the timer and a stop button. Pressing the same control again also stops it. |
 | Siri and Shortcuts | "New note", "Append to note", "Start recording", "Search notes". Back Tap and automations come through Shortcuts. |
 | A "Search" control or widget | Knot opens on the stream with search focused. |
-| Inside the app | A microphone button beside the text field. |
+| Inside the app | New note and Record beside search on Notes: one tap on Record starts a recording in a new note. A microphone button beside the text field. |
 
 After first unlock, with microphone access and Live Activities on, the Action Button can start recording while the phone is locked and Knot is closed. SP-1 also confirmed locked starts from the Lock Screen and Control Center controls with Knot already running. A locked start from a terminated app via the Lock Screen control is an M2 check. Before first unlock after a restart, iOS asks for the passcode. Press again after unlocking.
 
@@ -218,7 +218,7 @@ Use the foreground Watch app to start recording. WP-19 PR 3 still needs to verif
 - A late capture is marked as arrived until its note is opened, and the stream says once that captures arrived, with a way to go to them.
 - Opening a note shows its segments in order. Text is edited in place as plain text, with Markdown lightly styled. Voice segments have a play control. Ink segments show the drawing.
 - A note is a stack of segments, separated by spacing alone. Each segment is edited on its own, a selection does not cross from one segment into the next, and undo covers the segment being edited. Copying a whole note is one action.
-- New text enters through the capture field, which is the last element of every open note. Capturing in an older note looks the same as capturing in a new one, and with the window open the capture surface is that note with its field focused.
+- New text enters through the capture field, which is the last element of every open note. Capturing in an older note looks the same as capturing in a new one, and a capture surface that shows a note is that note with its field focused.
 - A title is the heading of the note. It is edited in place and can be cleared.
 - "Show original" shows the raw transcript and returns to the text as it was, your edits included.
 - A segment written through the command line or MCP carries a quiet mark. A segment made by a newer Knot says so and asks for an update.
@@ -428,7 +428,7 @@ Applying his changes to A6 and A27 took a reading of each, A38 and A39. He answe
 - **A3.** On a flight you type a line on the iPhone at 14:00 and another on the iPad at 14:02, both offline. After landing you have two notes, one from each device. Knot does not join them, although they are two minutes apart.
 - **A9.** You fix a typo in a segment on the Mac while the iPhone is offline, and you reword the same segment on the iPhone. After they sync, the note shows both versions one after the other, the second marked as a conflict. You delete the one you do not want.
 - **A15.** You edit yesterday's note, and it stays where it was in the stream. A watch recording from yesterday that arrives today appears under yesterday's time, not at the top, so you find it by its time or by search.
-- **A17.** You open the Mac panel at 10:00 and leave it empty until 10:07, then type. The line starts a new note, because the capture began at 10:07, more than five minutes after the previous one ended. Opening the panel did not count.
+- **A17.** You open the Mac panel at 10:00 and leave it empty until 10:07, then type. The line starts a new note, and its capture began at 10:07. Opening the panel did not count.
 - **A19.** You record on the iPhone and close Knot before the transcript is ready. On the Mac the segment shows as pending and is not transcribed there, although the recording has synced. It becomes text when the iPhone finishes, or when you press Retry on the Mac, which moves the work there.
 - **A20.** A recording is being cleaned on the iPhone while you correct a word in its raw transcript on the Mac. Your correction stays. The cleaned text does not replace it, and no conflict copy appears.
 - **A21.** You delete a note on the Mac at 09:00. The iPhone, offline, appends a recording to that note at 09:03. After sync the note stays deleted, and the recording appears as a new note dated 09:03.
@@ -437,7 +437,7 @@ Applying his changes to A6 and A27 took a reading of each, A38 and A39. He answe
 - **A32.** Your agent last read the store at cursor 1840. An hour later a Watch recording from this morning arrives and joins a note from this morning. `knot changes --after 1840` returns that note, although nothing about its time is new.
 - **A33.** An agent replaces a segment's text with a summary. The next day you want your own words back: `knot restore` on that segment returns them.
 - **A25.** You are typing in the capture surface on the iPhone and press the Action Button. The typed line is saved as it stands, and the recording becomes the next segment of the same note. While the recording runs, the text field does not accept typing.
-- **A37.** At 10:00 you record a thought about the roof. At 10:03 you type "buy stamps", and it joins the same note. You open the note and choose "Move to its own note" on that line. It becomes a note of its own dated 10:03, just above the roof note in the stream. At 10:05 you record again, and the recording joins the stamps note, because that line is now the most recent capture. To start afresh you would press "New note".
+- **A37.** At 10:00 you record a thought about the roof. At 10:03 you press the Action Button and say "buy stamps", and it joins the same note. You open the note and choose "Move to its own note" on that line. It becomes a note of its own dated 10:03, just above the roof note in the stream. At 10:05 you press the Action Button again, and the recording joins the stamps note, because that line is now the most recent capture. To start afresh you would press "New note".
 
 ## 17. Where Knot sits
 
