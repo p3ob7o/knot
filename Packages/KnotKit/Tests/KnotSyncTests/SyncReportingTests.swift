@@ -127,10 +127,57 @@ import Testing
             })
         #expect(
             records == [
-                "sync_status state=idle pending=0 last_success_known=false",
-                "sync_status state=fetching",
+                "sync_status state=idle seq=1 pending=0 last_success_known=false",
+                "sync_status state=fetching seq=2",
             ])
         #expect(snapshots.withLock { $0 } == [.idle(lastSuccess: nil), .fetching])
+    }
+
+    @Test func statusSequenceFollowsPublicationEvenWhenLinesArriveInReverse() async throws {
+        let sink = Sink()
+        let updates = SyncStatusUpdates(log: KnotLog(.sync, sink: sink))
+        let firstWrite = AsyncStream.makeStream(of: Void.self)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        defer { releaseFirst.signal() }
+
+        sink.onWrite.withLock {
+            $0 = { [weak sink] in
+                sink?.onWrite.withLock { $0 = nil }
+                firstWrite.continuation.yield(())
+                releaseFirst.wait()
+            }
+        }
+
+        // Block only a dispatch worker, so the suite can time out if the other
+        // publisher cannot acquire the status lock.
+        DispatchQueue.global().async {
+            updates.publish(.sending(remaining: 1))
+            sink.events.continuation.finish()
+        }
+
+        try #require(
+            await SuiteWait.value("the first publisher to enter the sink") {
+                var events = firstWrite.stream.makeAsyncIterator()
+                return await events.next() != nil
+            } == true)
+
+        DispatchQueue.global().async {
+            updates.publish(.off)
+            releaseFirst.signal()
+        }
+
+        let records = try #require(
+            await SuiteWait.value("both status log lines") {
+                var lines: [String] = []
+                for await record in sink.events.stream { lines.append(record.line) }
+                return lines
+            })
+        #expect(
+            records == [
+                "sync_status state=off seq=2",
+                "sync_status state=sending seq=1 pending=1",
+            ])
+        #expect(updates.snapshot.0 == .off)
     }
 
     @Test func fetchCountsInventoryRemovals() async throws {
@@ -205,7 +252,7 @@ import Testing
         #expect(
             records.map(\.line) == [
                 "sync_run_failed code=store_not_open engine_code=7",
-                "sync_status state=failed code=store_not_open",
+                "sync_status state=failed seq=1 code=store_not_open",
                 "sync_run_failed code=store_not_open engine_code=7",
             ])
         #expect(records.map(\.level) == [.error, .notice, .error])

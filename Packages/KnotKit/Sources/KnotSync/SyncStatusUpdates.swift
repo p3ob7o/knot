@@ -7,6 +7,7 @@ import Synchronization
 final class SyncStatusUpdates: Sendable {
     private struct State {
         var status = SyncStatus.off
+        var sequence = 0
         var listeners: [UUID: AsyncStream<SyncStatus>.Continuation] = [:]
         var activePasses = 0
         var lastFailure: SyncDiagnosticsReport.Failure?
@@ -35,32 +36,34 @@ final class SyncStatusUpdates: Sendable {
     }
 
     func publish(_ status: SyncStatus, repeatCurrent: Bool = false, diagnostics: SyncDiagnostics? = nil) {
-        let changed = state.withLock {
-            let changed = $0.status != status
-            guard changed || repeatCurrent else { return false }
-            $0.status = status
-            for listener in $0.listeners.values { listener.yield(status) }
-            return changed
+        let sequence = state.withLock { state -> Int? in
+            let changed = state.status != status
+            guard changed || repeatCurrent else { return nil }
+            state.status = status
+            if changed { state.sequence += 1 }
+            for listener in state.listeners.values { listener.yield(status) }
+            return changed ? state.sequence : nil
         }
-        if changed { logStatus(status, diagnostics: diagnostics) }
+        if let sequence { logStatus(status, sequence: sequence, diagnostics: diagnostics) }
     }
 
-    private func logStatus(_ status: SyncStatus, diagnostics: SyncDiagnostics?) {
+    private func logStatus(_ status: SyncStatus, sequence: Int, diagnostics: SyncDiagnostics?) {
         let words = SyncStatusWords(status)
+        let seq = LogField.number("seq", sequence)
         if let diagnostics {
             let pending = LogField.number("pending", diagnostics.pending)
             let success = LogField.flag("last_success_known", diagnostics.lastSyncAt != nil)
             if let error = words.error {
-                log.log(.notice, words.event, pending, success, .code(error))
+                log.log(.notice, words.event, seq, pending, success, .code(error))
             } else {
-                log.log(.notice, words.event, pending, success)
+                log.log(.notice, words.event, seq, pending, success)
             }
         } else if case .sending(let remaining) = status {
-            log.log(.notice, words.event, .number("pending", remaining))
+            log.log(.notice, words.event, seq, .number("pending", remaining))
         } else if let error = words.error {
-            log.log(.notice, words.event, .code(error))
+            log.log(.notice, words.event, seq, .code(error))
         } else {
-            log.log(.notice, words.event)
+            log.log(.notice, words.event, seq)
         }
     }
 
