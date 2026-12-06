@@ -145,9 +145,9 @@ extension SyncStoreTests {
             }
         }
         try await fetchKnownRecords(pairs.flatMap { $0 }, sync: replica.sync, generation: replica.generation)
-        try await fetchKnownRecords([], inventory: true, sync: replica.sync, generation: replica.generation)
         let question = SyncQuestion.largeDelete(notes: 2, ofTotal: 2)
-        #expect(try await replica.sync.question() == question)
+        try await fetchKnownRecords(
+            [], inventory: true, legacyPause: question, sync: replica.sync, generation: replica.generation)
         try await replica.sync.answer(question, .upload, generation: replica.generation)
         let initialSend = try await replica.sync.beginSend(generation: replica.generation)
         let initial = try await replica.pending(initialSend)
@@ -293,11 +293,41 @@ extension SyncStoreTests {
     }
 
     func fetchKnownRecords(
-        _ records: [SyncFetchedRecord], inventory: Bool = false, sync: SyncRepository, generation: SyncGeneration
+        _ records: [SyncFetchedRecord], inventory: Bool = false, legacyPause: SyncQuestion? = nil,
+        sync: SyncRepository, generation: SyncGeneration
     ) async throws {
         let fetch = try await sync.beginFetch(fullInventory: inventory, generation: generation)
         _ = try await sync.applyFetchedBatch(records, fetch: fetch, generation: generation)
-        _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        if let legacyPause {
+            try await stageLegacyLargeDelete(legacyPause, fetch: fetch, using: sync, generation: generation)
+        } else {
+            _ = try await sync.settleFetch(fetch, everyZoneSucceeded: true, generation: generation)
+        }
+    }
+
+    /// The earlier build reconciled inventory before persisting its pause and kept the staging.
+    func stageLegacyLargeDelete(
+        _ question: SyncQuestion, fetch: UUID, using sync: SyncRepository, generation: SyncGeneration,
+        opaqueInventoryZones: Set<String> = []
+    ) async throws {
+        try await sync.write { tx, control in
+            _ = try control.checked(generation)
+            #expect(control.fetchID == fetch.uuidString)
+            if control.inventory {
+                let zone = try #require(try control.activeZone())
+                let partition = try #require(control.partition)
+                let merge = SyncMerge(tx: tx, zone: zone, fetchID: fetch.uuidString, inventory: true)
+                let horizon = try merge.inventoryHorizon(observed: control.state()?["newest_server_date"])
+                if let horizon { try merge.holdMissingInventory(at: Date(stored: horizon)) }
+                try merge.holdMissingOpaqueRecords(in: opaqueInventoryZones, newest: horizon)
+                try tx.db.execute(
+                    sql: """
+                        UPDATE sync_state SET inventory_zone_identity = NULL
+                        WHERE account_digest = ? AND environment = ?
+                        """, arguments: partition)
+            }
+            try control.setQuestion(question)
+        }
     }
 
     func fetchKnownFields(in replica: Replica) async throws -> [SyncFetchedRecord] {
