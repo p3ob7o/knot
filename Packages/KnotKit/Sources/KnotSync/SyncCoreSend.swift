@@ -16,6 +16,11 @@ extension SyncCore {
         }
     }
 
+    private struct SendCounts {
+        var sent = 0
+        var rejected = 0
+    }
+
     private struct Outgoing: Sendable {
         enum Source: Sendable {
             case known(SyncPendingRecord)
@@ -44,18 +49,24 @@ extension SyncCore {
     func send(_ scope: StreamScope, generation: SyncGeneration) async throws(KnotError) -> SendRecovery? {
         let send = try await repository.beginSend(generation: generation)
         let recovery: SendRecovery?
+        var counts = SendCounts()
         do throws(KnotError) {
-            recovery = try await sendPending(in: scope, send: send, generation: generation)
+            recovery = try await sendPending(in: scope, send: send, generation: generation, counts: &counts)
         } catch {
             try? await repository.endSend(send, generation: generation)
             throw error
         }
         try await repository.endSend(send, generation: generation)
+        if recovery == nil {
+            updates.log.log(
+                .notice, "sync_send_completed", .number("records_sent", counts.sent),
+                .number("records_rejected", counts.rejected))
+        }
         return recovery
     }
 
     private func sendPending(
-        in scope: StreamScope, send: UUID, generation: SyncGeneration
+        in scope: StreamScope, send: UUID, generation: SyncGeneration, counts: inout SendCounts
     ) async throws(KnotError) -> SendRecovery? {
         do throws(KnotError) {
             while true {
@@ -78,13 +89,13 @@ extension SyncCore {
                 if pending.isEmpty { break }
                 var batch: [Outgoing] = []
                 for entry in pending { batch.append(try Outgoing(entry)) }
-                try await sendBatch(batch, in: scope, send: send, generation: generation)
+                try await sendBatch(batch, in: scope, send: send, generation: generation, counts: &counts)
             }
         } catch  where error.code == KnotError.syncUnknownItem.code {
             return .unknownItem
         }
         do throws(KnotError) {
-            try await sendOpaque(in: scope, send: send, generation: generation)
+            try await sendOpaque(in: scope, send: send, generation: generation, counts: &counts)
         } catch  where error.code == KnotError.syncUnknownItem.code {
             return .unknownItem
         } catch  where error.code == KnotError.syncServerRecordChanged.code {
@@ -95,7 +106,9 @@ extension SyncCore {
         return nil
     }
 
-    private func sendOpaque(in scope: StreamScope, send: UUID, generation: SyncGeneration) async throws(KnotError) {
+    private func sendOpaque(
+        in scope: StreamScope, send: UUID, generation: SyncGeneration, counts: inout SendCounts
+    ) async throws(KnotError) {
         let byteBudget = 1_500_000
         var cursor: SyncOpaqueKey?
         while true {
@@ -109,7 +122,7 @@ extension SyncCore {
                 let outgoing = try Outgoing(record)
                 let size = outgoing.change.fieldBytes
                 if !batch.isEmpty && size > byteBudget - bytes {
-                    try await sendBatch(batch, in: scope, send: send, generation: generation)
+                    try await sendBatch(batch, in: scope, send: send, generation: generation, counts: &counts)
                     batch.removeAll(keepingCapacity: true)
                     bytes = 0
                 }
@@ -117,14 +130,14 @@ extension SyncCore {
                 bytes += min(size, byteBudget - bytes)
             }
             if !batch.isEmpty {
-                try await sendBatch(batch, in: scope, send: send, generation: generation)
+                try await sendBatch(batch, in: scope, send: send, generation: generation, counts: &counts)
             }
             cursor = last.key
         }
     }
 
     private func sendBatch(
-        _ batch: [Outgoing], in scope: StreamScope, send: UUID, generation: SyncGeneration
+        _ batch: [Outgoing], in scope: StreamScope, send: UUID, generation: SyncGeneration, counts: inout SendCounts
     ) async throws(KnotError) {
         try checkFence(generation)
         guard try await repository.question() == nil else { throw KnotError.cancelled }
@@ -137,12 +150,19 @@ extension SyncCore {
                 try await requireInventory(generation: generation)
             } else if error.code == KnotError.syncLimitExceeded.code {
                 try checkFence(generation)
-                try await split(batch, in: scope, send: send, generation: generation)
+                try await split(batch, in: scope, send: send, generation: generation, counts: &counts)
                 return
             }
             throw error
         }
         try checkFence(generation)
+        for outgoing in batch {
+            switch (outgoing.change, response[outgoing.change.address]) {
+            case (.save, .saved), (.delete, .deleted): counts.sent += 1
+            case (_, .rejected): counts.rejected += 1
+            default: break
+            }
+        }
         var sent: [SyncSentRecord] = []
         var limited: [Outgoing] = []
         var failure: KnotError?
@@ -177,14 +197,14 @@ extension SyncCore {
         }
         if let failure { throw failure }
         if limited.count == batch.count {
-            try await split(batch, in: scope, send: send, generation: generation)
+            try await split(batch, in: scope, send: send, generation: generation, counts: &counts)
         } else if !limited.isEmpty {
-            try await sendBatch(limited, in: scope, send: send, generation: generation)
+            try await sendBatch(limited, in: scope, send: send, generation: generation, counts: &counts)
         }
     }
 
     private func split(
-        _ batch: [Outgoing], in scope: StreamScope, send: UUID, generation: SyncGeneration
+        _ batch: [Outgoing], in scope: StreamScope, send: UUID, generation: SyncGeneration, counts: inout SendCounts
     ) async throws(KnotError) {
         if batch.count == 1 {
             try checkFence(generation)
@@ -197,8 +217,8 @@ extension SyncCore {
             return
         }
         let middle = batch.count / 2
-        try await sendBatch(Array(batch[..<middle]), in: scope, send: send, generation: generation)
-        try await sendBatch(Array(batch[middle...]), in: scope, send: send, generation: generation)
+        try await sendBatch(Array(batch[..<middle]), in: scope, send: send, generation: generation, counts: &counts)
+        try await sendBatch(Array(batch[middle...]), in: scope, send: send, generation: generation, counts: &counts)
     }
 
     private func isolate(_ record: SyncPendingRecord, generation: SyncGeneration) async throws(KnotError) {

@@ -81,6 +81,7 @@ import Testing
         let signedOut = try await replica.sync.transitionAccount(
             nil, environment: .development, generation: replica.generation)
         #expect(try await replica.notes.storeMetadata().lastSyncedAt == nil)
+        #expect(try await replica.sync.hasBoundAccount())
 
         let signedIn = try await replica.sync.transitionAccount(
             "synthetic-first", environment: .development, generation: signedOut)

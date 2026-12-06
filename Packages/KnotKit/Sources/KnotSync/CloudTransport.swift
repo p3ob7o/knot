@@ -15,14 +15,15 @@ actor CloudTransport: SyncTransport {
     let database: CKDatabase
     private let environment: SyncEnvironment
     private let repository: SyncRepository
-    private let wake: @Sendable () -> Void
+    private let wake: @Sendable (SyncWakeCause) -> Void
     private let accountChanged: @Sendable (UUID, SyncQuestion) -> Void
     private var session: Session?
     private var lifetime = UUID()
 
     init(
         container: CKContainer, environment: SyncEnvironment, repository: SyncRepository,
-        wake: @escaping @Sendable () -> Void, accountChanged: @escaping @Sendable (UUID, SyncQuestion) -> Void
+        wake: @escaping @Sendable (SyncWakeCause) -> Void,
+        accountChanged: @escaping @Sendable (UUID, SyncQuestion) -> Void
     ) {
         self.container = container
         database = container.privateCloudDatabase

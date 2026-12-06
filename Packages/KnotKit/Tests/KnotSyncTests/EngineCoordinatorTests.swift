@@ -34,11 +34,11 @@ struct EngineCoordinatorTests {
     }
 
     @Test func scheduledFetchCoalescesWithPreparedReceiverAndWakesOnZoneLoss() async throws {
-        let wakes = Mutex(0)
+        let wakes = Mutex<[SyncWakeCause]>([])
         let states = Mutex<[Data]>([])
         let coordinator = EngineCoordinator(
             epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 },
-            wake: { wakes.withLock { $0 += 1 } }, accountChanged: { _, _ in })
+            wake: { cause in wakes.withLock { $0.append(cause) } }, accountChanged: { _, _ in })
         try await coordinator.startFetch(
             inventory: false, checkpoint: { value in states.withLock { $0.append(value) } }, receive: { _ in })
         await coordinator.beganFetch(scheduled: true)
@@ -47,7 +47,7 @@ struct EngineCoordinatorTests {
         try await coordinator.endFetch(operationError: nil)
         await coordinator.receivedState(Data([1]))
         #expect(states.withLock { $0 } == [Data([1])])
-        #expect(wakes.withLock { $0 } == 1)
+        #expect(wakes.withLock { $0 } == [.scheduledZoneLoss])
         await coordinator.invalidate()
         await coordinator.receivedState(Data([2]))
         #expect(states.withLock { $0 } == [Data([1])])
@@ -164,7 +164,7 @@ struct EngineCoordinatorTests {
     @Test func offerRemovesOutOfScopeRecordsAndRejectsLateAcknowledgements() async throws {
         let accounts = Mutex<[SyncQuestion]>([])
         let coordinator = EngineCoordinator(
-            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: {},
+            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: { _ in },
             accountChanged: { _, question in accounts.withLock { $0.append(question) } })
         let accepted = WireRecord.identity(UUID())
         let other = WireAddress(.note, UUID().uuidString)
@@ -269,7 +269,7 @@ struct EngineCoordinatorTests {
         let repository = reader.store.sync
         let coordinator = EngineCoordinator(
             epoch: UUID(), expectedAccount: "synthetic-account",
-            pendingCount: { () throws(KnotError) in try await repository.diagnostics().pending }, wake: {},
+            pendingCount: { () throws(KnotError) in try await repository.diagnostics().pending }, wake: { _ in },
             accountChanged: { _, _ in })
         #expect(try await coordinator.pendingWork() == false)
         let receipt = try await writer.capture("Synthetic capture written by a second SQLite writer")
@@ -329,7 +329,7 @@ struct EngineCoordinatorTests {
         let (accountEvents, accountContinuation) = AsyncStream<(UUID, SyncQuestion, Bool)>.makeStream()
         let expectedEpoch = UUID()
         let callbacks = LiveSyncEngine.DetachedCallbacks.make(
-            wake: { wakeContinuation.yield(DelegateCallbackContext.inCallback) },
+            wake: { _ in wakeContinuation.yield(DelegateCallbackContext.inCallback) },
             accountChanged: { epoch, question in
                 accountContinuation.yield((epoch, question, DelegateCallbackContext.inCallback))
             })
@@ -360,7 +360,7 @@ struct EngineCoordinatorTests {
 
     private func makeCoordinator() -> EngineCoordinator {
         EngineCoordinator(
-            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: {},
+            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: { _ in },
             accountChanged: { _, _ in })
     }
 }

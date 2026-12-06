@@ -45,11 +45,39 @@ public enum KnotSyncLive {
     }
 
     public static func appCameForward(_ engine: any SyncEngine) async {
-        await (engine as? LiveSyncEngine)?.wake()
+        await (engine as? LiveSyncEngine)?.wake(.appForeground)
     }
 
     public static func close(_ engine: any SyncEngine) async {
         await (engine as? LiveSyncEngine)?.close()
+    }
+
+    public static func diagnostics(
+        _ engine: any SyncEngine, gateOpen: Bool, settings: any SettingsStore, repository: SyncRepository?
+    ) async -> SyncDiagnosticsReport {
+        let live = engine as? LiveSyncEngine
+        let status: SyncStatus
+        let failure: SyncDiagnosticsReport.Failure?
+        if let live {
+            (status, failure) = live.diagnosticsSnapshot
+        } else {
+            var statuses = engine.statusUpdates().makeAsyncIterator()
+            status = await statuses.next() ?? .off
+            failure = nil
+        }
+
+        let setting = (try? await settings.load()).map { SyncDiagnosticsReport.SwitchSetting($0.syncEnabled) }
+        let words = SyncStatusWords(status)
+        let storedQuestion = try? await repository?.question()
+        let question = (words.question ?? storedQuestion)?.diagnosticsWords
+        let counts = try? await repository?.diagnostics()
+        let accountBound = try? await repository?.hasBoundAccount()
+        return SyncDiagnosticsReport(
+            liveEngine: live != nil, gateOpen: gateOpen, switchSetting: setting, status: words.state,
+            question: question?.code, zoneLoss: question?.loss,
+            statusErrorCode: words.error.map(SyncDiagnosticsReport.Failure.word(for:)), lastFailure: failure,
+            pending: counts?.pending, synced: counts?.synced, recordTooLarge: counts?.recordTooLarge,
+            lastSyncAt: counts?.lastSyncAt, accountBound: accountBound)
     }
 
     public static func assetMetadataLookup(_ engine: any SyncEngine)
