@@ -38,9 +38,19 @@ final class WatchLauncherTimelineTests: XCTestCase {
         XCTAssertEqual(failed.symbol, "exclamationmark.triangle.fill")
         XCTAssertFalse(failed.showsMark)
 
+        let multipleFailed = WatchLauncherEntry(date: date, failed: 2)
+        XCTAssertEqual(String(localized: multipleFailed.title), "2 need you")
+        XCTAssertEqual(multipleFailed.symbol, failed.symbol)
+        XCTAssertFalse(multipleFailed.showsMark)
+
         let mixed = WatchLauncherEntry(date: date, waiting: 2, failed: 1)
         XCTAssertEqual(String(localized: mixed.title), "2 waiting, 1 needs you")
         XCTAssertEqual(mixed.symbol, failed.symbol)
         XCTAssertFalse(mixed.showsMark)
+
+        let mixedMultiple = WatchLauncherEntry(date: date, waiting: 2, failed: 2)
+        XCTAssertEqual(String(localized: mixedMultiple.title), "2 waiting, 2 need you")
+        XCTAssertEqual(mixedMultiple.symbol, failed.symbol)
+        XCTAssertFalse(mixedMultiple.showsMark)
     }
 }

@@ -48,8 +48,14 @@ struct WatchLauncherEntry: TimelineEntry {
     var title: LocalizedStringResource {
         if recordingIsUnknown { return "Knot" }
         if startedAt != nil { return "Recording" }
-        if failed > 0, waiting > 0 { return "\(waiting) waiting, \(failed) needs you" }
-        if failed > 0 { return "\(failed) needs you" }
+        if failed > 0, waiting > 0 {
+            return failed == 1
+                ? "\(waiting) waiting, \(failed) needs you"
+                : "\(waiting) waiting, \(failed) need you"
+        }
+        if failed > 0 {
+            return failed == 1 ? "\(failed) needs you" : "\(failed) need you"
+        }
         if waiting > 0 { return "\(waiting) waiting" }
         return "Record"
     }

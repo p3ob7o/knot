@@ -96,7 +96,7 @@ struct RecordControlLabel: View {
         Label {
             Text(isRecording ? "Recording" : "Record")
         } icon: {
-            Image(systemName: isRecording ? "stop.fill" : "mic")
+            Image(systemName: isRecording ? "mic.fill" : "mic")
                 .foregroundStyle(isRecording ? Color.red : Color.primary)
         }
     }

@@ -14,24 +14,44 @@ struct RecordingLiveActivity: Widget {
             let presentation = RecordingPresentation(context: context)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(presentation.title)
-                            .font(.headline)
-                        if presentation.isRecording {
+                    if presentation.isRecording {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(presentation.title)
+                                .font(.headline)
                             presentation.timer
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
+                    } else {
+                        presentation.symbol.accessibilityHidden(true)
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    presentation.action(openURL: Self.captureURL)
+                    if presentation.isRecording {
+                        presentation.action(openURL: Self.captureURL)
+                    }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    if let detail = presentation.detail {
-                        Text(detail)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                    if presentation.isRecording {
+                        if let detail = presentation.detail {
+                            Text(detail)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        HStack(spacing: Spacing.designed.space3) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(presentation.title)
+                                    .font(.headline)
+                                if let detail = presentation.detail {
+                                    Text(detail)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            presentation.action(openURL: Self.captureURL)
+                        }
                     }
                 }
             } compactLeading: {
@@ -152,7 +172,7 @@ private struct RecordingPresentation {
             let reason = Self.stopReason(state.failureCode)
             title = "Saved"
             compactTitle = reason == nil ? title : "Stopped"
-            detail = reason ?? "Saved, text on its way"
+            detail = reason ?? "Text is on its way."
             systemImage = "checkmark"
         case .failed where state.failureCode == RecordingEnding.discarded.rawValue:
             title = "Too short. Nothing was kept."
