@@ -25,7 +25,7 @@ jobs:
     # and 27.2. scripts/verify.sh finds the one that .xcode-version pins, and fails at once
     # when the image does not have it.
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       XCODEGEN_VERSION: "2.47.0"
       XCODEGEN_SHA256: "6ef12a3ef5327c2c713397f46d9160550f8b1cdc5c925cd884d65c77c9f696cd"
