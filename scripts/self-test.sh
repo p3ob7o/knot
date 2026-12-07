@@ -3310,7 +3310,7 @@ def sign(path, entitlements):
 
 if command == "archive":
     family, level, build = args
-    broken = os.environ.get("KNOT_RL_MAC_BREAK", "")
+    broken = set(filter(None, os.environ.get("KNOT_RL_MAC_BREAK", "").split(",")))
     archive = folder + "/Knot-mac.xcarchive"
     contents = archive + "/Products/Applications/Knot.app/Contents"
     resources = contents + "/Resources"
@@ -3325,44 +3325,52 @@ if command == "archive":
                 DTXcodeBuild=os.environ["KNOT_RL_XCODE_BUILD"], ITSAppUsesNonExemptEncryption=False,
                 NSMicrophoneUsageDescription="Synthetic capture.", KnotCloudContainer="iCloud." + base,
                 KnotAppGroup=base if family == "dev" else "group." + base)
-    if broken == "roles":
+    if "roles" in broken:
         info.update(CFBundleDisplayName="", LSApplicationCategoryType="", DTPlatformName="iphoneos", KnotAppGroup="wrong")
         os.makedirs(contents + "/PlugIns/Unexpected.appex")
-    if broken == "metadata":
+    if "metadata" in broken:
         info.update(DTXcodeBuild="wrong", ITSAppUsesNonExemptEncryption=True)
         del info["NSMicrophoneUsageDescription"]
-    if broken != "icons":
+    if "icons" not in broken:
         with open(fx + "/mac.plist", "rb") as file:
             info.update(plistlib.load(file))
     write(contents + "/Info.plist", info)
     shutil.copy(fx + "/plain", contents + "/MacOS/Knot")
     shutil.copytree(fx + "/mac", resources)
-    privacy = dict(NSPrivacyTracking=broken == "privacy", NSPrivacyCollectedDataTypes=[],
-                   NSPrivacyAccessedAPITypes=[] if broken == "privacy" else [
+    privacy = dict(NSPrivacyTracking="privacy" in broken, NSPrivacyCollectedDataTypes=[],
+                   NSPrivacyAccessedAPITypes=[] if "privacy" in broken else [
                        dict(NSPrivacyAccessedAPIType="NSPrivacyAccessedAPICategoryUserDefaults",
                             NSPrivacyAccessedAPITypeReasons=["CA92.1"])])
     write(resources + "/PrivacyInfo.xcprivacy", privacy)
-    if broken != "privacy":
+    if "privacy" not in broken:
         grdb = resources + "/GRDB_GRDB.bundle/Contents/Resources"
         os.makedirs(grdb)
         write(grdb + "/PrivacyInfo.xcprivacy", privacy)
-    if broken == "no-tool":
+    if "no-tool" in broken:
         sys.exit(0)
     tool_info = dict(metadata, CFBundleIdentifier=base + ".cli",
                      KnotAppGroup=base if family == "dev" else "group." + base,
                      KnotSyncAvailable="NO" if family == "dev" else "YES")
-    if broken == "tool-plist":
+    if "tool-plist" in broken:
         tool_info.update(CFBundleVersion="1", CFBundleShortVersionString="0.2.0", KnotFlavour="other",
                          KnotMilestoneLevel="M3", KnotAppGroup="wrong", KnotSyncAvailable="wrong")
-    if broken == "tool-milestone":
+    if "tool-milestone" in broken:
         tool_info["CFBundleIdentifier"] = "com.p3ob7o.knot.cli"
     write(archive + "/tool.plist", tool_info)
-    with open(archive + "/main.c", "w") as file:
-        file.write("int main(void) { return 0; }\n")
-    source = fx + "/mic.c" if broken == "metadata" else archive + "/main.c"
-    run("xcrun", "clang", source, "-framework", "AVFAudio", "-o", tool,
-        "-Wl,-sectcreate,__TEXT,__info_plist," + archive + "/tool.plist")
-    if broken == "debug":
+    cached_tool = "%s/mac-tool-%s-%s-%s" % (fx, family, level, build)
+    if not broken and os.path.isfile(cached_tool):
+        shutil.copy(cached_tool, tool)
+    else:
+        with open(archive + "/main.c", "w") as file:
+            file.write("int main(void) { return 0; }\n")
+        source = fx + "/mic.c" if "metadata" in broken else archive + "/main.c"
+        run("xcrun", "clang", source, "-framework", "AVFAudio", "-o", tool,
+            "-Wl,-sectcreate,__TEXT,__info_plist," + archive + "/tool.plist")
+        if not broken:
+            tmp_tool = "%s.%d" % (cached_tool, os.getpid())
+            shutil.copy(tool, tmp_tool)
+            os.replace(tmp_tool, cached_tool)
+    if "debug" in broken:
         open(contents + "/MacOS/__preview.dylib", "w").close()
         shutil.copy(fx + "/debug", contents + "/MacOS/other")
     if not broken:
@@ -3370,7 +3378,7 @@ if command == "archive":
 
 elif command == "export":
     archive, key_id = args
-    broken = os.environ.get("KNOT_RL_MAC_EXPORT_BREAK", "")
+    broken = set(filter(None, os.environ.get("KNOT_RL_MAC_EXPORT_BREAK", "").split(",")))
     work = folder + "/stage"
     payload = work + "/payload"
     app = payload + "/Knot.app"
@@ -3381,11 +3389,11 @@ elif command == "export":
     sandbox = {"com.apple.security.app-sandbox": True,
                "com.apple.security.application-groups": ["group.com.p3ob7o.knot"]}
     tool_entitlements = dict(sandbox)
-    if broken == "tool-group":
+    if "tool-group" in broken:
         tool_entitlements["com.apple.security.application-groups"] = ["group.com.example"]
-    if broken == "tool-debug":
+    if "tool-debug" in broken:
         tool_entitlements["com.apple.security.get-task-allow"] = False
-    if broken == "tool-sandbox":
+    if "tool-sandbox" in broken:
         del tool_entitlements["com.apple.security.app-sandbox"]
     sign(tool, tool_entitlements)
     app_entitlements = dict(sandbox, **{
@@ -3397,17 +3405,17 @@ elif command == "export":
         "com.apple.developer.icloud-container-identifiers": ["iCloud.com.p3ob7o.knot"],
         "com.apple.developer.icloud-services": ["CloudKit"],
     })
-    if broken == "app-sandbox":
+    if "app-sandbox" in broken:
         del app_entitlements["com.apple.security.app-sandbox"]
-    if broken == "app-audio":
+    if "app-audio" in broken:
         del app_entitlements["com.apple.security.device.audio-input"]
-    if broken == "app-files":
+    if "app-files" in broken:
         del app_entitlements["com.apple.security.files.user-selected.read-write"]
-    if broken == "app-icloud-services":
+    if "app-icloud-services" in broken:
         del app_entitlements["com.apple.developer.icloud-services"]
-    if broken == "app-debug":
+    if "app-debug" in broken:
         app_entitlements["get-task-allow"] = True
-    if broken == "app-id-fallback":
+    if "app-id-fallback" in broken:
         del app_entitlements["com.apple.application-identifier"]
         app_entitlements["application-identifier"] = team + ".com.p3ob7o.knot"
     with open(fx + "/signer.der", "rb") as file:
@@ -3421,21 +3429,21 @@ elif command == "export":
     profile_entitlements["com.apple.developer.icloud-services"] = "*"
     profile = dict(TeamIdentifier=[team], ApplicationIdentifierPrefix=[team],
                    Entitlements=profile_entitlements, DeveloperCertificates=[leaf])
-    if broken == "mac-devices":
+    if "mac-devices" in broken:
         profile["ProvisionedDevices"] = []
-    if broken == "enterprise":
+    if "enterprise" in broken:
         profile["ProvisionsAllDevices"] = True
-    if broken == "mac-unallowed":
+    if "mac-unallowed" in broken:
         del profile["Entitlements"]["com.apple.security.application-groups"]
     write(work + "/profile.plist", profile)
-    if broken != "no-profile":
+    if "no-profile" not in broken:
         run("/usr/bin/openssl", "smime", "-sign", "-binary", "-nodetach", "-signer", fx + "/signer.pem",
             "-inkey", fx + "/signer.key", "-in", work + "/profile.plist", "-outform", "der",
             "-out", contents + "/embedded.provisionprofile")
     sign(app, app_entitlements)
-    if broken == "tool-profile":
+    if "tool-profile" in broken:
         shutil.copy(contents + "/embedded.provisionprofile", contents + "/MacOS/embedded.provisionprofile")
-    if broken == "mac-tampered":
+    if "mac-tampered" in broken:
         with open(tool, "ab") as file:
             file.write(b"changed after signing")
     run("/usr/bin/pkgbuild", "--root", payload, "--install-location", "/Applications",
@@ -3693,8 +3701,8 @@ cat >"$rl/stub/codesign" <<'SH'
 #!/bin/bash
 part="${@: -1}"
 team=$KNOT_RL_TEAM leaf=$KNOT_RL_FIXTURES/signer.der
-[[ $KNOT_RL_MAC_EXPORT_BREAK == tool-team && $part == */MacOS/knot-cli ]] && team="other-$team"
-[[ $KNOT_RL_MAC_EXPORT_BREAK == app-team && $part == */unpacked/*/Knot.app ]] && team="other-$team"
+[[ $KNOT_RL_MAC_EXPORT_BREAK == *tool-team* && $part == */MacOS/knot-cli ]] && team="other-$team"
+[[ $KNOT_RL_MAC_EXPORT_BREAK == *app-team* && $part == */unpacked/*/Knot.app ]] && team="other-$team"
 [[ $KNOT_RL_EXPORT_BREAK == *signer-team* && $part == */Watch/Knot.app ]] && team=AA1BB2CC3D
 [[ $KNOT_RL_EXPORT_BREAK == *archive-team* && $part == */candidate/* ]] && team=AA1BB2CC3D
 [[ $KNOT_RL_EXPORT_BREAK == *other-leaf* && $part == */Widgets-iOS.appex ]] && leaf=$KNOT_RL_FIXTURES/other.der
@@ -3702,7 +3710,7 @@ if [[ $1 == -dv ]]; then
     /usr/bin/codesign -dv "$part" >/dev/null 2>&1 || exit 1
     ident="com.p3ob7o.knot"
     [[ $part == */MacOS/knot-cli ]] && ident="com.p3ob7o.knot.cli"
-    [[ $KNOT_RL_MAC_EXPORT_BREAK == tool-ident && $part == */MacOS/knot-cli ]] && ident="com.p3ob7o.knot.wrong"
+    [[ $KNOT_RL_MAC_EXPORT_BREAK == *tool-ident* && $part == */MacOS/knot-cli ]] && ident="com.p3ob7o.knot.wrong"
     printf 'Executable=%s\nIdentifier=%s\nTeamIdentifier=%s\n' "$part" "$ident" "$team" >&2
     exit 0
 fi
@@ -3717,7 +3725,7 @@ cat >"$rl/stub/pkgutil" <<'SH'
 #!/bin/bash
 echo "pkgutil $*" >>"$KNOT_RL_RECORD"
 if [[ $1 == --check-signature ]]; then
-    [[ -f $2 && $KNOT_RL_MAC_EXPORT_BREAK != bad-package-signature ]]
+    [[ -f $2 && $KNOT_RL_MAC_EXPORT_BREAK != *bad-package-signature* ]]
 else
     exec /usr/sbin/pkgutil "$@"
 fi
@@ -3827,16 +3835,177 @@ rl_lacks() { rl_none -F -e "$2" "$rl/$1.out"; } # rl_lacks <name> <text>: the ru
 # The run's folder, from the line that names it, and whether its tmp/ is gone: read right after the
 # run, before a later run could sweep it.
 rl_folder() { sed -n -E 's/^release: the run.s folder is \.build\/release\/([^,]+), its log release\.log$/\1/p' "$rl/$1.out" | head -n 1; }
-rl_tmp() { local f; f="$(rl_folder "$1")"; if [[ -z $f ]]; then echo "no-folder"; elif [[ -e $rl/tree/.build/release/$f/tmp ]]; then echo "tmp-left"; else echo "tmp-gone"; fi; }
+rl_tmp() { local f tree="${RL_TREE:-$rl/tree}"; f="$(rl_folder "$1")"; if [[ -z $f ]]; then echo "no-folder"; elif [[ -e $tree/.build/release/$f/tmp ]]; then echo "tmp-left"; else echo "tmp-gone"; fi; }
 # Nothing a run printed or left in the tree holds a value of the key or the made-up team, Knot.ipa
 # aside, whose signatures name the team as every signed app does: grep must say "no match",
 # status 1; an error of its own is no clean search.
 rl_clean() {
-    local status=0
-    grep -r -i -F --exclude=Knot.ipa --exclude=Knot.pkg -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" \
-        "$rl/$1.out" "$rl/tree/.build/release" >/dev/null 2>&1 || status=$?
+    local status=0 folder="" tree="${RL_TREE:-$rl/tree}"
+    folder="$(rl_folder "$1")"
+    local targets=("$rl/$1.out")
+    [[ -z $folder || ! -e $tree/.build/release/$folder ]] || targets+=("$tree/.build/release/$folder")
+    LC_ALL=C grep -r -i -F --exclude=Knot.ipa --exclude=Knot.pkg -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" \
+        "${targets[@]}" >/dev/null 2>&1 || status=$?
     [[ $status == 1 ]] && echo clean || echo "leaked($status)"
 }
+rl_clean_tree() {
+    local status=0 tree="${RL_TREE:-$rl/tree}"
+    LC_ALL=C grep -r -i -F --exclude=Knot.ipa --exclude=Knot.pkg -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" \
+        "$tree/.build/release" >/dev/null 2>&1 || status=$?
+    [[ $status == 1 ]]
+}
+# Run the Mac and combined release checks in a cloned scratch worktree in parallel with the iOS
+# release checks so self-test stays well inside hosted runner limits without dropping any check.
+cp -R "$rl/tree" "$rl/tree-mac"
+(
+    RL_TREE="$rl/tree-mac"
+    rl_release="$RL_TREE/scripts/release.sh"
+    rl_rehearsal_env=(KNOT_XCODEGEN="$rl/stub/xcodegen" KNOT_SLOT_DIR="$rl/slots-mac" KNOT_LSREGISTER="$rl/stub/lsregister")
+    rl_mac_broken=""
+    rl_ma1="tool-plist,privacy,metadata,icons,debug"
+    rl_ma2="roles"
+    rl_ma3="no-tool"
+    mac_archive_cases="$rl_ma2|no CFBundleDisplayName
+$rl_ma2|no LSApplicationCategoryType
+$rl_ma2|built for iphoneos, not macosx
+$rl_ma2|KnotAppGroup wrong
+$rl_ma2|unexpected app or extension bundle
+$rl_ma1|CFBundleShortVersionString in its embedded Info.plist
+$rl_ma1|CFBundleVersion in its embedded Info.plist
+$rl_ma1|KnotFlavour in its embedded Info.plist
+$rl_ma1|KnotMilestoneLevel in its embedded Info.plist
+$rl_ma1|KnotAppGroup in its embedded Info.plist
+$rl_ma1|KnotSyncAvailable in its embedded Info.plist
+$rl_ma1|its privacy manifest does not say NSPrivacyTracking false
+$rl_ma1|its privacy manifest gives no reason for NSPrivacyAccessedAPICategoryUserDefaults
+$rl_ma1|no GRDB privacy manifest
+$rl_ma1|built with Xcode wrong, not the pinned
+$rl_ma1|no NSMicrophoneUsageDescription
+$rl_ma1|uses AVAudioApplication, which asks for the microphone
+$rl_ma1|ITSAppUsesNonExemptEncryption is not false
+$rl_ma1|its Info.plist names no AppIcon
+$rl_ma1|the debug dylib of Xcode
+$rl_ma1|holds what a release may not: -KnotPreview
+$rl_ma3|the bare Mach-O tool or its embedded __TEXT,__info_plist cannot be read"
+    for broken in "$rl_ma1" "$rl_ma2" "$rl_ma3"; do
+        name="mac-archive-${broken%%,*}"
+        status="$(rl_run "$name" KNOT_RL_MAC_BREAK="$broken" -- M2 --commit "$rl_head" --build-number 7 --products mac)"
+        { [[ $status == 1 ]] && rl_has "$name" "release-archive-check"; } || rl_mac_broken="$rl_mac_broken $name($status)"
+        while IFS='|' read -r group expected; do
+            [[ $group == "$broken" ]] || continue
+            rl_has "$name" "$expected" || rl_mac_broken="$rl_mac_broken [$name: $expected]"
+        done <<<"$mac_archive_cases"
+    done
+    rl_me1="mac-devices,enterprise,mac-unallowed,app-debug,app-sandbox,app-audio,app-files,app-icloud-services,app-id-fallback,tool-debug,tool-group,tool-sandbox,tool-ident,tool-profile"
+    rl_me2="no-profile,tool-team,mac-tampered"
+    rl_me3="app-team"
+    rl_me4="bad-package-signature"
+    mac_export_cases="$rl_me1|its provisioning profile has a device list
+$rl_me1|its provisioning profile provisions every device
+$rl_me1|which its provisioning profile does not allow
+$rl_me1|its signature carries get-task-allow
+$rl_me1|no enabled app sandbox entitlement
+$rl_me1|no microphone sandbox entitlement, com.apple.security.device.audio-input
+$rl_me1|no user-selected-files sandbox entitlement, com.apple.security.files.user-selected.read-write
+$rl_me1|iCloud services none, not CloudKit alone
+$rl_me1|its application identifier is not its profile
+$rl_me1|Knot.app/Contents/MacOS/knot-cli: its signature carries get-task-allow
+$rl_me1|Knot.app/Contents/MacOS/knot-cli: its app group is not
+$rl_me1|Knot.app/Contents/MacOS/knot-cli: no enabled app sandbox entitlement
+$rl_me1|Knot.app/Contents/MacOS/knot-cli: its signing identifier is not com.p3ob7o.knot.cli
+$rl_me1|the bare tool has a provisioning profile beside it
+$rl_me2|no provisioning profile that security can read
+$rl_me2|Knot.app/Contents/MacOS/knot-cli: its signer is not the archive
+$rl_me2|Knot.app/Contents/MacOS/knot-cli: codesign --verify --strict failed
+$rl_me3|another team than its provisioning profile
+$rl_me4|release-package-signature"
+    for broken in "$rl_me1" "$rl_me2" "$rl_me3" "$rl_me4"; do
+        name="mac-export-${broken%%,*}"
+        status="$(rl_run "$name" "${rl_key[@]}" KNOT_RL_MAC_EXPORT_BREAK="$broken" -- M2 --commit "$rl_head" --build-number 7 --products mac --upload)"
+        { [[ $status == 1 && $(rl_calls "$name" altool) == 0 ]]; } || rl_mac_broken="$rl_mac_broken $name($status)"
+        while IFS='|' read -r group expected; do
+            [[ $group == "$broken" ]] || continue
+            rl_has "$name" "$expected" || rl_mac_broken="$rl_mac_broken [$name: $expected]"
+        done <<<"$mac_export_cases"
+    done
+    rl_mac_rehearsal="$(rl_run mac-rehearsal "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7 --products mac)"
+    rl_mac_rehearsal_bad="$(rl_run mac-rehearsal-bad "${rl_rehearsal_env[@]}" KNOT_RL_MAC_BREAK=tool-milestone -- --rehearsal M2 --build-number 7 --products mac)"
+    rl_both_dry="$(rl_run both-dry -- M2 --commit "$rl_head" --build-number 7 --products both)"
+    rl_both_validate="$(rl_run both-validate "${rl_key[@]}" -- M2 --commit "$rl_head" --build-number 7 --products both --validate)"
+    rl_both_upload="$(rl_run both-upload "${rl_key[@]}" -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
+    rl_both_fail="$(rl_run both-fail "${rl_key[@]}" KNOT_RL_MAC_VALIDATE_FAIL=1 -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
+    rl_both_partial="$(rl_run both-partial "${rl_key[@]}" KNOT_RL_TAMPER_PKG_AFTER_IPA=1 -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
+    # Both log_line and stdout writes fail after Knot.ipa uploads: Knot.pkg tampering still reports unsafe.
+    : >"$rl/both-partial-unlogged.record"
+    rm -f "$rl/both-partial-unlogged.fifo" "$rl/both-partial-unlogged.record.pid" "$rl/both-partial-unlogged.record.sleeping" \
+        "$rl/both-partial-unlogged.record.woke" "$rl/both-partial-unlogged.record.go"
+    mkfifo "$rl/both-partial-unlogged.fifo"
+    cat "$rl/both-partial-unlogged.fifo" >/dev/null &
+    rl_unlogged_reader=$!
+    /usr/bin/perl -e '$SIG{PIPE} = "IGNORE"; exec @ARGV or die' \
+        env "${rl_unset[@]}" $(rl_env both-partial-unlogged) "${rl_key[@]}" KNOT_RL_UNLOGGED_PARTIAL=1 \
+        "$rl_release" M2 --commit "$rl_head" --build-number 7 --products both --upload \
+        >"$rl/both-partial-unlogged.fifo" 2>"$rl/both-partial-unlogged.out" &
+    rl_unlogged_pid=$!
+    rl_unlogged_limit=$((SECONDS + 600))
+    while [[ ! -e $rl/both-partial-unlogged.record.sleeping ]] && ((SECONDS < rl_unlogged_limit)); do sleep 0.1; done
+    kill "$rl_unlogged_reader" 2>/dev/null || true
+    wait "$rl_unlogged_reader" 2>/dev/null || true
+    : >"$rl/both-partial-unlogged.record.go"
+    rl_both_unlogged=0
+    wait "$rl_unlogged_pid" || rl_both_unlogged=$?
+    chmod 600 "$RL_TREE"/.build/release/*/release.log 2>/dev/null || true
+    # Signal between uploads: SIGTERM while rechecking Knot.pkg's hash after Knot.ipa has uploaded.
+    : >"$rl/both-sig-between.record"
+    rm -f "$rl/both-sig-between.record.pid" "$rl/both-sig-between.record.sleeping" "$rl/both-sig-between.record.woke" "$rl/both-sig-between.record.go"
+    env "${rl_unset[@]}" $(rl_env both-sig-between) "${rl_key[@]}" KNOT_RL_BETWEEN_HOLD=1 \
+        "$rl_release" M2 --commit "$rl_head" --build-number 7 --products both --upload >"$rl/both-sig-between.out" 2>&1 &
+    rl_between_pid=$!
+    rl_between_limit=$((SECONDS + 600))
+    while [[ ! -e $rl/both-sig-between.record.sleeping ]] && ((SECONDS < rl_between_limit)); do sleep 0.1; done
+    rl_between_stand="$(cat "$rl/both-sig-between.record.pid" 2>/dev/null || true)"
+    kill -TERM "$rl_between_pid" 2>/dev/null || true
+    rl_between_status=0
+    wait "$rl_between_pid" || rl_between_status=$?
+    rl_between_alive="ended"
+    [[ -z $rl_between_stand ]] || ! kill -0 "$rl_between_stand" 2>/dev/null || rl_between_alive="alive"
+    [[ ! -e $rl/both-sig-between.record.woke ]] || rl_between_alive="woke"
+    rl_both_between="$rl_between_status/$rl_between_alive/$(rl_tmp both-sig-between)/$(rl_clean both-sig-between)"
+    rl_both_between_run="$RL_TREE/.build/release/$(rl_folder both-sig-between)"
+    rl_pkg_tamper="$(rl_run pkg-tamper "${rl_key[@]}" KNOT_RL_TAMPER=1 -- M2 --commit "$rl_head" --build-number 7 --products mac --upload)"
+    rl_mac_verdicts="$rl_mac_rehearsal/$rl_mac_rehearsal_bad $rl_both_dry/$rl_both_validate/$rl_both_upload/$rl_both_fail/$rl_both_partial/$rl_both_unlogged $rl_both_between $rl_pkg_tamper"
+    printf '%s' "$rl_mac_broken" >"$rl/mac-worker.broken"
+    if [[ $rl_mac_verdicts == "0/1 0/0/0/1/1/1 143/ended/tmp-gone/clean 1" ]] &&
+        grep -e 'xcodebuild .* -scheme Knot-macOS -destination generic/platform=macOS .*CODE_SIGNING_ALLOWED=NO' "$rl/mac-rehearsal.record" >/dev/null &&
+        grep -e '^lsregister -u .*/Knot-mac.xcarchive/Products/Applications/Knot.app$' "$rl/mac-rehearsal.record" >/dev/null &&
+        rl_has mac-rehearsal "ok    binaries: no fakes and no debug launch argument in its 2 Mach-O files" &&
+        rl_has mac-rehearsal-bad "release-rehearsal-identifiers" &&
+        rl_has both-dry "checks on the archive, Knot-ios.xcarchive" && rl_has both-dry "checks on the archive, Knot-mac.xcarchive" &&
+        [[ $(rl_calls both-dry altool) == 0 && $(rl_calls both-validate 'altool --validate-app') == 2 && $(rl_calls both-validate 'altool --upload-package') == 0 ]] &&
+        rl_has both-validate "ok    package signature: Knot.pkg passed pkgutil --check-signature" &&
+        rl_has both-validate "ok    signatures: verified 2 code objects" &&
+        rl_has both-validate "App Store Connect validated Knot.ipa" && rl_has both-validate "App Store Connect validated Knot.pkg" &&
+        [[ $(rl_clean both-upload) == clean && $(rl_calls mac-export-bad-package-signature 'pkgutil --expand-full') == 0 ]] &&
+        [[ $(rl_calls both-fail 'altool --validate-app') == 2 && $(rl_calls both-fail 'altool --upload-package') == 0 ]] &&
+        rl_has both-fail "validation refused Knot.pkg" &&
+        [[ $(rl_calls both-partial 'altool --upload-package') == 1 && $(rl_clean both-partial) == clean ]] &&
+        rl_has both-partial "release-changed" && rl_has both-partial "Already uploaded in this run: Knot.ipa" && rl_has both-partial "retry:   unsafe" &&
+        [[ $(rl_calls both-partial-unlogged 'altool --upload-package') == 1 && $(rl_clean both-partial-unlogged) == clean ]] &&
+        rl_has both-partial-unlogged "release-changed" && rl_has both-partial-unlogged "Already uploaded in this run: Knot.ipa" && rl_has both-partial-unlogged "retry:   unsafe" &&
+        [[ $(rl_calls both-sig-between 'altool --upload-package') == 1 ]] &&
+        rl_has both-sig-between "release-upload-interrupted" && rl_has both-sig-between "before uploading build 7 in Knot.pkg" &&
+        rl_has both-sig-between "Already uploaded in this run: Knot.ipa" && rl_has both-sig-between "retry:   unsafe" &&
+        grep -F -e "FAIL  release-upload-interrupted: " "$rl_both_between_run/release.log" | grep -F -e "Already uploaded in this run: Knot.ipa" >/dev/null &&
+        [[ $(rl_calls pkg-tamper 'altool --upload-package') == 0 ]] && rl_has pkg-tamper "Knot.pkg is not the file that was checked" &&
+        [[ $(awk '/^altool / { print $2, $3 ~ /\.pkg$/ ? "pkg" : "ipa" }' "$rl/both-upload.record") == $'--validate-app ipa\n--validate-app pkg\n--upload-package ipa\n--upload-package pkg' ]] &&
+        [[ $(awk '/^sent / { print $2 }' "$rl/both-upload.record" | sort | uniq -c | awk '{print $1}') == $'2\n2' ]] &&
+        rl_clean_tree; then
+        printf 'pass\n' >"$rl/mac-worker.result"
+    else
+        printf 'Mac release: %s; %s\n' "$rl_mac_verdicts" "$(grep -e FAIL "$rl/both-upload.out" "$rl/both-partial-unlogged.out" "$rl/both-sig-between.out" "$rl/mac-rehearsal.out" | tail -n 8 | tr '\n' ' ')" >"$rl/mac-worker.result"
+    fi
+) &
+rl_mac_worker=$!
 # A whole archive, by a dry run, with a tmp/ that a dead run left, and with the key's values set;
 # a dry run under tracing.
 mkdir -p "$rl/tree/.build/release/killed/tmp"
@@ -4128,138 +4297,14 @@ rl_verdicts="$rl_verdicts rehearsal $rl_rehearsal/$(rl_calls rehearsal milestone
 # The bytes sent: the SHA-256 the run printed, and what altool was given at each call.
 rl_digest="$(sed -n -E 's/.*Knot\.ipa, SHA-256 ([0-9a-f]{64}):.*/\1/p' "$rl/upload.out" | head -n 1)"
 rl_sent="$(sed -n -E 's/^sent ([0-9a-f]{64})$/\1/p' "$rl/upload.record" | sort -u | tr '\n' ' ')"
-# The Mac archive checks exercise the CLI itself, including a protected import found only there.
-mac_archive_cases='roles|no CFBundleDisplayName
-roles|no LSApplicationCategoryType
-roles|built for iphoneos, not macosx
-roles|KnotAppGroup wrong
-roles|unexpected app or extension bundle
-tool-plist|CFBundleShortVersionString in its embedded Info.plist
-tool-plist|CFBundleVersion in its embedded Info.plist
-tool-plist|KnotFlavour in its embedded Info.plist
-tool-plist|KnotMilestoneLevel in its embedded Info.plist
-tool-plist|KnotAppGroup in its embedded Info.plist
-tool-plist|KnotSyncAvailable in its embedded Info.plist
-no-tool|the bare Mach-O tool or its embedded __TEXT,__info_plist cannot be read
-privacy|its privacy manifest does not say NSPrivacyTracking false
-privacy|its privacy manifest gives no reason for NSPrivacyAccessedAPICategoryUserDefaults
-privacy|no GRDB privacy manifest
-metadata|built with Xcode wrong, not the pinned
-metadata|no NSMicrophoneUsageDescription
-metadata|uses AVAudioApplication, which asks for the microphone
-metadata|ITSAppUsesNonExemptEncryption is not false
-icons|its Info.plist names no AppIcon
-debug|the debug dylib of Xcode
-debug|holds what a release may not: -KnotPreview'
-for broken in $(cut -d'|' -f1 <<<"$mac_archive_cases" | sort -u); do
-    name="mac-archive-$broken"
-    status="$(rl_run "$name" KNOT_RL_MAC_BREAK="$broken" -- M2 --commit "$rl_head" --build-number 7 --products mac)"
-    { [[ $status == 1 ]] && rl_has "$name" "release-archive-check"; } || rl_broken="$rl_broken $name($status)"
-    while IFS='|' read -r group expected; do
-        [[ $group == "$broken" ]] || continue
-        rl_has "$name" "$expected" || rl_broken="$rl_broken [$name: $expected]"
-    done <<<"$mac_archive_cases"
-done
-
-mac_export_cases='mac-devices|its provisioning profile has a device list
-enterprise|its provisioning profile provisions every device
-no-profile|no provisioning profile that security can read
-mac-unallowed|which its provisioning profile does not allow
-app-debug|its signature carries get-task-allow
-app-sandbox|no enabled app sandbox entitlement
-app-audio|no microphone sandbox entitlement, com.apple.security.device.audio-input
-app-files|no user-selected-files sandbox entitlement, com.apple.security.files.user-selected.read-write
-app-icloud-services|iCloud services none, not CloudKit alone
-app-id-fallback|its application identifier is not its profile
-app-team|another team than its provisioning profile
-tool-debug|Knot.app/Contents/MacOS/knot-cli: its signature carries get-task-allow
-tool-group|Knot.app/Contents/MacOS/knot-cli: its app group is not
-tool-sandbox|Knot.app/Contents/MacOS/knot-cli: no enabled app sandbox entitlement
-tool-team|Knot.app/Contents/MacOS/knot-cli: its signer is not the archive
-tool-ident|Knot.app/Contents/MacOS/knot-cli: its signing identifier is not com.p3ob7o.knot.cli
-tool-profile|the bare tool has a provisioning profile beside it
-mac-tampered|Knot.app/Contents/MacOS/knot-cli: codesign --verify --strict failed
-bad-package-signature|release-package-signature'
-while IFS='|' read -r broken expected; do
-    name="mac-export-$broken"
-    status="$(rl_run "$name" "${rl_key[@]}" KNOT_RL_MAC_EXPORT_BREAK="$broken" -- M2 --commit "$rl_head" --build-number 7 --products mac --upload)"
-    { [[ $status == 1 && $(rl_calls "$name" altool) == 0 ]] && rl_has "$name" "$expected"; } ||
-        rl_broken="$rl_broken [$name($status): $expected]"
-done <<<"$mac_export_cases"
-
-rl_mac_rehearsal="$(rl_run mac-rehearsal "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7 --products mac)"
-rl_mac_rehearsal_bad="$(rl_run mac-rehearsal-bad "${rl_rehearsal_env[@]}" KNOT_RL_MAC_BREAK=tool-milestone -- --rehearsal M2 --build-number 7 --products mac)"
-rl_both_dry="$(rl_run both-dry -- M2 --commit "$rl_head" --build-number 7 --products both)"
-rl_both_validate="$(rl_run both-validate "${rl_key[@]}" -- M2 --commit "$rl_head" --build-number 7 --products both --validate)"
-rl_both_upload="$(rl_run both-upload "${rl_key[@]}" -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
-rl_both_fail="$(rl_run both-fail "${rl_key[@]}" KNOT_RL_MAC_VALIDATE_FAIL=1 -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
-rl_both_partial="$(rl_run both-partial "${rl_key[@]}" KNOT_RL_TAMPER_PKG_AFTER_IPA=1 -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
-# Both log_line and stdout writes fail after Knot.ipa uploads: Knot.pkg tampering still reports unsafe.
-: >"$rl/both-partial-unlogged.record"
-rm -f "$rl/both-partial-unlogged.fifo" "$rl/both-partial-unlogged.record.pid" "$rl/both-partial-unlogged.record.sleeping" \
-    "$rl/both-partial-unlogged.record.woke" "$rl/both-partial-unlogged.record.go"
-mkfifo "$rl/both-partial-unlogged.fifo"
-cat "$rl/both-partial-unlogged.fifo" >/dev/null &
-rl_unlogged_reader=$!
-/usr/bin/perl -e '$SIG{PIPE} = "IGNORE"; exec @ARGV or die' \
-    env "${rl_unset[@]}" $(rl_env both-partial-unlogged) "${rl_key[@]}" KNOT_RL_UNLOGGED_PARTIAL=1 \
-    "$rl_release" M2 --commit "$rl_head" --build-number 7 --products both --upload \
-    >"$rl/both-partial-unlogged.fifo" 2>"$rl/both-partial-unlogged.out" &
-rl_unlogged_pid=$!
-rl_unlogged_limit=$((SECONDS + 600))
-while [[ ! -e $rl/both-partial-unlogged.record.sleeping ]] && ((SECONDS < rl_unlogged_limit)); do sleep 0.1; done
-kill "$rl_unlogged_reader" 2>/dev/null || true
-wait "$rl_unlogged_reader" 2>/dev/null || true
-: >"$rl/both-partial-unlogged.record.go"
-rl_both_unlogged=0
-wait "$rl_unlogged_pid" || rl_both_unlogged=$?
-chmod 600 "$rl"/tree/.build/release/*/release.log 2>/dev/null || true
-# Signal between uploads: SIGTERM while rechecking Knot.pkg's hash after Knot.ipa has uploaded.
-: >"$rl/both-sig-between.record"
-rm -f "$rl/both-sig-between.record.pid" "$rl/both-sig-between.record.sleeping" "$rl/both-sig-between.record.woke" "$rl/both-sig-between.record.go"
-env "${rl_unset[@]}" $(rl_env both-sig-between) "${rl_key[@]}" KNOT_RL_BETWEEN_HOLD=1 \
-    "$rl_release" M2 --commit "$rl_head" --build-number 7 --products both --upload >"$rl/both-sig-between.out" 2>&1 &
-rl_between_pid=$!
-rl_between_limit=$((SECONDS + 600))
-while [[ ! -e $rl/both-sig-between.record.sleeping ]] && ((SECONDS < rl_between_limit)); do sleep 0.1; done
-rl_between_stand="$(cat "$rl/both-sig-between.record.pid" 2>/dev/null || true)"
-kill -TERM "$rl_between_pid" 2>/dev/null || true
-rl_between_status=0
-wait "$rl_between_pid" || rl_between_status=$?
-rl_between_alive="ended"
-[[ -z $rl_between_stand ]] || ! kill -0 "$rl_between_stand" 2>/dev/null || rl_between_alive="alive"
-[[ ! -e $rl/both-sig-between.record.woke ]] || rl_between_alive="woke"
-rl_both_between="$rl_between_status/$rl_between_alive/$(rl_tmp both-sig-between)/$(rl_clean both-sig-between)"
-rl_both_between_run="$rl/tree/.build/release/$(rl_folder both-sig-between)"
-rl_pkg_tamper="$(rl_run pkg-tamper "${rl_key[@]}" KNOT_RL_TAMPER=1 -- M2 --commit "$rl_head" --build-number 7 --products mac --upload)"
-rl_mac_verdicts="$rl_mac_rehearsal/$rl_mac_rehearsal_bad $rl_both_dry/$rl_both_validate/$rl_both_upload/$rl_both_fail/$rl_both_partial/$rl_both_unlogged $rl_both_between $rl_pkg_tamper"
-if [[ $rl_mac_verdicts == "0/1 0/0/0/1/1/1 143/ended/tmp-gone/clean 1" ]] &&
-    grep -e 'xcodebuild .* -scheme Knot-macOS -destination generic/platform=macOS .*CODE_SIGNING_ALLOWED=NO' "$rl/mac-rehearsal.record" >/dev/null &&
-    grep -e '^lsregister -u .*/Knot-mac.xcarchive/Products/Applications/Knot.app$' "$rl/mac-rehearsal.record" >/dev/null &&
-    rl_has mac-rehearsal "ok    binaries: no fakes and no debug launch argument in its 2 Mach-O files" &&
-    rl_has mac-rehearsal-bad "release-rehearsal-identifiers" &&
-    rl_has both-dry "checks on the archive, Knot-ios.xcarchive" && rl_has both-dry "checks on the archive, Knot-mac.xcarchive" &&
-    [[ $(rl_calls both-dry altool) == 0 && $(rl_calls both-validate 'altool --validate-app') == 2 && $(rl_calls both-validate 'altool --upload-package') == 0 ]] &&
-    rl_has both-validate "ok    package signature: Knot.pkg passed pkgutil --check-signature" &&
-    rl_has both-validate "ok    signatures: verified 2 code objects" &&
-    rl_has both-validate "App Store Connect validated Knot.ipa" && rl_has both-validate "App Store Connect validated Knot.pkg" &&
-    [[ $(rl_clean both-upload) == clean && $(rl_calls mac-export-bad-package-signature 'pkgutil --expand-full') == 0 ]] &&
-    [[ $(rl_calls both-fail 'altool --validate-app') == 2 && $(rl_calls both-fail 'altool --upload-package') == 0 ]] &&
-    rl_has both-fail "validation refused Knot.pkg" &&
-    [[ $(rl_calls both-partial 'altool --upload-package') == 1 && $(rl_clean both-partial) == clean ]] &&
-    rl_has both-partial "release-changed" && rl_has both-partial "Already uploaded in this run: Knot.ipa" && rl_has both-partial "retry:   unsafe" &&
-    [[ $(rl_calls both-partial-unlogged 'altool --upload-package') == 1 && $(rl_clean both-partial-unlogged) == clean ]] &&
-    rl_has both-partial-unlogged "release-changed" && rl_has both-partial-unlogged "Already uploaded in this run: Knot.ipa" && rl_has both-partial-unlogged "retry:   unsafe" &&
-    [[ $(rl_calls both-sig-between 'altool --upload-package') == 1 ]] &&
-    rl_has both-sig-between "release-upload-interrupted" && rl_has both-sig-between "before uploading build 7 in Knot.pkg" &&
-    rl_has both-sig-between "Already uploaded in this run: Knot.ipa" && rl_has both-sig-between "retry:   unsafe" &&
-    grep -F -e "FAIL  release-upload-interrupted: " "$rl_both_between_run/release.log" | grep -F -e "Already uploaded in this run: Knot.ipa" >/dev/null &&
-    [[ $(rl_calls pkg-tamper 'altool --upload-package') == 0 ]] && rl_has pkg-tamper "Knot.pkg is not the file that was checked" &&
-    [[ $(awk '/^altool / { print $2, $3 ~ /\.pkg$/ ? "pkg" : "ipa" }' "$rl/both-upload.record") == $'--validate-app ipa\n--validate-app pkg\n--upload-package ipa\n--upload-package pkg' ]] &&
-    [[ $(awk '/^sent / { print $2 }' "$rl/both-upload.record" | sort | uniq -c | awk '{print $1}') == $'2\n2' ]]; then
+wait "$rl_mac_worker" || true
+rl_mac_broken="$(cat "$rl/mac-worker.broken" 2>/dev/null || true)"
+[[ -z $rl_mac_broken ]] || rl_broken="$rl_broken$rl_mac_broken"
+rl_mac_result="$(cat "$rl/mac-worker.result" 2>/dev/null || echo "Mac release worker did not finish")"
+if [[ $rl_mac_result == pass ]]; then
     pass "release.sh checks the Mac archive and installer, validates both products before uploading either, and rechecks the installer hash before upload"
 else
-    fail "Mac release: $rl_mac_verdicts; $(grep -e FAIL "$rl/both-upload.out" "$rl/both-partial-unlogged.out" "$rl/both-sig-between.out" "$rl/mac-rehearsal.out" | tail -n 8 | tr '\n' ' ')"
+    fail "$rl_mac_result"
 fi
 
 rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean sidecar-unlisted 1/0/kept/clean tmp-ro 1/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean diag-in-run 1/kept/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
@@ -4345,7 +4390,8 @@ if [[ $rl_verdicts == "$rl_expected" && -z $rl_broken ]] &&
     rl_has rehearsal "ok    roles: the app, its widgets, the Watch app and its widgets, at their paths, of com.p3ob7o.knot.dev, 0.3.0 (7), flavour dev, level M2" &&
     rl_has rehearsal-milestone "release-rehearsal-identifiers" &&
     rl_has rehearsal-unknown "LaunchServices registers none of its products (lsregister -u failed on Knot.app" &&
-    rl_has rehearsal-no-checkout "The checkout of Synthetic in .build/SourcePackages is not there"; then
+    rl_has rehearsal-no-checkout "The checkout of Synthetic in .build/SourcePackages is not there" &&
+    rl_clean_tree; then
     pass "release.sh refuses a product that lacks any thing it checks, or whose inspection fails, naming the part, and passes the whole one; refuses before any build a level that opens sync, a milestone with no evidence, an iOS icon with alpha, a key missing or malformed, a stand-in or another Xcode in a real run, a tool Apple did not sign and XCODE_XCCONFIG_FILE; prints and leaves no value of the key, under tracing too; checks the signatures of what it exports, who signed each part and what its profile allows, keeps no record it cannot filter, and sends that file once, unchanged; ends what a signal interrupts; runs one at a time; and rehearses the development flavour unsigned and offline ($(knot_duration $(($(knot_now) - rl_started))))"
 else
     fail "release.sh: $rl_verdicts; broken:${rl_broken:- none}; good: $(grep -e FAIL "$rl/good.out" | head -n 3 | tr '\n' ' ')"
