@@ -52,22 +52,25 @@ drain_worker_group() {
     fi
     wait "$worker" 2>/dev/null || true
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        kill -0 -- "-$worker" 2>/dev/null || break
+        kill -0 -- "-$worker" 2>/dev/null || return 0
         kill -KILL -- "-$worker" 2>/dev/null || true
         sleep 0.05
     done
+    ! kill -0 -- "-$worker" 2>/dev/null
 }
 # The folder is this script's own, from mktemp, so it removes it at the end, after draining any
 # background worker's dedicated process group that is still alive on early exit or signal.
 cleanup_self_test() {
     trap '' EXIT TERM INT
-    local worker
+    local worker drained=1
     for worker in "${rl_mac_worker:-}" "${rl_ios2_worker:-}"; do
-        drain_worker_group "$worker"
+        if ! drain_worker_group "$worker"; then drained=0; fi
     done
-    rl_mac_worker=""
-    rl_ios2_worker=""
-    rm -rf "$scratch"
+    if ((drained)); then
+        rl_mac_worker=""
+        rl_ios2_worker=""
+        rm -rf "$scratch"
+    fi
 }
 on_self_test_signal() {
     if ((rl_spawning)); then
@@ -4367,8 +4370,11 @@ for broken in "$rl_e1" "$rl_e2" "$rl_e3" "$rl_e4"; do
 done
 rl_ios2_status=0
 wait "$rl_ios2_worker" || rl_ios2_status=$?
-drain_worker_group "$rl_ios2_worker"
-rl_ios2_worker=""
+if drain_worker_group "$rl_ios2_worker"; then
+    rl_ios2_worker=""
+else
+    rl_broken="$rl_broken ios2-worker(undrained)"
+fi
 if ((rl_ios2_status != 0)) || [[ ! -r $rl/ios2-worker.verdicts || ! -r $rl/ios2-worker.clean || $(cat "$rl/ios2-worker.clean") != clean ]]; then
     rl_broken="$rl_broken ios2-worker($rl_ios2_status)"
 else
@@ -4387,8 +4393,11 @@ rl_digest="$(sed -n -E 's/.*Knot\.ipa, SHA-256 ([0-9a-f]{64}):.*/\1/p' "$rl/uplo
 rl_sent="$(sed -n -E 's/^sent ([0-9a-f]{64})$/\1/p' "$rl/upload.record" | sort -u | tr '\n' ' ')"
 rl_mac_status=0
 wait "$rl_mac_worker" || rl_mac_status=$?
-drain_worker_group "$rl_mac_worker"
-rl_mac_worker=""
+if drain_worker_group "$rl_mac_worker"; then
+    rl_mac_worker=""
+else
+    fail "Mac release worker process group did not drain"
+fi
 if ((rl_mac_status != 0)) || [[ ! -r $rl/mac-worker.broken || ! -r $rl/mac-worker.result ]]; then
     fail "Mac release worker failed (status $rl_mac_status)"
 else
