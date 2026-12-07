@@ -14,19 +14,24 @@ import Testing
             defer { try? FileManager.default.removeItem(at: root) }
             let environment = AppEnvironment.makePreview(root: root)
             let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let captureAnnouncer = RecordingAnnouncer()
+            let panelAnnouncer = RecordingAnnouncer()
             let capture = NoteViewModel(
                 environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
-                announcer: RecordingAnnouncer())
+                announcer: captureAnnouncer)
             let panel = NoteViewModel(
                 environment: environment, context: context, surface: .macPanel, followsAppendWindow: false,
-                announcer: RecordingAnnouncer())
+                announcer: panelAnnouncer)
             let lifecycle = MainWindowLifecycle(capture: capture) {}
             lifecycle.startObservingCapture()
             defer { lifecycle.stopObserving() }
-            let panelObserver = Task { await panel.observeRecordings(announceStart: false) }
+            let panelObserver = Task {
+                await panel.observeRecordings(announceStart: false) { capture.lastLocalRecording != $0 }
+            }
             defer { panelObserver.cancel() }
             await Task.yield()
 
+            lifecycle.windowWillShow()
             panel.press(.holdStart)
             await panel.settle()
             #expect(await eventually { capture.recording.isRecording && capture.noteID != nil })
@@ -40,6 +45,8 @@ import Testing
             panel.press(.holdRelease)
             await panel.settle()
             #expect(await eventually { capture.recording == .idle })
+            #expect(panelAnnouncer.heard == [.recordingStarted, .recordingStopped])
+            #expect(captureAnnouncer.heard.isEmpty)
 
             // Reopening the window resets the finished capture surface to a blank page.
             lifecycle.windowWillShow()
@@ -51,6 +58,53 @@ import Testing
             await capture.settle()
             let typedNote = try #require(capture.noteID)
             #expect(typedNote != recordedNote)
+        }
+
+        @Test
+        @MainActor
+        func openingTheMainWindowForTheFirstTimeAfterAPanelRecordingStartsBlank() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMainLifecycleFirst-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let captureAnnouncer = RecordingAnnouncer()
+            let panelAnnouncer = RecordingAnnouncer()
+            let capture = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
+                announcer: captureAnnouncer)
+            let panel = NoteViewModel(
+                environment: environment, context: context, surface: .macPanel, followsAppendWindow: false,
+                announcer: panelAnnouncer)
+            let lifecycle = MainWindowLifecycle(capture: capture) {}
+            lifecycle.startObservingCapture()
+            defer { lifecycle.stopObserving() }
+            let panelObserver = Task {
+                await panel.observeRecordings(announceStart: false) { capture.lastLocalRecording != $0 }
+            }
+            defer { panelObserver.cancel() }
+            await Task.yield()
+
+            // Menu-bar launch: the main window has never been shown when the panel records.
+            panel.press(.holdStart)
+            await panel.settle()
+            #expect(await eventually { capture.recording.isRecording })
+            panel.press(.holdRelease)
+            await panel.settle()
+            #expect(await eventually { capture.recording == .idle })
+            let panelNote = try #require(panel.noteID)
+            #expect(panelAnnouncer.heard == [.recordingStarted, .recordingStopped])
+            #expect(captureAnnouncer.heard.isEmpty)
+
+            // Opening the main window for the first time starts on a blank page.
+            lifecycle.windowWillShow()
+            await capture.settle()
+            #expect(capture.noteID == nil)
+
+            capture.fieldChanged("First main window note")
+            capture.endCapture()
+            await capture.settle()
+            let typedNote = try #require(capture.noteID)
+            #expect(typedNote != panelNote)
         }
 
         @Test

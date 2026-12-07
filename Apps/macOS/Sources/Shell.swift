@@ -136,7 +136,12 @@ final class Shell {
             },
             Task { [recording] in await recording.observeStates() },
             Task { [recording] in await recording.observeOutcome() },
-            Task { [panel] in await panel.model.observeRecordings(announceStart: false) },
+            Task { [weak self, panel] in
+                await panel.model.observeRecordings(announceStart: false) { id in
+                    guard let self else { return true }
+                    return self.capture.lastLocalRecording != id && self.openNote?.lastLocalRecording != id
+                }
+            },
             Task { [weak self, environment] in
                 for await _ in environment.notifier.storeChanges() {
                     await self?.checkStore()

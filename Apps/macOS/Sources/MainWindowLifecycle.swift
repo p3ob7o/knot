@@ -11,7 +11,7 @@ final class MainWindowLifecycle {
     private var captureObserver: Task<Void, Never>?
     private var openNote: NoteViewModel?
     private var openNoteObserver: Task<Void, Never>?
-    private var closedSinceLastShow = false
+    private var needsResetOnNextShow = true
 
     init(capture: NoteViewModel, onResetToCapture: @escaping () -> Void) {
         self.capture = capture
@@ -20,7 +20,9 @@ final class MainWindowLifecycle {
 
     func startObservingCapture() {
         guard captureObserver == nil else { return }
-        captureObserver = Task { [capture] in await capture.observeRecordings(announceStart: false) }
+        captureObserver = Task { [capture] in
+            await capture.observeRecordings(announceStart: false, shouldAnnounceStop: { _ in false })
+        }
     }
 
     func trackOpenNote(_ model: NoteViewModel?) {
@@ -28,18 +30,20 @@ final class MainWindowLifecycle {
         openNoteObserver = nil
         openNote = model
         if let model {
-            openNoteObserver = Task { await model.observeRecordings(announceStart: false) }
+            openNoteObserver = Task {
+                await model.observeRecordings(announceStart: false, shouldAnnounceStop: { _ in false })
+            }
         }
     }
 
     func windowClosed() {
-        closedSinceLastShow = true
+        needsResetOnNextShow = true
         resetIfIdle()
     }
 
     func windowWillShow() {
-        guard closedSinceLastShow else { return }
-        closedSinceLastShow = false
+        guard needsResetOnNextShow else { return }
+        needsResetOnNextShow = false
         resetIfIdle()
     }
 

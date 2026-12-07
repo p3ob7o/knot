@@ -126,6 +126,7 @@ public final class NoteViewModel {
     public private(set) var liveTranscript = LiveTranscript(final: "", volatile: "")
     public private(set) var liveLevels: [Float] = []
     public private(set) var lastRecording: CaptureID?
+    public private(set) var lastLocalRecording: CaptureID?
     public private(set) var activeRecording: CaptureID?
     public private(set) var isHeldRecording = false
 
@@ -694,7 +695,10 @@ public final class NoteViewModel {
     }
 
     /// A surface learns about recordings started by another entry point at the next engine state.
-    public func observeRecordings(announceStart: Bool = true) async {
+    public func observeRecordings(
+        announceStart: Bool = true,
+        shouldAnnounceStop: @escaping @MainActor (CaptureID) -> Bool = { _ in true }
+    ) async {
         for await state in environment.engine.states() where state.kind == .voice {
             if state.outcome == .open {
                 if activeRecording == state.captureID {
@@ -703,7 +707,8 @@ public final class NoteViewModel {
                     await adoptRecording(state, startedHere: nil, announceStart: announceStart)
                 }
             } else if activeRecording == state.captureID {
-                acceptRecordingEnd(state)
+                let announce = lastLocalRecording == state.captureID || shouldAnnounceStop(state.captureID)
+                acceptRecordingEnd(state, announce: announce)
                 // Finish this recording before considering the next open state.
                 await settle()
             }
@@ -711,6 +716,7 @@ public final class NoteViewModel {
     }
 
     private func adoptRecording(_ state: CaptureState, startedHere: PressKind?, announceStart: Bool = true) async {
+        if startedHere != nil { lastLocalRecording = state.captureID }
         guard state.outcome == .open else {
             await finishRecording(state)
             return
@@ -763,11 +769,11 @@ public final class NoteViewModel {
         }
     }
 
-    private func acceptRecordingEnd(_ state: CaptureState) {
+    private func acceptRecordingEnd(_ state: CaptureState, announce: Bool = true) {
         guard activeRecording == state.captureID else { return }
         enqueue { model in
             guard model.activeRecording == state.captureID else { return }
-            await model.finishRecording(state)
+            await model.finishRecording(state, announce: announce)
         }
     }
 
@@ -804,7 +810,7 @@ public final class NoteViewModel {
         }
     }
 
-    private func finishRecording(_ state: CaptureState) async {
+    private func finishRecording(_ state: CaptureState, announce: Bool = true) async {
         recordingWatch?.cancel()
         recordingWatch = nil
         recordingLive?.cancel()
@@ -818,22 +824,22 @@ public final class NoteViewModel {
         case .stored:
             lastRecording = state.captureID
             showRecordingOutcome(.saved)
-            announcer.announce(recordingEndingAnnouncement ?? .recordingStopped)
+            if announce { announcer.announce(recordingEndingAnnouncement ?? .recordingStopped) }
             if mode == .capture, let note = state.noteID { await show(note) }
         case .discardedEmpty:
             showRecordingOutcome(.discarded)
-            announcer.announce(.recordingDiscarded)
+            if announce { announcer.announce(.recordingDiscarded) }
         case .failed:
-            announceFailedStop(recordingEndingAnnouncement ?? .recordingSaveFailed)
+            announceFailedStop(recordingEndingAnnouncement ?? .recordingSaveFailed, announce: announce)
         case .open:
             break
         }
         await refresh()
     }
 
-    private func announceFailedStop(_ announcement: Announcement = .recordingSaveFailed) {
+    private func announceFailedStop(_ announcement: Announcement = .recordingSaveFailed, announce: Bool = true) {
         showRecordingOutcome(.saveFailed)
-        announcer.announce(announcement)
+        if announce { announcer.announce(announcement) }
     }
 
     private var recordingEndingAnnouncement: Announcement? {
