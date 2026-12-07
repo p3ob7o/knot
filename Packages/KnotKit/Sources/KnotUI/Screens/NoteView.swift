@@ -78,8 +78,8 @@
         }
         public init(
             model: NoteViewModel, player: PlayerViewModel, initialFocus: InitialFocus? = nil,
-            shareSegment: ((SegmentID) -> Void)? = nil, observesRecordings: Bool = true,
-            openMicrophoneSettings: (() -> Void)? = nil
+            openMicrophoneSettings: (() -> Void)? = nil,
+            shareSegment: ((SegmentID) -> Void)? = nil, observesRecordings: Bool = true
         ) {
             self.model = model
             self.player = player

@@ -141,7 +141,13 @@
             .animation(theme.motion.animation(for: .listChange, reduceMotion: reduceMotion), value: stream.rows)
             .safeAreaInset(edge: .bottom) {
                 if let deletion, let offer = deletion.undoOffer {
-                    UndoCapsule(offer, undo: deletion.undo)
+                    UndoCapsule(offer) {
+                        deletion.undo()
+                        Task {
+                            await deletion.settle()
+                            if !search.query.isEmpty { search.setQuery(search.query) }
+                        }
+                    }
                 } else if let problem = deletion?.problem {
                     Banner(problem.message, symbol: "exclamationmark.triangle.fill", role: .failed)
                         .padding(.horizontal)
