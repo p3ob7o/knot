@@ -35,8 +35,21 @@ FAILED=0
 pass() { printf 'ok    %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; FAILED=1; }
 scratch="$(mktemp -d)"
-# The folder is this script's own, from mktemp, so it removes it at the end.
-trap 'rm -rf "$scratch"' EXIT
+rl_mac_worker=""
+# The folder is this script's own, from mktemp, so it removes it at the end, after ending any
+# background worker that is still alive on early exit or signal.
+cleanup_self_test() {
+    trap '' EXIT TERM INT
+    if [[ -n ${rl_mac_worker:-} ]]; then
+        knot_end_process "$rl_mac_worker" 2>/dev/null || true
+        wait "$rl_mac_worker" 2>/dev/null || true
+        rl_mac_worker=""
+    fi
+    rm -rf "$scratch"
+}
+trap cleanup_self_test EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # 1. A slot is released when its holder is killed.
 slots="$scratch/slots"
@@ -3858,6 +3871,7 @@ rl_clean_tree() {
 # release checks so self-test stays well inside hosted runner limits without dropping any check.
 cp -R "$rl/tree" "$rl/tree-mac"
 (
+    trap - EXIT TERM INT
     RL_TREE="$rl/tree-mac"
     rl_release="$RL_TREE/scripts/release.sh"
     rl_rehearsal_env=(KNOT_XCODEGEN="$rl/stub/xcodegen" KNOT_SLOT_DIR="$rl/slots-mac" KNOT_LSREGISTER="$rl/stub/lsregister")
@@ -3903,12 +3917,12 @@ $rl_ma3|the bare Mach-O tool or its embedded __TEXT,__info_plist cannot be read"
     mac_export_cases="$rl_me1|its provisioning profile has a device list
 $rl_me1|its provisioning profile provisions every device
 $rl_me1|which its provisioning profile does not allow
-$rl_me1|its signature carries get-task-allow
-$rl_me1|no enabled app sandbox entitlement
-$rl_me1|no microphone sandbox entitlement, com.apple.security.device.audio-input
-$rl_me1|no user-selected-files sandbox entitlement, com.apple.security.files.user-selected.read-write
-$rl_me1|iCloud services none, not CloudKit alone
-$rl_me1|its application identifier is not its profile
+$rl_me1|signatures: Knot.app: its signature carries get-task-allow
+$rl_me1|signatures: Knot.app: no enabled app sandbox entitlement
+$rl_me1|signatures: Knot.app: no microphone sandbox entitlement, com.apple.security.device.audio-input
+$rl_me1|signatures: Knot.app: no user-selected-files sandbox entitlement, com.apple.security.files.user-selected.read-write
+$rl_me1|signatures: Knot.app: iCloud services none, not CloudKit alone
+$rl_me1|signatures: Knot.app: its application identifier is not its profile
 $rl_me1|Knot.app/Contents/MacOS/knot-cli: its signature carries get-task-allow
 $rl_me1|Knot.app/Contents/MacOS/knot-cli: its app group is not
 $rl_me1|Knot.app/Contents/MacOS/knot-cli: no enabled app sandbox entitlement
@@ -4297,14 +4311,20 @@ rl_verdicts="$rl_verdicts rehearsal $rl_rehearsal/$(rl_calls rehearsal milestone
 # The bytes sent: the SHA-256 the run printed, and what altool was given at each call.
 rl_digest="$(sed -n -E 's/.*Knot\.ipa, SHA-256 ([0-9a-f]{64}):.*/\1/p' "$rl/upload.out" | head -n 1)"
 rl_sent="$(sed -n -E 's/^sent ([0-9a-f]{64})$/\1/p' "$rl/upload.record" | sort -u | tr '\n' ' ')"
-wait "$rl_mac_worker" || true
-rl_mac_broken="$(cat "$rl/mac-worker.broken" 2>/dev/null || true)"
-[[ -z $rl_mac_broken ]] || rl_broken="$rl_broken$rl_mac_broken"
-rl_mac_result="$(cat "$rl/mac-worker.result" 2>/dev/null || echo "Mac release worker did not finish")"
-if [[ $rl_mac_result == pass ]]; then
-    pass "release.sh checks the Mac archive and installer, validates both products before uploading either, and rechecks the installer hash before upload"
+rl_mac_status=0
+wait "$rl_mac_worker" || rl_mac_status=$?
+rl_mac_worker=""
+if ((rl_mac_status != 0)) || [[ ! -r $rl/mac-worker.broken || ! -r $rl/mac-worker.result ]]; then
+    fail "Mac release worker failed (status $rl_mac_status)"
 else
-    fail "$rl_mac_result"
+    rl_mac_broken="$(cat "$rl/mac-worker.broken")"
+    [[ -z $rl_mac_broken ]] || rl_broken="$rl_broken$rl_mac_broken"
+    rl_mac_result="$(cat "$rl/mac-worker.result")"
+    if [[ $rl_mac_result == pass ]]; then
+        pass "release.sh checks the Mac archive and installer, validates both products before uploading either, and rechecks the installer hash before upload"
+    else
+        fail "$rl_mac_result"
+    fi
 fi
 
 rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean sidecar-unlisted 1/0/kept/clean tmp-ro 1/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean diag-in-run 1/kept/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
