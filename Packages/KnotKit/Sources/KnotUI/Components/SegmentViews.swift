@@ -359,7 +359,7 @@ struct SegmentText: View {
 
     var body: some View {
         let markdown = SegmentMarkdown(text)
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if item.isEditable, !isShowingOriginal {
                 if markdown.isStyled, !opensEditor, !isEditing {
                     Button {
