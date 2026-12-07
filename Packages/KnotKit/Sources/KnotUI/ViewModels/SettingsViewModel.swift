@@ -2,6 +2,10 @@ import Foundation
 import KnotCore
 import Observation
 
+#if os(macOS)
+    import Carbon.HIToolbox
+#endif
+
 /// Which device the settings are for: the list differs (docs/product-spec.md §11).
 public enum SettingsPlatform: String, Hashable, Sendable, CaseIterable {
     case iPhone
@@ -158,24 +162,88 @@ public final class SettingsViewModel {
         return text + Self.hotkeyLabel(hotkey.keyCode)
     }
 
-    private static func hotkeyLabel(_ code: UInt16) -> String {
+    static func hotkeyLabel(
+        _ code: UInt16,
+        translatePrintable: @MainActor (UInt16) -> String? = defaultPrintableKeyLabel
+    ) -> String {
         switch code {
-        case 0x31: localized("Space")
-        case 0x24: localized("Return")
-        case 0x30: localized("Tab")
-        case 0x35: localized("Escape")
-        case 0x33: localized("Delete")
-        case 0x75: localized("Forward Delete")
-        case 0x7B: "←"
-        case 0x7C: "→"
-        case 0x7E: "↑"
-        case 0x7D: "↓"
-        default: ansiAndFunctionKeys[code] ?? localized("Key \(Int(code))")
+        case 0x31: return localized("Space")
+        case 0x24: return localized("Return")
+        case 0x30: return localized("Tab")
+        case 0x35: return localized("Escape")
+        case 0x33: return localized("Delete")
+        case 0x75: return localized("Forward Delete")
+        case 0x7B: return "←"
+        case 0x7C: return "→"
+        case 0x7E: return "↑"
+        case 0x7D: return "↓"
+        default:
+            if let function = functionKeys[code] { return function }
+            if let translated = translatePrintable(code), !translated.isEmpty { return translated }
+            return ansiFallbackKeys[code] ?? localized("Key \(Int(code))")
         }
     }
 
-    // Carbon virtual key codes are persisted in Settings and may be read on any platform.
-    private static let ansiAndFunctionKeys: [UInt16: String] = [
+    private static func defaultPrintableKeyLabel(_ code: UInt16) -> String? {
+        #if os(macOS)
+            let sources = [
+                TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+                TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+            ]
+            for source in sources.compactMap({ $0 }) {
+                guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { continue }
+                let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+                if let label = translateKeyCode(code, in: data) { return label }
+            }
+        #endif
+        return nil
+    }
+
+    #if os(macOS)
+        private static func translateKeyCode(_ code: UInt16, in layoutData: Data) -> String? {
+            layoutData.withUnsafeBytes { bytes in
+                guard let layout = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else {
+                    return nil
+                }
+                var deadKeyState: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                var length = 0
+                let status = UCKeyTranslate(
+                    layout, code, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+                    OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeyState, chars.count, &length, &chars)
+                guard status == noErr, length > 0 else { return nil }
+                let text = String(utf16CodeUnits: chars, count: length)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return text.isEmpty ? nil : text.uppercased()
+            }
+        }
+    #endif
+
+    private static let functionKeys: [UInt16: String] = [
+        0x7A: "F1",
+        0x78: "F2",
+        0x63: "F3",
+        0x76: "F4",
+        0x60: "F5",
+        0x61: "F6",
+        0x62: "F7",
+        0x64: "F8",
+        0x65: "F9",
+        0x6D: "F10",
+        0x67: "F11",
+        0x6F: "F12",
+        0x69: "F13",
+        0x6B: "F14",
+        0x71: "F15",
+        0x6A: "F16",
+        0x40: "F17",
+        0x4F: "F18",
+        0x50: "F19",
+        0x5A: "F20",
+    ]
+
+    // Fallback for platforms without Carbon TIS keyboard layout tables.
+    private static let ansiFallbackKeys: [UInt16: String] = [
         0x18: "=",
         0x1B: "-",
         0x1E: "]",
@@ -223,26 +291,6 @@ public final class SettingsViewModel {
         0x1A: "7",
         0x1C: "8",
         0x19: "9",
-        0x7A: "F1",
-        0x78: "F2",
-        0x63: "F3",
-        0x76: "F4",
-        0x60: "F5",
-        0x61: "F6",
-        0x62: "F7",
-        0x64: "F8",
-        0x65: "F9",
-        0x6D: "F10",
-        0x67: "F11",
-        0x6F: "F12",
-        0x69: "F13",
-        0x6B: "F14",
-        0x71: "F15",
-        0x6A: "F16",
-        0x40: "F17",
-        0x4F: "F18",
-        0x50: "F19",
-        0x5A: "F20",
     ]
 
     public func load() async {

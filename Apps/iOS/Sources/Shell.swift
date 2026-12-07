@@ -287,7 +287,7 @@ final class Shell {
         Task {
             let model = await stream.deleteNote(id)
             if model.isClosed {
-                noteDeleted(model)
+                recordDeletedNote(model, popOpenNote: false)
             } else if model.problem != nil {
                 deletedNote = model
             }
@@ -295,10 +295,22 @@ final class Shell {
     }
 
     func noteDeleted(_ model: NoteViewModel) {
+        recordDeletedNote(model, popOpenNote: true)
+    }
+
+    private func recordDeletedNote(_ model: NoteViewModel, popOpenNote: Bool) {
         noteDeletionFeedback &+= 1
         deletedNote = model
-        path = []
+        if popOpenNote {
+            path = []
+        } else if case .note(let id) = model.mode {
+            path.removeAll { $0 == .note(id) }
+        }
         if !search.query.isEmpty { search.setQuery(search.query) }
+    }
+
+    var observesRecentlyDeleted: Bool {
+        sheet == .settings || (deletedNote?.undoOffer != nil && !path.contains(.recentlyDeleted))
     }
 
     func reconcileDeletedNote(previousItems: [DeletedItemRow]) {
@@ -440,7 +452,10 @@ struct ShellView: View {
             shell.reconcileDeletedNote(previousItems: previousItems)
         }
         .task { await shell.capture.observeRecordings(announceStart: false) }
-        .task { await shell.recentlyDeleted.observeStore() }
+        .task(id: shell.observesRecentlyDeleted) {
+            guard shell.observesRecentlyDeleted else { return }
+            await shell.recentlyDeleted.observeStore()
+        }
         .sensoryFeedback(.impact(weight: .light), trigger: shell.noteDeletionFeedback)
         .sensoryFeedback(trigger: Shell.cues.pulse) { _, pulse in Shell.cues.feedback(for: pulse) }
     }

@@ -23,7 +23,7 @@ public struct RecordButton: View {
 
     public init(
         phase: RecordingPhase, elapsed: Duration?, outcome: RecordingOutcome?, toolbar: Bool = false,
-        compact: Bool = false,
+        compact: Bool = true,
         action: @escaping () -> Void
     ) {
         self.phase = phase

@@ -32,11 +32,8 @@ import Testing
         let cases: [(UInt16, Hotkey.Modifiers, Bool, String)] = [
             (0x31, .option, false, "⌥Space"),
             (0x61, [], true, "F6"),
-            (0x28, [.command, .shift], false, "⌘⇧K"),
             (0x24, .control, false, "⌃Return"),
             (0x7B, .command, false, "⌘←"),
-            (0x1D, .option, false, "⌥0"),
-            (0x2C, .command, false, "⌘/"),
             (0xFF, .command, false, "⌘Key 255"),
         ]
         for (code, modifiers, isFunctionKey, label) in cases {
@@ -48,6 +45,15 @@ import Testing
             await model.load()
             #expect(model.hotkeyText == label)
         }
+        // Printable keys follow the active keyboard layout (for example, QWERTZ maps 0x10 to Z).
+        #expect(SettingsViewModel.hotkeyLabel(0x10, translatePrintable: { $0 == 0x10 ? "Z" : nil }) == "Z")
+        // Special keys stay layout-independent even if a layout translator returns another character.
+        #expect(SettingsViewModel.hotkeyLabel(0x31, translatePrintable: { _ in "X" }) == "Space")
+        #expect(SettingsViewModel.hotkeyLabel(0x61, translatePrintable: { _ in "X" }) == "F6")
+        // Non-macOS or unavailable layouts fall back to ANSI labels.
+        #expect(SettingsViewModel.hotkeyLabel(0x28, translatePrintable: { _ in nil }) == "K")
+        #expect(SettingsViewModel.hotkeyLabel(0x1D, translatePrintable: { _ in nil }) == "0")
+        #expect(SettingsViewModel.hotkeyLabel(0x2C, translatePrintable: { _ in nil }) == "/")
     }
 
     @Test func aChangeIsSavedWhole() async throws {

@@ -55,7 +55,6 @@
         let open: (NoteID) -> Void
         let copyNote: ((NoteID) -> Void)?
         let deleteNote: ((NoteID) -> Void)?
-        @State private var deletion: NoteViewModel?
 
         public init(
             stream: StreamViewModel, search: SearchViewModel, showsInlineSearch: Bool = true,
@@ -139,21 +138,6 @@
                 .listStyle(.plain)
             #endif
             .animation(theme.motion.animation(for: .listChange, reduceMotion: reduceMotion), value: stream.rows)
-            .safeAreaInset(edge: .bottom) {
-                if let deletion, let offer = deletion.undoOffer {
-                    UndoCapsule(offer) {
-                        deletion.undo()
-                        Task {
-                            await deletion.settle()
-                            if !search.query.isEmpty { search.setQuery(search.query) }
-                        }
-                    }
-                } else if let problem = deletion?.problem {
-                    Banner(problem.message, symbol: "exclamationmark.triangle.fill", role: .failed)
-                        .padding(.horizontal)
-                }
-            }
-            .animation(theme.motion.animation(for: .banner, reduceMotion: reduceMotion), value: deletion?.undoOffer)
             .task {
                 await stream.load()
                 #if DEBUG && os(macOS)
@@ -179,7 +163,6 @@
 
         private func rowButton(_ row: StreamRowModel) -> some View {
             Button {
-                deletion?.dismissUndo()
                 open(row.id)
             } label: {
                 StreamRowView(row)
@@ -197,10 +180,16 @@
                         Image(systemName: "square.and.arrow.up")
                     }
                 }
-                Section { deleteAction(row.id) }
+                if let deleteNote {
+                    Section { deleteAction(row.id, action: deleteNote) }
+                }
             }
             #if os(iOS)
-                .swipeActions(edge: .trailing) { deleteAction(row.id, title: "Delete") }
+                .swipeActions(edge: .trailing) {
+                    if let deleteNote {
+                        deleteAction(row.id, title: "Delete", action: deleteNote)
+                    }
+                }
                 .swipeActions(edge: .leading) { copyAction(row.id, title: "Copy") }
             #endif
             #if DEBUG && os(macOS)
@@ -235,16 +224,11 @@
             }
         }
 
-        private func deleteAction(_ id: NoteID, title: LocalizedStringKey = "Delete note") -> some View {
+        private func deleteAction(
+            _ id: NoteID, title: LocalizedStringKey = "Delete note", action: @escaping (NoteID) -> Void
+        ) -> some View {
             Button(role: .destructive) {
-                if let deleteNote {
-                    deleteNote(id)
-                } else {
-                    Task {
-                        deletion = await stream.deleteNote(id)
-                        if !search.query.isEmpty { search.setQuery(search.query) }
-                    }
-                }
+                action(id)
             } label: {
                 Label {
                     Text(title, bundle: .module)

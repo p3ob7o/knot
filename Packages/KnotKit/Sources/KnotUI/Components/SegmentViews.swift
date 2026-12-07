@@ -55,7 +55,7 @@ public struct SegmentView: View {
     @State private var isHovered = false
     @FocusState private var menuFocused: Bool
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
-    #if os(iOS)
+    #if os(iOS) || os(macOS)
         @State private var sharingText = false
     #endif
     @Environment(\.knotTheme) private var theme
@@ -148,10 +148,10 @@ public struct SegmentView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityActions {
-            #if os(iOS)
+            #if os(iOS) || os(macOS)
                 ForEach(availableActions) { action in
                     if action == .shareText {
-                        Button(actionLabel(action)) { sharingText = true }
+                        Button(actionLabel(action)) { shareText() }
                     } else {
                         actionButton(action)
                     }
@@ -162,6 +162,25 @@ public struct SegmentView: View {
         }
         #if os(iOS)
             .sheet(isPresented: $sharingText) { SegmentTextShareSheet(text: text) }
+        #elseif os(macOS)
+            .sheet(isPresented: $sharingText) {
+                VStack(spacing: theme.spacing.space4) {
+                    ShareLink(item: text) {
+                        Label {
+                            Text("Share…", bundle: .module)
+                        } icon: {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    }
+                    Button {
+                        sharingText = false
+                    } label: {
+                        Text("Close", bundle: .module)
+                    }
+                    .keyboardShortcut(.cancelAction)
+                }
+                .padding(theme.spacing.space5)
+            }
         #endif
         #if !os(watchOS)
             .contextMenu { actionButtons }
@@ -322,6 +341,21 @@ public struct SegmentView: View {
         case .delete: "trash"
         }
     }
+
+    #if os(iOS) || os(macOS)
+        private func shareText() {
+            #if os(iOS)
+                sharingText = true
+            #elseif os(macOS)
+                if let view = (NSApp.keyWindow ?? NSApp.mainWindow)?.contentView {
+                    let rect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+                    NSSharingServicePicker(items: [text]).show(relativeTo: rect, of: view, preferredEdge: .minY)
+                } else {
+                    sharingText = true
+                }
+            #endif
+        }
+    #endif
 
     private func perform(_ action: SegmentAction) {
         switch action {

@@ -30,12 +30,13 @@ public struct StreamRowView: View {
         let size = RowTextSize(typeSize)
         let parts = row.visibleParts(at: size)
         let time = compactStreamTime(row.time, now: .now, calendar: calendar, locale: locale)
+        let arrivalOffset = arrivalCenterAboveBaseline
         VStack(alignment: .leading, spacing: theme.spacing.tight) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing.regular) {
                 if parts.contains(.arrivedMarker) {
                     ArrivedMarker()
                         .alignmentGuide(.firstTextBaseline) {
-                            $0[VerticalAlignment.center] + arrivalCenterAboveBaseline
+                            $0[VerticalAlignment.center] + arrivalOffset
                         }
                 }
                 // The title is never clipped, at any text size: the row grows to hold it.

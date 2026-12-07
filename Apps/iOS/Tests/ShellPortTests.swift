@@ -78,6 +78,48 @@ import Testing
     #expect(shell.captureInitialFocus == .capture)
 }
 
+@Test @MainActor func streamDeletionDoesNotPopAnotherOpenNoteAndScopesRecentlyDeletedObservation() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "KnotShellDelete-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let environment = AppEnvironment.makePreview(root: root)
+    let first = try #require(
+        try await environment.engine.end(
+            environment.engine.begin(
+                CaptureRequest(kind: .typed, surface: .app, placement: .newNote, text: "First note")
+            ).captureID
+        ).noteID)
+    let second = try #require(
+        try await environment.engine.end(
+            environment.engine.begin(
+                CaptureRequest(kind: .typed, surface: .app, placement: .newNote, text: "Second note")
+            ).captureID
+        ).noteID)
+    let app = AppComposition(
+        environment: environment, live: nil,
+        context: UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild))
+    let shell = Shell(app: app)
+    shell.sheet = .capture
+    #expect(!shell.observesRecentlyDeleted)
+
+    shell.sheet = .settings
+    #expect(shell.observesRecentlyDeleted)
+    shell.sheet = nil
+    #expect(!shell.observesRecentlyDeleted)
+
+    shell.path = [.note(second)]
+    shell.deleteNote(first)
+    for _ in 0..<50 where shell.deletedNote == nil {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(shell.deletedNote?.undoOffer == .deletedNote(first))
+    #expect(shell.path == [.note(second)])
+    #expect(shell.observesRecentlyDeleted)
+
+    shell.showRecentlyDeleted()
+    #expect(!shell.observesRecentlyDeleted)
+}
+
 private struct RefusingRecordingEngine: CaptureEngine {
     let base: any CaptureEngine
 

@@ -54,6 +54,8 @@ public final class StreamViewModel {
     private let onDismissSetupRow: @Sendable (SetupRow) -> Void
     private var next: StreamPosition?
     private var loadingMore = false
+    private var pendingLoadMore = false
+    private var activeLoads = 0
     private var pageGeneration = 0
     private var pages = 1
     /// The notes whose arrivals the stream has already told the person about.
@@ -77,6 +79,16 @@ public final class StreamViewModel {
 
     /// Reads the stream again from its start, as many pages as were read before.
     public func load() async {
+        let loaded = await runLoad()
+        if loaded, activeLoads == 0, pendingLoadMore {
+            pendingLoadMore = false
+            if hasMore { await loadMore() }
+        }
+    }
+
+    private func runLoad() async -> Bool {
+        activeLoads += 1
+        defer { activeLoads -= 1 }
         pageGeneration &+= 1
         speech = await environment.transcriber.readiness()
         let settings = (try? await environment.settings.load()) ?? .defaults
@@ -94,31 +106,54 @@ public final class StreamViewModel {
             isLoading = false
             problem = StoreProblem(error)
             firstRun = nil
-            return
+            pendingLoadMore = false
+            return false
         }
+        pageGeneration &+= 1
         problem = nil
         isLoading = false
         next = position
         hasMore = position != nil
         apply(read)
+        return true
     }
 
     /// Reads the next page.
     public func loadMore() async {
-        guard !loadingMore, let next else { return }
+        if activeLoads > 0 {
+            pendingLoadMore = true
+            return
+        }
+        guard !loadingMore, hasMore else { return }
         loadingMore = true
         defer { loadingMore = false }
-        let generation = pageGeneration
-        do {
-            let page = try await environment.notes.stream(after: next, limit: pageSize)
-            guard generation == pageGeneration, !Task.isCancelled else { return }
-            pages += 1
-            self.next = page.next
-            hasMore = page.next != nil
-            let known = Set(rows.map(\.id))
-            rows += page.notes.filter { !known.contains($0.note.id) }.map(row)
-        } catch {
-            problem = StoreProblem(error)
+        while !Task.isCancelled {
+            if activeLoads > 0 {
+                pendingLoadMore = true
+                return
+            }
+            guard let cursor = next else { return }
+            let generation = pageGeneration
+            do {
+                let page = try await environment.notes.stream(after: cursor, limit: pageSize)
+                guard !Task.isCancelled else { return }
+                if generation != pageGeneration {
+                    if activeLoads > 0 {
+                        pendingLoadMore = true
+                        return
+                    }
+                    continue
+                }
+                pages += 1
+                self.next = page.next
+                hasMore = page.next != nil
+                let known = Set(rows.map(\.id))
+                rows += page.notes.filter { !known.contains($0.note.id) }.map(row)
+                return
+            } catch {
+                problem = StoreProblem(error)
+                return
+            }
         }
     }
 
