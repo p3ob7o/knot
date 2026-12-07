@@ -348,6 +348,7 @@ collect_distribution_logs() {
             name="$(basename "$found")"
             failed=0
             if ! files="$(cd "$found" 2>/dev/null && find . -type f -print 2>/dev/null)"; then
+                [[ $found != "$RUN"/* || $found == "$TMP"/* ]] || UNFILTERED_KEPT=1
                 printf 'release: Xcode'"'"'s distribution log %s cannot be read whole: it is left where it is\n' "$name" | release_filter >&2
                 problem=1
                 continue
@@ -370,6 +371,7 @@ collect_distribution_logs() {
             done <<<"$files"
             if ((failed)); then
                 problem=1
+                [[ $found != "$RUN"/* || $found == "$TMP"/* ]] || UNFILTERED_KEPT=1
                 [[ $found == "$TMP"/* ]] || printf 'release: it is left at %s, unfiltered\n' "$(knot_home_path "$found")" | release_filter >&2
                 continue
             fi

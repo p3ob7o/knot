@@ -3582,6 +3582,9 @@ if [[ $stood == -exportArchive ]]; then
     # What xcodebuild keeps while it runs, its distribution logs in its TMPDIR, and what it
     # prints: both name the key.
     logs="${TMPDIR}Knot_synthetic.xcdistributionlogs"
+    if [[ -n ${KNOT_RL_DIAG_IN_RUN:-} ]]; then
+        logs="$(dirname "$export")/Knot_in_run.xcdistributionlogs"
+    fi
     mkdir -p "$logs"
     echo "authenticated with $key_id of $issuer, team $KNOT_RL_TEAM" >"$logs/IDEDistribution.standard.log"
     if [[ -n ${KNOT_RL_DIAG_UNREADABLE:-} ]]; then
@@ -4018,7 +4021,14 @@ rl_foreign_status="$rl_foreign_status/$([[ -f $rl_foreign/IDEDistribution.standa
 rm -rf "$rl_foreign"
 rl_diag="$(rl_run diag "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 KNOT_RL_DIAG_UNREADABLE=1 -- M2 --commit "$rl_head" --build-number 7 --upload)/$(rl_tmp diag)/$(rl_clean diag)"
 rl_diag_logs="$rl/tree/.build/release/$(rl_folder diag)/distribution-logs/Knot_synthetic.xcdistributionlogs"
-rl_verdicts="$rl_verdicts sidecar $rl_sidecar sidecar-ro $rl_sidecar_ro sidecar-unlisted $rl_sidecar_unlisted tmp-ro $rl_tmp_ro foreign $rl_foreign_status diag $rl_diag"
+rl_diag_in_run_status="$(rl_run diag-in-run "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 KNOT_RL_DIAG_IN_RUN=1 KNOT_RL_DIAG_UNREADABLE=1 -- M2 --commit "$rl_head" --build-number 7 --upload)"
+rl_diag_in_run_run="$rl/tree/.build/release/$(rl_folder diag-in-run)"
+rl_diag_in_run_kept="$([[ -e $rl_diag_in_run_run/Knot_in_run.xcdistributionlogs/IDEDistribution.verbose-$rl_key_id.log ]] && echo kept || echo gone)"
+rl_diag_in_run_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/diag-in-run.out" && echo clean || echo leaked)"
+chmod -R u+rwX "$rl_diag_in_run_run" 2>/dev/null || true
+rm -rf "$rl_diag_in_run_run"
+rl_diag_in_run="$rl_diag_in_run_status/$rl_diag_in_run_kept/$rl_diag_in_run_clean"
+rl_verdicts="$rl_verdicts sidecar $rl_sidecar sidecar-ro $rl_sidecar_ro sidecar-unlisted $rl_sidecar_unlisted tmp-ro $rl_tmp_ro foreign $rl_foreign_status diag $rl_diag diag-in-run $rl_diag_in_run"
 # A signal: TERM during the export, TERM and INT during the upload. Each run ends the stand-in it
 # started, which had not woken, says what it says, and leaves no value and no tmp/.
 rl_signal() { # rl_signal <name> <signal> <environment…>: the status, whether the stand-in ended, tmp/
@@ -4252,7 +4262,7 @@ else
     fail "Mac release: $rl_mac_verdicts; $(grep -e FAIL "$rl/both-upload.out" "$rl/both-partial-unlogged.out" "$rl/both-sig-between.out" "$rl/mac-rehearsal.out" | tail -n 8 | tr '\n' ' ')"
 fi
 
-rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean sidecar-unlisted 1/0/kept/clean tmp-ro 1/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
+rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean sidecar-unlisted 1/0/kept/clean tmp-ro 1/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean diag-in-run 1/kept/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
 if [[ $rl_verdicts == "$rl_expected" && -z $rl_broken ]] &&
     grep -e "^milestone-build M2 --commit $rl_head --products ios --archive $rl/tree/.build/release/dry-run-M2-${rl_head:0:12}-b7-[0-9TZ]*-[A-Za-z0-9]*/candidate --build-number 7$" "$rl/good.record" >/dev/null &&
     rl_has good "dry run passed" && rl_has good "ok    evidence: the annotated tags of the milestones below M2, at or before ${rl_head:0:12}: m1" &&
@@ -4325,6 +4335,9 @@ if [[ $rl_verdicts == "$rl_expected" && -z $rl_broken ]] &&
     rl_has diag "release-record" && rl_has diag "IDEDistribution.verbose-<KEY-ID>.log of Xcode's distribution log Knot_synthetic.xcdistributionlogs cannot be read and filtered" &&
     grep -e '<KEY-ID>' "$rl_diag_logs/IDEDistribution.standard.log" >/dev/null &&
     rl_none -r -l -e . --include='IDEDistribution.verbose*.log*' "$rl_diag_logs" &&
+    rl_has diag-in-run "release-record" &&
+    rl_has diag-in-run "IDEDistribution.verbose-<KEY-ID>.log of Xcode's distribution log Knot_in_run.xcdistributionlogs cannot be read and filtered" &&
+    rl_has diag-in-run "unfiltered files may remain in the run's folder" && rl_lacks diag-in-run "Nothing unfiltered is kept" &&
     rl_has second "release-busy" && rl_has first "dry run passed" &&
     grep -e '^xcodebuild .* -disableAutomaticPackageResolution -skipPackageUpdates .* KNOT_FLAVOUR=dev KNOT_MILESTONE_LEVEL=M2 KNOT_SIGNING=local KNOT_BUILD_NUMBER=7 DEVELOPMENT_TEAM= CODE_SIGNING_ALLOWED=NO .* archive -archivePath ' "$rl/rehearsal.record" >/dev/null &&
     rl_none -e 'KNOT_FLAVOUR=milestone' "$rl/rehearsal.record" &&
