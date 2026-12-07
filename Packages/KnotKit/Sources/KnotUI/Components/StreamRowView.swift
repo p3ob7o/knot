@@ -17,6 +17,7 @@ extension RowTextSize {
 public struct StreamRowView: View {
     @Environment(\.knotTheme) private var theme
     @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .headline) private var arrivalCenterAboveBaseline: CGFloat = 6
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
     let row: StreamRowModel
@@ -33,7 +34,9 @@ public struct StreamRowView: View {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing.regular) {
                 if parts.contains(.arrivedMarker) {
                     ArrivedMarker()
-                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + $0.height / 2 }
+                        .alignmentGuide(.firstTextBaseline) {
+                            $0[VerticalAlignment.center] + arrivalCenterAboveBaseline
+                        }
                 }
                 // The title is never clipped, at any text size: the row grows to hold it.
                 Text(row.title)
