@@ -22,12 +22,13 @@ import Testing
         var stopOrStart: (() -> Void)?
         private(set) var typing: [PanelPresentation] = []
         private(set) var recording: [PanelPresentation] = []
+        private(set) var continuing: [Bool?] = []
 
         init(environment: AppEnvironment) {
             model = NoteViewModel(
                 environment: environment,
                 context: UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild),
-                surface: .macPanel, announcer: RecordingAnnouncer())
+                surface: .macPanel, followsAppendWindow: false, announcer: RecordingAnnouncer())
         }
 
         func toggleTyping(_ presentation: PanelPresentation) {
@@ -37,6 +38,7 @@ import Testing
         func showRecording(held: Bool, continuing: Bool?, presentation: PanelPresentation) {
             self.held = held
             recording.append(presentation)
+            self.continuing.append(continuing)
         }
 
         func decidedDestination(_ continues: Bool) {}
@@ -81,14 +83,34 @@ import Testing
             #expect(gesture.release(at: clock.now) == [.stopRecording])
         }
 
+        /// A hidden panel's model can hold the note of a recording made in the main window.
+        @Test
         @MainActor
-        private func withCoordinator(_ check: (MacCaptureCoordinator, RecordingPanel) -> Void) async {
+        func aHoldWithThePanelHiddenStartsANewNote() async {
+            await withCoordinator { coordinator, panel in
+                panel.model.fieldChanged("An earlier synthetic line")
+                panel.model.endCapture()
+                await panel.model.settle()
+                let earlier = panel.model.noteID
+                #expect(earlier != nil)
+
+                coordinator.start(held: true)
+                await panel.model.settle()
+                #expect(panel.continuing == [false])
+                #expect(panel.model.recording.isRecording)
+                #expect(panel.model.noteID != nil)
+                #expect(panel.model.noteID != earlier)
+            }
+        }
+
+        @MainActor
+        private func withCoordinator(_ check: (MacCaptureCoordinator, RecordingPanel) async -> Void) async {
             let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
             defer { try? FileManager.default.removeItem(at: root) }
             let environment = AppEnvironment.makePreview(root: root)
             let panel = RecordingPanel(environment: environment)
             let coordinator = MacCaptureCoordinator(panel: panel, environment: environment, onboardingDefaults: nil)
-            check(coordinator, panel)
+            await check(coordinator, panel)
             await coordinator.stopAndSettle()
             coordinator.shutDown()
         }

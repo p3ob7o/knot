@@ -159,6 +159,233 @@ import Testing
     }
 }
 
+/// The apps' own capture surfaces, which do not follow the append window: a new note is a new
+/// note, and the surface adds only to the note it shows (docs/product-spec.md §3, rule 4). The
+/// rig's window stays open for a day, so nothing here starts a new note because time passed.
+@MainActor
+@Suite struct NewNoteSurfaceTests {
+    @Test func aFreshSurfaceStaysBlankInsideTheWindow() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        _ = try #require(try await rig.type("ended a moment ago"))
+        let model = rig.capture(followsAppendWindow: false)
+        await model.refresh()
+        #expect(model.noteID == nil)
+        #expect(model.items.isEmpty)
+        #expect(!model.offersNewNote)
+
+        // With no window to follow, the surface polls nothing: the call returns at once.
+        await model.followWindow(every: .seconds(3600))
+        model.followWindowOnPresentation()
+        await settled(model)
+        await model.refresh()
+        #expect(model.noteID == nil)
+    }
+
+    @Test func typingOnAFreshSurfaceStartsANewNote() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let earlier = try #require(try await rig.type("about the roof"))
+        let model = rig.capture(followsAppendWindow: false)
+        await model.refresh()
+        model.fieldChanged("buy stamps")
+        model.endCapture()
+        await settled(model)
+        let landed = try #require(model.noteID)
+        #expect(landed != earlier)
+        #expect(try await texts(of: earlier, in: rig) == ["about the roof"])
+        #expect(try await texts(of: landed, in: rig) == ["buy stamps"])
+    }
+
+    @Test func recordingOnAFreshSurfaceStartsANewNote() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let earlier = try #require(try await rig.type("about the roof"))
+        let model = rig.capture(followsAppendWindow: false)
+        await model.refresh()
+        let landed = try await record(on: model)
+        #expect(landed != earlier)
+        #expect(try await texts(of: earlier, in: rig) == ["about the roof"])
+    }
+
+    @Test func anOpenSurfaceAddsToItsNoteUntilItIsPreparedAgain() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let model = rig.capture(followsAppendWindow: false)
+        await model.refresh()
+        model.fieldChanged("first")
+        model.endCapture()
+        await settled(model)
+        let first = try #require(model.noteID)
+
+        // A capture made elsewhere meanwhile does not take the surface's place.
+        let elsewhere = try #require(try await rig.type("elsewhere", placement: .newNote))
+        await model.refresh()
+        #expect(model.noteID == first)
+        model.fieldChanged("second")
+        model.endCapture()
+        await settled(model)
+        #expect(try await texts(of: first, in: rig) == ["first", "second"])
+        #expect(try await texts(of: elsewhere, in: rig) == ["elsewhere"])
+
+        model.prepareNewCapture()
+        await settled(model)
+        await model.refresh()
+        #expect(model.noteID == nil)
+        model.fieldChanged("third")
+        model.endCapture()
+        await settled(model)
+        #expect(model.noteID != first)
+        #expect(try await texts(of: first, in: rig) == ["first", "second"])
+    }
+
+    /// New note on Notes: typing may begin right after preparing without yielding, and must
+    /// start a new note rather than joining the previous one.
+    @Test func typingRightAfterPreparingStartsANewNote() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let model = rig.capture(followsAppendWindow: false)
+        model.fieldChanged("the first note")
+        model.endCapture()
+        await settled(model)
+        let first = try #require(model.noteID)
+
+        model.prepareNewCapture()
+        model.fieldChanged("the second note")
+        model.endCapture()
+        await settled(model)
+        let second = try #require(model.noteID)
+        #expect(second != first)
+        #expect(try await texts(of: first, in: rig) == ["the first note"])
+        #expect(try await texts(of: second, in: rig) == ["the second note"])
+    }
+
+    /// Record on Notes: the press follows the reset at once, and must not outrun it.
+    @Test func aPressRightAfterPreparingRecordsIntoANewNote() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let model = rig.capture(followsAppendWindow: false)
+        model.fieldChanged("the note on the surface")
+        model.endCapture()
+        await settled(model)
+        let shown = try #require(model.noteID)
+
+        model.prepareNewCapture()
+        #expect(try await record(on: model) != shown)
+        #expect(try await texts(of: shown, in: rig) == ["the note on the surface"])
+    }
+
+    @Test func preparingLeavesTypedTextAndARunningRecordingAlone() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let model = rig.capture(followsAppendWindow: false)
+        model.fieldChanged("still typing")
+        await settled(model)
+        let note = try #require(model.noteID)
+        model.prepareNewCapture()
+        await settled(model)
+        #expect(model.fieldText == "still typing")
+        #expect(model.noteID == note)
+
+        // Rule 13: a recording started while typing is the next segment of the same note.
+        model.press(.holdStart)
+        await settled(model)
+        #expect(model.recording.isRecording)
+        model.prepareNewCapture()
+        await settled(model)
+        #expect(model.noteID == note)
+        model.press(.holdRelease)
+        await settled(model)
+        #expect(model.noteID == note)
+        #expect(try await rig.environment.notes.note(note)?.liveSegments.map(\.kind) == [.typed, .voice])
+    }
+
+    @Test func aDeletedNoteLeavesTheSurface() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let model = rig.capture(followsAppendWindow: false)
+        model.fieldChanged("soon deleted")
+        model.endCapture()
+        await settled(model)
+        let deleted = try #require(model.noteID)
+        model.deleteNote()
+        await settled(model)
+        #expect(model.noteID == nil)
+        #expect(model.undoOffer == .deletedNote(deleted))
+
+        model.fieldChanged("after the delete")
+        model.endCapture()
+        await settled(model)
+        #expect(model.problem == nil)
+        let next = try #require(model.noteID)
+        #expect(next != deleted)
+        #expect(try await texts(of: next, in: rig) == ["after the delete"])
+    }
+
+    @Test func anOpenedNoteStillTakesItsCaptures() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let older = try #require(try await rig.type("an older note"))
+        _ = try #require(try await rig.type("a newer note", placement: .newNote))
+        let model = NoteViewModel(
+            environment: rig.environment, context: rig.context, opening: older, followsAppendWindow: false,
+            announcer: rig.announcer)
+        await model.refresh()
+        model.fieldChanged("added inside")
+        model.endCapture()
+        await settled(model)
+        #expect(model.noteID == older)
+        #expect(try await texts(of: older, in: rig) == ["an older note", "added inside"])
+    }
+
+    /// An Action Button recording follows the window. The surface shows the note it joined.
+    @Test func aRecordingFromElsewhereShowsTheNoteItJoined() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let earlier = try #require(try await rig.type("about the roof"))
+        let engine = ObservedCaptureEngine(rig.environment.engine)
+        var environment = rig.environment
+        environment.engine = engine
+        let model = NoteViewModel(
+            environment: environment, context: rig.context, followsAppendWindow: false, announcer: rig.announcer)
+        model.prepareNewCapture()
+        await settled(model)
+        let observing = Task { await model.observeRecordings() }
+        defer { observing.cancel() }
+        #expect(await eventually("the surface to observe recordings") { engine.isObserving })
+
+        let request = CaptureRequest(kind: .voice, surface: .intent, placement: .window)
+        let start = rig.environment.clock.now()
+        _ = try await rig.environment.engine.press(Press(.holdStart, at: start), recording: request)
+        #expect(await eventually("the surface to show the recording's note") { model.noteID == earlier })
+        #expect(model.recording.isRecording)
+        await model.refresh()
+        #expect(model.noteID == earlier)
+
+        _ = try await rig.environment.engine.press(Press(.holdRelease, at: start), recording: request)
+        #expect(await eventually("the recording to end") { model.recording == .idle })
+        await settled(model)
+        await model.refresh()
+        #expect(model.noteID == earlier)
+        #expect(try await rig.environment.notes.note(earlier)?.liveSegments.map(\.kind) == [.typed, .voice])
+    }
+
+    /// Records with a hold, which no press timing can discard, and returns the note it made.
+    private func record(on model: NoteViewModel) async throws -> NoteID {
+        model.press(.holdStart)
+        await settled(model)
+        #expect(model.recording.isRecording)
+        model.press(.holdRelease)
+        await settled(model)
+        #expect(model.recording == .idle)
+        return try #require(model.noteID)
+    }
+
+    private func texts(of note: NoteID, in rig: PreviewRig) async throws -> [String]? {
+        try await rig.environment.notes.note(note)?.liveSegments.map(\.text)
+    }
+}
+
 @MainActor
 @Test func aRefusedSaveRequiresAnAnsweredUpdateEvenAfterRevertingTheField() async throws {
     let rig = await PreviewRig.make()

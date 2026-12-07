@@ -15,7 +15,7 @@ import SwiftUI
 final class Shell {
     /// What the window's detail column shows.
     enum Detail: Hashable {
-        /// The capture surface, which follows the append window.
+        /// The capture surface: a new note, or the note it made or recorded last.
         case capture
         /// A note opened from the stream. Its field appends to it (rule 5).
         case note(NoteID)
@@ -30,6 +30,10 @@ final class Shell {
         [weak self] in
         guard let self else { return [] }
         return [capture] + (openNote.map { [$0] } ?? [])
+    }
+    @ObservationIgnored private lazy var mainWindowLifecycle = MainWindowLifecycle(capture: capture) { [weak self] in
+        self?.openNote = nil
+        self?.detail = .capture
     }
     let player: PlayerViewModel
     let panel: CapturePanel
@@ -68,14 +72,14 @@ final class Shell {
         let environment = composition.environment
         let context = composition.context
         capture = NoteViewModel(
-            environment: environment, context: context, surface: .macWindow, announcer: VoiceOverAnnouncer(),
-            fetchAttachmentMetadata: composition.attachmentMetadata)
+            environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
+            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
         stream = StreamViewModel(environment: environment, context: context)
         search = SearchViewModel(environment: environment, context: context)
         player = PlayerViewModel(player: environment.player)
         let panelModel = NoteViewModel(
-            environment: environment, context: context, surface: .macPanel, announcer: VoiceOverAnnouncer(),
-            fetchAttachmentMetadata: composition.attachmentMetadata)
+            environment: environment, context: context, surface: .macPanel, followsAppendWindow: false,
+            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
         panel = CapturePanel(model: panelModel)
         let recording = MacCaptureCoordinator(
             panel: panel, environment: environment,
@@ -108,9 +112,12 @@ final class Shell {
         outgoing.endCapture()
         await outgoing.settle()
         guard captureFinished(outgoing) else { return false }
-        openNote = NoteViewModel(
+        let model = NoteViewModel(
             environment: composition.environment, context: composition.context, surface: .macWindow, opening: id,
-            announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
+            followsAppendWindow: false, announcer: VoiceOverAnnouncer(),
+            fetchAttachmentMetadata: composition.attachmentMetadata)
+        openNote = model
+        mainWindowLifecycle.trackOpenNote(model)
         detail = .note(id)
         return true
     }
@@ -118,6 +125,7 @@ final class Shell {
     func start() {
         guard launch == nil else { return }
         // Subscribe before launch can publish the stored success date and then start a fetch.
+        mainWindowLifecycle.startObservingCapture()
         let syncStatuses = environment.sync.statusUpdates()
         observers = [
             Task { [weak self] in
@@ -128,7 +136,12 @@ final class Shell {
             },
             Task { [recording] in await recording.observeStates() },
             Task { [recording] in await recording.observeOutcome() },
-            Task { [panel] in await panel.model.observeRecordings(announceStart: false) },
+            Task { [weak self, panel] in
+                await panel.model.observeRecordings(announceStart: false) { id in
+                    guard let self else { return true }
+                    return self.capture.lastLocalRecording != id && self.openNote?.lastLocalRecording != id
+                }
+            },
             Task { [weak self, environment] in
                 for await _ in environment.notifier.storeChanges() {
                     await self?.checkStore()
@@ -173,6 +186,17 @@ final class Shell {
 
     func newNote() {
         detailModel.newNote()
+    }
+
+    /// Clears a capture surface when the main window closes. A live recording stays undisturbed,
+    /// and reopening the window after it ends resets the surface.
+    func mainWindowClosed() {
+        leave()
+        mainWindowLifecycle.windowClosed()
+    }
+
+    func mainWindowWillShow() {
+        mainWindowLifecycle.windowWillShow()
     }
 
     #if DEBUG
@@ -295,6 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showMainWindow() {
+        shell.mainWindowWillShow()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         if let window = MainWindowOpener.window {
@@ -306,7 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func mainWindowClosed() {
-        shell.leave()
+        shell.mainWindowClosed()
         NSApp.setActivationPolicy(.accessory)
     }
 

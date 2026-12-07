@@ -1,9 +1,12 @@
 import Foundation
 import KnotCore
+import KnotFakes
 import KnotTestSupport
+import KnotUI
 import Testing
 
 @testable import Knot
+@testable import KnotApp
 
 @Test func deepLinksOnlyAcceptNavigation() throws {
     let id = UUID()
@@ -49,6 +52,65 @@ import Testing
     capture.prepareLaunch(nil)
     #expect(capture.sheet == .capture)
     #expect(capture.presentsCaptureAtLaunch)
+}
+
+@Test @MainActor func recordFromNotesKeepsKeyboardHiddenOnImmediateRefusal() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "KnotShellFocus-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var environment = AppEnvironment.makePreview(root: root)
+    environment.engine = RefusingRecordingEngine(wrapping: environment.engine)
+    let app = AppComposition(
+        environment: environment, live: nil,
+        context: UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild))
+    let shell = Shell(app: app)
+
+    shell.toggleRecordingFromNotes()
+    await shell.capture.settle()
+    #expect(shell.sheet == .capture)
+    #expect(shell.capture.recording == .idle)
+    #expect(shell.capture.problem == .couldNotStartRecording(KnotError.microphonePermissionRefused.code))
+    #expect(shell.captureInitialFocus == .none)
+
+    shell.sheet = nil
+    shell.showCapture()
+    #expect(shell.sheet == .capture)
+    #expect(shell.captureInitialFocus == .capture)
+}
+
+private struct RefusingRecordingEngine: CaptureEngine {
+    let base: any CaptureEngine
+
+    init(wrapping base: any CaptureEngine) { self.base = base }
+
+    func begin(_ request: CaptureRequest) async throws(KnotError) -> CaptureState {
+        try await base.begin(request)
+    }
+
+    func update(_ capture: CaptureID, with update: CaptureUpdate) async throws(KnotError) -> CaptureState {
+        try await base.update(capture, with: update)
+    }
+
+    func end(_ capture: CaptureID) async throws(KnotError) -> CaptureState {
+        try await base.end(capture)
+    }
+
+    func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState {
+        try await base.discard(capture)
+    }
+
+    func press(_ press: Press, recording request: CaptureRequest) async throws(KnotError) -> RecordingPressOutcome {
+        throw .microphonePermissionRefused
+    }
+
+    func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+        -> RecordingPressOutcome
+    {
+        throw .microphonePermissionRefused
+    }
+
+    func states() -> AsyncStream<CaptureState> { base.states() }
+    func live(_ capture: CaptureID) -> AsyncStream<LiveCaptureEvent> { base.live(capture) }
 }
 
 @Test @MainActor func theIOSSurfaceRouterRunsItsContract() async throws {

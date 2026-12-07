@@ -455,6 +455,66 @@ private let endingExplanations: [(RecordingEndReason?, String?)] = [
         #expect(model.problem == .couldNotStartRecording(KnotError.portUnavailable.code))
     }
 
+    @Test func anObservedRecordingShowsItsNoteWhenPlacementArrivesOnALaterOpenState() async throws {
+        // The recorder can publish durable frames before the store answers with the note ID.
+        let rig = StoreRig()
+        let earlier = try await rig.typed("about the roof", at: rig.clock.now()).noteID
+        let id: CaptureID = rig.ids.make()
+        let liveSince = rig.clock.now()
+        let engine = RecordingStateEngine()
+        engine.publish([
+            voiceState(id, noteID: nil, liveSince: liveSince),
+            voiceState(id, noteID: earlier, path: .inbox(KnotError.storeBusy.code), liveSince: liveSince),
+        ])
+        rig.environment.engine = engine
+        let model = NoteViewModel(
+            environment: rig.environment, context: rig.context(), followsAppendWindow: false, announcer: rig.announcer)
+        model.prepareNewCapture()
+        await settled(model)
+
+        await model.observeRecordings()
+        #expect(model.recording == .recording(id))
+        #expect(model.noteID == earlier)
+        #expect(model.capturePath == .inbox(KnotError.storeBusy.code))
+    }
+
+    @Test func aStoreRefreshDoesNotSupersedeLateRecordingPlacement() async throws {
+        let rig = StoreRig()
+        let second = try await rig.recording(at: rig.clock.now(), placement: .newNote)
+        rig.clock.advance(by: 43)
+        let first = try await rig.typed("shown before recording", at: rig.clock.now(), placement: .newNote)
+        let id: CaptureID = rig.ids.make()
+        let liveSince = rig.clock.now()
+        let engine = RecordingStateEngine()
+        engine.publish([
+            voiceState(id, noteID: nil, liveSince: liveSince),
+            voiceState(id, noteID: second.noteID, liveSince: liveSince),
+        ])
+        rig.environment.engine = engine
+        let model = rig.capture()
+        await model.refresh()
+        try #require(model.noteID == first.noteID)
+
+        let waiting = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { release.continuation.finish() }
+        await rig.notes.afterNextAssetRead {
+            waiting.continuation.finish()
+            for await _ in release.stream { break }
+        }
+
+        let observing = Task { await model.observeRecordings() }
+        var reads = waiting.stream.makeAsyncIterator()
+        _ = await reads.next()
+        #expect(model.noteID == first.noteID)
+
+        // A store refresh during the suspended read of `second` must preserve the pending placement.
+        await model.refresh()
+        release.continuation.finish()
+        await observing.value
+        #expect(model.noteID == second.noteID)
+    }
+
     @Test func textThatCannotBeSavedStaysInTheField() async throws {
         // No engine: the text cannot be saved anywhere, so it stays, and the surface says so.
         let rig = StoreRig()
@@ -483,10 +543,11 @@ private func waitForRecordingUpdate(_ condition: () -> Bool) async {
 }
 
 private func voiceState(
-    _ id: CaptureID, outcome: CaptureOutcome = .open, ending: RecordingEndReason? = nil, liveSince: Date? = nil
+    _ id: CaptureID, noteID: NoteID? = nil, outcome: CaptureOutcome = .open, path: CapturePath = .store,
+    ending: RecordingEndReason? = nil, liveSince: Date? = nil
 ) -> CaptureState {
     CaptureState(
-        captureID: id, kind: .voice, noteID: nil, outcome: outcome, path: .store, durableRevision: 1,
+        captureID: id, kind: .voice, noteID: noteID, outcome: outcome, path: path, durableRevision: 1,
         recordingEnding: ending, liveSince: liveSince)
 }
 

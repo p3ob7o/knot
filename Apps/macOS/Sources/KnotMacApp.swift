@@ -28,7 +28,10 @@ struct KnotMacApp: App {
         Window(MainWindowOpener.title, id: MainWindowOpener.sceneID) {
             MainWindow(shell: delegate.shell)
                 .frame(minWidth: 420, minHeight: 320)
-                .onAppear { NSApp.setActivationPolicy(.regular) }
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    delegate.shell.mainWindowWillShow()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notice in
                     if let window = notice.object as? NSWindow, window.title == MainWindowOpener.title {
                         delegate.mainWindowClosed()
