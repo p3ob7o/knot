@@ -347,7 +347,7 @@ collect_distribution_logs() {
         if ((KEEP_DIAGNOSIS)); then
             name="$(basename "$found")"
             failed=0
-            if ! files="$(cd "$found" && find . -type f -print 2>/dev/null)"; then
+            if ! files="$(cd "$found" 2>/dev/null && find . -type f -print 2>/dev/null)"; then
                 printf 'release: Xcode'"'"'s distribution log %s cannot be read whole: it is left where it is\n' "$name" | release_filter >&2
                 problem=1
                 continue
@@ -355,11 +355,15 @@ collect_distribution_logs() {
             while IFS= read -r file; do
                 [[ -n $file ]] || continue
                 copy="$RUN/distribution-logs/$name/$file"
-                mkdir -p "$(dirname "$copy")"
-                if [[ -r $found/$file ]] && release_filter <"$found/$file" >"$copy.partial" 2>/dev/null && mv "$copy.partial" "$copy"; then
+                if {
+                    mkdir -p "$(dirname "$copy")" &&
+                        [[ -r $found/$file ]] &&
+                        release_filter <"$found/$file" >"$copy.partial" &&
+                        mv "$copy.partial" "$copy"
+                } 2>/dev/null; then
                     kept=1
                 else
-                    rm -f "$copy.partial"
+                    rm -f "$copy.partial" 2>/dev/null || true
                     printf 'release: %s of Xcode'"'"'s distribution log %s cannot be read and filtered\n' "$file" "$name" | release_filter >&2
                     failed=1
                 fi
@@ -370,7 +374,14 @@ collect_distribution_logs() {
                 continue
             fi
         fi
-        rm -rf "$found"
+        if ! rm -rf "$found" 2>/dev/null || [[ -e $found ]]; then
+            problem=1
+            if [[ $found == "$TMP"/* ]]; then
+                printf 'release: Xcode'"'"'s distribution log %s could not be removed\n' "$(basename "$found")" | release_filter >&2
+            else
+                printf 'release: Xcode'"'"'s distribution log %s could not be removed from %s\n' "$(basename "$found")" "$(knot_home_path "$found")" | release_filter >&2
+            fi
+        fi
     done <"$TMP/distribution-logs"
     ((kept == 0)) || printf 'release: what Xcode wrote of the export, filtered: .build/release/%s/distribution-logs/\n' "$(basename "$RUN")" >&2
     return "$problem"
@@ -379,6 +390,7 @@ collect_distribution_logs() {
 # The files Xcode leaves beside the exported products, such as DistributionSummary.plist, name
 # the team: each is filtered, through a copy that replaces it. One that cannot be read or
 # filtered is removed and reported, and the function returns 1.
+UNFILTERED_KEPT=0
 scrub_export_files() {
     [[ -n $EXPORT && -d $RUN/export ]] || return 0
     local file problem=0 label="Knot.ipa"
@@ -389,11 +401,16 @@ scrub_export_files() {
         return 1
     fi
     while IFS= read -r -d '' file; do
-        if [[ -r $file ]] && release_filter <"$file" >"$file.filtering" 2>/dev/null && mv "$file.filtering" "$file"; then
+        if { [[ -r $file ]] && release_filter <"$file" >"$file.filtering" && mv "$file.filtering" "$file"; } 2>/dev/null; then
             continue
         fi
-        rm -f "$file.filtering" "$file"
-        printf 'release: %s, beside %s, cannot be read and filtered: it is removed\n' "$(basename "$file")" "$label" | release_filter >&2
+        rm -f "$file.filtering" "$file" 2>/dev/null || true
+        if [[ ! -e $file && ! -L $file ]]; then
+            printf 'release: %s, beside %s, cannot be read and filtered: it is removed\n' "$(basename "$file")" "$label" | release_filter >&2
+        else
+            UNFILTERED_KEPT=1
+            printf 'release: %s, beside %s, cannot be read and filtered and could not be removed: it remains on disk\n' "$(basename "$file")" "$label" | release_filter >&2
+        fi
         problem=1
     done <"$TMP/sidecars"
     return "$problem"
@@ -405,13 +422,24 @@ UPLOADED_FILES=()
 # It reaches the run's release.log first, then the terminal and the failure log.
 RETRY_SENTENCE=""
 report_upload_unfinished() {
-    [[ $PHASE == upload && $UPLOAD_REPORTED != 1 ]] || return 0
-    local prior=""
+    [[ ( $PHASE == upload || $PHASE == between-uploads ) && $UPLOAD_REPORTED != 1 ]] || return 0
+    local prior="" what="" retry="$RETRY_SENTENCE"
+    if [[ $PHASE == between-uploads ]]; then
+        local already="${UPLOADED_FILES[*]}"
+        local remaining="${artifacts[${#UPLOADED_FILES[@]}]##*/}"
+        what="The run was cut short before uploading build $BUILD in $remaining. Already uploaded in this run: $already. Nothing more was sent to App Store Connect."
+        retry="Check App Store Connect for build $BUILD of $already; with the owner's word, retry only the remaining product ($remaining) with a build number App Store Connect has not taken."
+        log_line "FAIL  release-upload-interrupted: $what $retry" || true
+        UPLOAD_REPORTED=1
+        knot_report "release-upload-interrupted" "$what" "$retry" \
+            "unsafe" "App Store Connect already received $already; the run's folder holds the export" || true
+        return 0
+    fi
     ((${#UPLOADED_FILES[@]} == 0)) || prior=" Already uploaded in this run: ${UPLOADED_FILES[*]}."
-    local what="The upload of build $BUILD in $filename was cut short before its outcome was recorded: it may have reached App Store Connect.${prior} It was not retried."
-    log_line "FAIL  release-upload-interrupted: $what $RETRY_SENTENCE" || true
+    what="The upload of build $BUILD in $filename was cut short before its outcome was recorded: it may have reached App Store Connect.${prior} It was not retried."
+    log_line "FAIL  release-upload-interrupted: $what $retry" || true
     UPLOAD_REPORTED=1
-    knot_report "release-upload-interrupted" "$what" "$RETRY_SENTENCE" \
+    knot_report "release-upload-interrupted" "$what" "$retry" \
         "unsafe" "the upload may have reached App Store Connect; the run's folder holds the export" || true
 }
 
@@ -425,12 +453,17 @@ finish() {
     if ((REHEARSAL_MAC_ACTIVE)); then knot_unregister_apps "$RUN" >/dev/null 2>&1 || true; fi
     if [[ -n $DERIVED && -d $DERIVED ]]; then
         knot_unregister_apps "$DERIVED" >/dev/null 2>&1 || true
-        rm -rf "$DERIVED"
+        rm -rf "$DERIVED" 2>/dev/null || true
     fi
-    [[ -z $TMP ]] || rm -rf "$TMP"
+    [[ -z $TMP ]] || rm -rf "$TMP" 2>/dev/null || true
     if ((record)); then
-        knot_report "release-record" "A record of the export could not be read and filtered: each is named above." \
-            "Read what is named. Nothing unfiltered is kept in the run's folder." "safe" "the run's folder" || true
+        if ((UNFILTERED_KEPT)); then
+            knot_report "release-record" "A record of the export could not be read and filtered, and could not be removed: each is named above." \
+                "Read what is named and remove any remaining unfiltered file from the run's folder." "safe" "the run's folder" || true
+        else
+            knot_report "release-record" "A record of the export could not be read and filtered: each is named above." \
+                "Read what is named. Nothing unfiltered is kept in the run's folder." "safe" "the run's folder" || true
+        fi
         ((status != 0)) || status=1
     fi
     exit "$status"
@@ -447,7 +480,7 @@ on_signal() {
             cp "$TMP/altool.out" "$RUN/$PHASE.log" 2>/dev/null || true ;;
     esac
     case $PHASE in
-        upload) report_upload_unfinished ;;
+        upload | between-uploads) report_upload_unfinished ;;
         validate)
             knot_report "release-validation-interrupted" "App Store Connect's validation was cut short by a signal. Nothing was uploaded. What altool said is in the run's validate.log." \
                 "Make a new run: a run is never resumed." "safe" "the run's folder" || true ;;
@@ -1311,6 +1344,11 @@ def signed_entitlements(part):
 def check_mac_sandbox(part, entitlements):
     if entitlements.get("com.apple.security.app-sandbox") is not True:
         fail("signatures", rel(part), "no enabled app sandbox entitlement")
+    if part == app:
+        if entitlements.get("com.apple.security.device.audio-input") is not True:
+            fail("signatures", rel(part), "no microphone sandbox entitlement, com.apple.security.device.audio-input")
+        if entitlements.get("com.apple.security.files.user-selected.read-write") is not True:
+            fail("signatures", rel(part), "no user-selected-files sandbox entitlement, com.apple.security.files.user-selected.read-write")
     if entitlements.get("com.apple.security.application-groups") != [group]:
         fail("signatures", rel(part), "its app group is not %s alone" % group)
     if any(key in entitlements for key in ("get-task-allow", "com.apple.security.get-task-allow")):
@@ -1419,6 +1457,11 @@ def check_signatures():
             environment = e.get("com.apple.developer.icloud-container-environment")
             if environment != "Production":
                 fail("signatures", rel(part), "iCloud container environment %s, not Production" % (environment or "not set"))
+        if part == app:
+            services = e.get("com.apple.developer.icloud-services")
+            if services != ["CloudKit"]:
+                fail("signatures", rel(part), "iCloud services %s, not CloudKit alone" % (
+                    ", ".join(str(v) for v in services) if isinstance(services, list) and services else "none"))
         if not mac and e.get("com.apple.security.application-groups") != [group]:
             fail("signatures", rel(part), "app groups %s, not %s alone" % (", ".join(e.get("com.apple.security.application-groups") or []) or "none", group))
     if mac:
@@ -1583,8 +1626,14 @@ for product in "${products[@]}"; do
             "Read them. A signing error that names a certificate, a profile or the account needs the owner." "safe" \
             "Xcode may have made a distribution certificate or an App Store profile in the owner's account; the run's folder"
     fi
-    scrub_export_files || knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered: it is removed, named above. Nothing was sent to App Store Connect." \
-        "Read what is named, and make a new run." "safe" "the run's folder, which holds the export"
+    if ! scrub_export_files; then
+        if ((UNFILTERED_KEPT)); then
+            knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered and could not be removed: it remains on disk, named above. Nothing was sent to App Store Connect." \
+                "Remove the remaining file named above, then make a new run." "safe" "the run's folder, which holds the export"
+        fi
+        knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered: it is removed, named above. Nothing was sent to App Store Connect." \
+            "Read what is named, and make a new run." "safe" "the run's folder, which holds the export"
+    fi
     DIGEST="$(shasum -a 256 "$ARTIFACT" | cut -d' ' -f1)" || knot_fail "release-export" "$filename cannot be read." "Read the run's folder." "safe" "the run's folder"
     unpacked="$TMP/unpacked"
     rm -rf "$unpacked"
@@ -1632,11 +1681,15 @@ done
 # ------------------------------------------------------------------ App Store Connect
 
 # The file sent is the file checked: its SHA-256, found again before each call of altool.
+hash_artifact() { shasum -a 256 "$ARTIFACT" >"$TMP/digest.out" 2>/dev/null; }
 same_file() { # same_file <step>
-    local now already=""
-    now="$(shasum -a 256 "$ARTIFACT" 2>/dev/null | cut -d' ' -f1)" || now=""
+    local now="" already=""
+    rm -f "$TMP/digest.out"
+    waited hash_artifact || true
+    now="$(cut -d' ' -f1 "$TMP/digest.out" 2>/dev/null)" || now=""
     if [[ $now != "$DIGEST" ]]; then
         if ((${#UPLOADED_FILES[@]} > 0)); then
+            UPLOAD_REPORTED=1
             already="${UPLOADED_FILES[*]}"
             knot_fail "release-changed" "$filename is not the file that was checked: its SHA-256 changed before $1. Already uploaded in this run: $already. Nothing more was sent to App Store Connect." \
                 "Check App Store Connect for build $BUILD of $already; with the owner's word, retry only the remaining product ($filename) with a build number App Store Connect has not taken." \
@@ -1718,7 +1771,14 @@ for index in "${!artifacts[@]}"; do
     # The outcome, in the log first. Once the log holds it the upload succeeded: a print that fails
     # after it, a reader gone among the causes, changes neither the outcome nor the status.
     uploaded="uploaded: Knot $WANT_VERSION ($BUILD), $LEVEL, from ${AT:0:12} ($filename). App Store Connect processes it before TestFlight offers it."
-    log_line "$uploaded" && PHASE=""
-    UPLOADED_FILES+=("$filename")
-    { printf 'release: %s\n' "$uploaded" | release_filter 2>/dev/null; } && PHASE="" || true
+    next_phase=""
+    if ((index + 1 < ${#artifacts[@]})); then next_phase=between-uploads; fi
+    if log_line "$uploaded"; then
+        UPLOADED_FILES+=("$filename")
+        PHASE=$next_phase
+    fi
+    if { printf 'release: %s\n' "$uploaded" | release_filter 2>/dev/null; }; then
+        ((${#UPLOADED_FILES[@]} > index)) || UPLOADED_FILES+=("$filename")
+        PHASE=$next_phase
+    fi
 done
