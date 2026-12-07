@@ -100,24 +100,30 @@ import Testing
         context: UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild))
     let shell = Shell(app: app)
     shell.sheet = .capture
-    #expect(!shell.observesRecentlyDeleted)
+    #expect(shell.recentlyDeletedObservation == nil)
 
     shell.sheet = .settings
-    #expect(shell.observesRecentlyDeleted)
+    #expect(shell.recentlyDeletedObservation == .settings)
     shell.sheet = nil
-    #expect(!shell.observesRecentlyDeleted)
+    #expect(shell.recentlyDeletedObservation == nil)
 
     shell.path = [.note(second)]
-    shell.deleteNote(first)
-    for _ in 0..<50 where shell.deletedNote == nil {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    await shell.performDeleteNote(first)
     #expect(shell.deletedNote?.undoOffer == .deletedNote(first))
     #expect(shell.path == [.note(second)])
-    #expect(shell.observesRecentlyDeleted)
+    #expect(shell.recentlyDeletedObservation == .undo(first))
 
     shell.showRecentlyDeleted()
-    #expect(!shell.observesRecentlyDeleted)
+    #expect(shell.recentlyDeletedObservation == nil)
+
+    // Reconcile even when the cached list starts empty and another device restores before the first read.
+    shell.path = []
+    #expect(shell.recentlyDeleted.items.isEmpty)
+    _ = try await environment.notes.restore(.note(first))
+    await shell.recentlyDeleted.refresh()
+    shell.reconcileDeletedNote()
+    #expect(shell.recentlyDeleted.items.isEmpty)
+    #expect(shell.deletedNote == nil)
 }
 
 private struct RefusingRecordingEngine: CaptureEngine {

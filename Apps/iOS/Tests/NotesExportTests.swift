@@ -93,9 +93,8 @@ import Testing
         try #require(note.undoOffer == .deletedNote(receipt.noteID))
         shell.noteDeleted(note)
         await shell.recentlyDeleted.refresh()
-        let previousItems = shell.recentlyDeleted.items
-        try #require(previousItems.contains(where: { $0.id == target }))
-        shell.reconcileDeletedNote(previousItems: previousItems)
+        try #require(shell.recentlyDeleted.items.contains(where: { $0.id == target }))
+        shell.reconcileDeletedNote()
         #expect(shell.deletedNote === note)
 
         await shell.recentlyDeleted.restore(target)
@@ -109,7 +108,7 @@ import Testing
             _ = try await environment.notes.note(receipt.noteID)
         }
 
-        shell.reconcileDeletedNote(previousItems: previousItems)
+        shell.reconcileDeletedNote()
         #expect(shell.deletedNote == nil)
     }
 }

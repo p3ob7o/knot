@@ -54,6 +54,8 @@ public final class StreamViewModel {
     private let onDismissSetupRow: @Sendable (SetupRow) -> Void
     private var next: StreamPosition?
     private var loadingMore = false
+    private var loadMoreWaiters: [CheckedContinuation<Void, Never>] = []
+    private var lastLoadMoreFailed = false
     private var pendingLoadMore = false
     private var activeLoads = 0
     private var pageGeneration = 0
@@ -120,19 +122,26 @@ public final class StreamViewModel {
 
     /// Reads the next page.
     public func loadMore() async {
-        if activeLoads > 0 {
-            pendingLoadMore = true
-            return
-        }
-        guard !loadingMore, hasMore else { return }
-        loadingMore = true
-        defer { loadingMore = false }
+        let startingPages = pages
         while !Task.isCancelled {
             if activeLoads > 0 {
                 pendingLoadMore = true
                 return
             }
-            guard let cursor = next else { return }
+            if loadingMore {
+                await withCheckedContinuation { loadMoreWaiters.append($0) }
+                if Task.isCancelled || pages > startingPages || lastLoadMoreFailed { return }
+                continue
+            }
+            guard hasMore, let cursor = next else { return }
+            loadingMore = true
+            lastLoadMoreFailed = false
+            defer {
+                loadingMore = false
+                let waiters = loadMoreWaiters
+                loadMoreWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
             let generation = pageGeneration
             do {
                 let page = try await environment.notes.stream(after: cursor, limit: pageSize)
@@ -151,6 +160,7 @@ public final class StreamViewModel {
                 rows += page.notes.filter { !known.contains($0.note.id) }.map(row)
                 return
             } catch {
+                lastLoadMoreFailed = true
                 problem = StoreProblem(error)
                 return
             }

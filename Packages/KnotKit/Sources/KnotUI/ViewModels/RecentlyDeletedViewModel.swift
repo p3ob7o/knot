@@ -69,6 +69,8 @@ public enum RestoreNotice: Hashable, Sendable {
 @MainActor @Observable public final class RecentlyDeletedViewModel {
     public private(set) var items: [DeletedItemRow] = []
     public private(set) var isLoaded = false
+    /// Incremented after every successful `refresh()`, even when `items` matches the prior list.
+    public private(set) var refreshCount = 0
     /// A failed read. Restore feedback is kept separately so a store signal cannot clear it.
     public private(set) var problem: StoreProblem?
     public private(set) var restoring: RestoreTarget?
@@ -85,6 +87,11 @@ public enum RestoreNotice: Hashable, Sendable {
 
     var now: Date { environment.clock.now() }
 
+    /// Drops any read started before a newer deletion so it cannot reconcile against stale state.
+    public func invalidatePendingReads() {
+        readGeneration += 1
+    }
+
     public func refresh() async {
         guard !Task.isCancelled else { return }
         readGeneration += 1
@@ -97,6 +104,7 @@ public enum RestoreNotice: Hashable, Sendable {
             guard generation == readGeneration, !Task.isCancelled else { return }
             items = deleted.map(DeletedItemRow.init)
             problem = nil
+            refreshCount &+= 1
         } catch {
             guard generation == readGeneration, !Task.isCancelled else { return }
             problem = StoreProblem(error)

@@ -264,6 +264,37 @@ import Testing
         #expect(!stream.hasMore)
     }
 
+    @Test func paginationContinuesWhenARefreshChangesTheLastRowAndCancelsThePriorTask() async throws {
+        let rig = StoreRig()
+        for index in 0..<5 {
+            try await rig.typed("note \(index)", at: rig.clock.now(), placement: .newNote)
+            rig.clock.advance(by: 60)
+        }
+        let gatedStore = GatedPageStore(notes: rig.notes)
+        rig.environment.notes = gatedStore
+        let stream = StreamViewModel(environment: rig.environment, context: rig.context(), pageSize: 2)
+        await stream.load()
+        try #require(stream.rows.map(\.title) == ["note 4", "note 3"])
+
+        let pagingA = Task { await stream.loadMore() }
+        var entered = gatedStore.entered.makeAsyncIterator()
+        _ = await entered.next()
+
+        // A new note replaces the last visible row on page 1, so SwiftUI cancels A and starts B.
+        try await rig.typed("note 5", at: rig.clock.now(), placement: .newNote)
+        await stream.load()
+        try #require(stream.rows.map(\.title) == ["note 5", "note 4"])
+
+        pagingA.cancel()
+        let pagingB = Task { await stream.loadMore() }
+        await Task.yield()
+        gatedStore.resume.finish()
+        await pagingA.value
+        await pagingB.value
+        #expect(stream.rows.map(\.title) == ["note 5", "note 4", "note 3", "note 2"])
+        #expect(stream.hasMore)
+    }
+
     // MARK: First run
 
     @Test(arguments: [

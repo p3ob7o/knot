@@ -48,6 +48,7 @@ final class Shell {
     private(set) var presentsCaptureAtLaunch = true
     private(set) var captureInitialFocus: NoteView.InitialFocus = .capture
     private(set) var deletedNote: NoteViewModel?
+    private var deletedNoteRefreshBaseline: Int?
     private(set) var noteDeletionFeedback = 0
     private let sync: StreamSyncObservation
     private var preparedLaunch = false
@@ -283,14 +284,22 @@ final class Shell {
         }
     }
 
+    enum RecentlyDeletedObservation: Equatable {
+        case settings
+        case undo(NoteID)
+    }
+
     func deleteNote(_ id: NoteID) {
-        Task {
-            let model = await stream.deleteNote(id)
-            if model.isClosed {
-                recordDeletedNote(model, popOpenNote: false)
-            } else if model.problem != nil {
-                deletedNote = model
-            }
+        Task { await performDeleteNote(id) }
+    }
+
+    func performDeleteNote(_ id: NoteID) async {
+        let model = await stream.deleteNote(id)
+        if model.isClosed {
+            recordDeletedNote(model, popOpenNote: false)
+        } else if model.problem != nil {
+            deletedNote = model
+            deletedNoteRefreshBaseline = nil
         }
     }
 
@@ -300,6 +309,8 @@ final class Shell {
 
     private func recordDeletedNote(_ model: NoteViewModel, popOpenNote: Bool) {
         noteDeletionFeedback &+= 1
+        recentlyDeleted.invalidatePendingReads()
+        deletedNoteRefreshBaseline = recentlyDeleted.refreshCount
         deletedNote = model
         if popOpenNote {
             path = []
@@ -309,16 +320,23 @@ final class Shell {
         if !search.query.isEmpty { search.setQuery(search.query) }
     }
 
-    var observesRecentlyDeleted: Bool {
-        sheet == .settings || (deletedNote?.undoOffer != nil && !path.contains(.recentlyDeleted))
+    var recentlyDeletedObservation: RecentlyDeletedObservation? {
+        if sheet == .settings { return .settings }
+        if case .deletedNote(let id) = deletedNote?.undoOffer, !path.contains(.recentlyDeleted) {
+            return .undo(id)
+        }
+        return nil
     }
 
-    func reconcileDeletedNote(previousItems: [DeletedItemRow]) {
+    func reconcileDeletedNote() {
         guard case .deletedNote(let id) = deletedNote?.undoOffer,
-            previousItems.contains(where: { $0.id == .note(id) }),
+            let baseline = deletedNoteRefreshBaseline,
+            recentlyDeleted.refreshCount != baseline,
+            recentlyDeleted.problem == nil,
             !recentlyDeleted.items.contains(where: { $0.id == .note(id) })
         else { return }
         deletedNote = nil
+        deletedNoteRefreshBaseline = nil
     }
 
     func undoNoteDeletion() {
@@ -326,7 +344,10 @@ final class Shell {
         deletedNote.undo()
         Task {
             await deletedNote.settle()
-            if self.deletedNote === deletedNote, !deletedNote.isClosed { self.deletedNote = nil }
+            if self.deletedNote === deletedNote, !deletedNote.isClosed {
+                self.deletedNote = nil
+                deletedNoteRefreshBaseline = nil
+            }
             if !search.query.isEmpty { search.setQuery(search.query) }
         }
     }
@@ -448,12 +469,12 @@ struct ShellView: View {
             guard let connection = sceneDelegate.connection else { return }
             await shell.connect(connection.destination)
         }
-        .onChange(of: shell.recentlyDeleted.items) { previousItems, _ in
-            shell.reconcileDeletedNote(previousItems: previousItems)
+        .onChange(of: shell.recentlyDeleted.refreshCount) { _, _ in
+            shell.reconcileDeletedNote()
         }
         .task { await shell.capture.observeRecordings(announceStart: false) }
-        .task(id: shell.observesRecentlyDeleted) {
-            guard shell.observesRecentlyDeleted else { return }
+        .task(id: shell.recentlyDeletedObservation) {
+            guard shell.recentlyDeletedObservation != nil else { return }
             await shell.recentlyDeleted.observeStore()
         }
         .sensoryFeedback(.impact(weight: .light), trigger: shell.noteDeletionFeedback)
