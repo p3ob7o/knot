@@ -379,6 +379,7 @@ collect_distribution_logs() {
             if [[ $found == "$TMP"/* ]]; then
                 printf 'release: Xcode'"'"'s distribution log %s could not be removed\n' "$(basename "$found")" | release_filter >&2
             else
+                [[ $found != "$RUN"/* ]] || UNFILTERED_KEPT=1
                 printf 'release: Xcode'"'"'s distribution log %s could not be removed from %s\n' "$(basename "$found")" "$(knot_home_path "$found")" | release_filter >&2
             fi
         fi
@@ -397,8 +398,9 @@ scrub_export_files() {
     [[ $PRODUCTS == ios ]] || label="the exported deliverables"
     if ! find "$RUN/export" -type f ! -path "$RUN/export/Knot.ipa" ! -path "$RUN/export/Knot.pkg" \
         ! -path "$RUN/export/ios/Knot.ipa" ! -path "$RUN/export/mac/Knot.pkg" ! -name '*.filtering' -print0 >"$TMP/sidecars" 2>/dev/null; then
-        printf 'release: the files beside %s cannot be listed whole\n' "$label" >&2
-        return 1
+        UNFILTERED_KEPT=1
+        problem=1
+        printf 'release: the files beside %s cannot be listed whole: unfiltered files may remain on disk\n' "$label" >&2
     fi
     while IFS= read -r -d '' file; do
         if { [[ -r $file ]] && release_filter <"$file" >"$file.filtering" && mv "$file.filtering" "$file"; } 2>/dev/null; then
@@ -455,10 +457,17 @@ finish() {
         knot_unregister_apps "$DERIVED" >/dev/null 2>&1 || true
         rm -rf "$DERIVED" 2>/dev/null || true
     fi
-    [[ -z $TMP ]] || rm -rf "$TMP" 2>/dev/null || true
+    if [[ -n $TMP ]]; then
+        rm -rf "$TMP" 2>/dev/null || true
+        if [[ -e $TMP ]]; then
+            record=1
+            UNFILTERED_KEPT=1
+            printf 'release: temporary folder %s could not be removed: unfiltered files may remain on disk\n' "$(basename "$TMP")" | release_filter >&2
+        fi
+    fi
     if ((record)); then
         if ((UNFILTERED_KEPT)); then
-            knot_report "release-record" "A record of the export could not be read and filtered, and could not be removed: each is named above." \
+            knot_report "release-record" "A record of the export could not be read and filtered, and unfiltered files may remain in the run's folder: each is named above." \
                 "Read what is named and remove any remaining unfiltered file from the run's folder." "safe" "the run's folder" || true
         else
             knot_report "release-record" "A record of the export could not be read and filtered: each is named above." \
@@ -1628,8 +1637,8 @@ for product in "${products[@]}"; do
     fi
     if ! scrub_export_files; then
         if ((UNFILTERED_KEPT)); then
-            knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered and could not be removed: it remains on disk, named above. Nothing was sent to App Store Connect." \
-                "Remove the remaining file named above, then make a new run." "safe" "the run's folder, which holds the export"
+            knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered, and unfiltered files may remain on disk, named above. Nothing was sent to App Store Connect." \
+                "Remove any remaining unfiltered file named above, then make a new run." "safe" "the run's folder, which holds the export"
         fi
         knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered: it is removed, named above. Nothing was sent to App Store Connect." \
             "Read what is named, and make a new run." "safe" "the run's folder, which holds the export"
@@ -1744,6 +1753,7 @@ fi
 for index in "${!artifacts[@]}"; do
     ARTIFACT=${artifacts[index]} DIGEST=${digests[index]}
     filename=${ARTIFACT##*/}
+    if ((${#UPLOADED_FILES[@]} > 0)); then PHASE=between-uploads; fi
     same_file "the upload"
     say "uploading $filename to App Store Connect, once"
     UPLOAD_REPORTED=0
@@ -1771,14 +1781,9 @@ for index in "${!artifacts[@]}"; do
     # The outcome, in the log first. Once the log holds it the upload succeeded: a print that fails
     # after it, a reader gone among the causes, changes neither the outcome nor the status.
     uploaded="uploaded: Knot $WANT_VERSION ($BUILD), $LEVEL, from ${AT:0:12} ($filename). App Store Connect processes it before TestFlight offers it."
+    UPLOADED_FILES+=("$filename")
     next_phase=""
     if ((index + 1 < ${#artifacts[@]})); then next_phase=between-uploads; fi
-    if log_line "$uploaded"; then
-        UPLOADED_FILES+=("$filename")
-        PHASE=$next_phase
-    fi
-    if { printf 'release: %s\n' "$uploaded" | release_filter 2>/dev/null; }; then
-        ((${#UPLOADED_FILES[@]} > index)) || UPLOADED_FILES+=("$filename")
-        PHASE=$next_phase
-    fi
+    log_line "$uploaded" && PHASE=$next_phase || true
+    { printf 'release: %s\n' "$uploaded" | release_filter 2>/dev/null; } && PHASE=$next_phase || true
 done

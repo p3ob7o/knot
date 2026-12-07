@@ -3526,7 +3526,12 @@ with open(os.path.join(export, "DistributionSummary.plist"), "wb") as f:
     plistlib.dump({"Knot.ipa": [{"team": {"id": team, "name": "Synthetic Team"}, "certificate": "Apple Distribution: Synthetic (%s)" % team}]}, f)
 with open(os.path.join(export, "Packaging.log"), "w") as f:
     f.write("Signing with team %s, authenticated with the key %s\n" % (team, key_id))
-if "sidecar-ro" in broken:
+if "sidecar-unlisted" in broken:
+    sub = os.path.join(export, "sub")
+    os.mkdir(sub)
+    shutil.move(os.path.join(export, "Packaging.log"), os.path.join(sub, "Packaging-%s-%s.log" % (key_id, team)))
+    os.chmod(sub, 0o111)
+elif "sidecar-ro" in broken:
     unwritable_name = os.path.join(export, "Packaging-%s-%s.log" % (key_id, team))
     shutil.move(os.path.join(export, "Packaging.log"), unwritable_name)
     os.chmod(export, 0o500)
@@ -3583,6 +3588,9 @@ if [[ $stood == -exportArchive ]]; then
         echo "authenticated with $key_id" >"$logs/IDEDistribution.verbose-$key_id.log"
         chmod 000 "$logs/IDEDistribution.verbose-$key_id.log"
     fi
+    if [[ -n ${KNOT_RL_TMP_LOG_RO:-} ]]; then
+        chmod 500 "$logs"
+    fi
     echo "IDEDistribution: Created bundle at path \"$logs\"."
     echo "Exporting with the key $key_id, issuer $issuer, from $key_path and $(python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$key_path")"
     if [[ -n ${KNOT_RL_EXPORT_HOLD:-} ]]; then
@@ -3631,7 +3639,8 @@ echo "Authenticating with the key $key_id, issuer $issuer, from $key_path and $(
 echo "Issuer, as a server may print it: $(tr 'a-z' 'A-Z' <<<"$issuer")"
 # A hold, during the validation or the upload: until the test writes <record>.go, or a signal
 # ends the stand-in; the suite's limit, ten minutes, ends it otherwise.
-if [[ $1 == --validate-app && -n ${KNOT_RL_VALIDATE_HOLD:-} ]] || [[ $1 == --upload-package && -n ${KNOT_RL_UPLOAD_HOLD:-} ]]; then
+if [[ $1 == --validate-app && -n ${KNOT_RL_VALIDATE_HOLD:-} ]] || [[ $1 == --upload-package && -n ${KNOT_RL_UPLOAD_HOLD:-} ]] ||
+   [[ $1 == --upload-package && $2 == *.ipa && -n ${KNOT_RL_UNLOGGED_PARTIAL:-} ]]; then
     echo $$ >"$KNOT_RL_RECORD.pid"
     : >"$KNOT_RL_RECORD.sleeping"
     until [[ -e $KNOT_RL_RECORD.go ]] || ((SECONDS > 600)); do sleep 0.1; done
@@ -3639,6 +3648,10 @@ if [[ $1 == --validate-app && -n ${KNOT_RL_VALIDATE_HOLD:-} ]] || [[ $1 == --upl
 fi
 [[ $1 == --validate-app && -n ${KNOT_RL_TAMPER:-} ]] && echo "changed" >>"$2"
 [[ $1 == --upload-package && $2 == *.ipa && -n ${KNOT_RL_TAMPER_PKG_AFTER_IPA:-} ]] && echo "changed" >>"$(dirname "$2")/../mac/Knot.pkg"
+if [[ $1 == --upload-package && $2 == *.ipa && -n ${KNOT_RL_UNLOGGED_PARTIAL:-} ]]; then
+    chmod 400 "$(dirname "$2")/../../release.log"
+    echo "changed" >>"$(dirname "$2")/../mac/Knot.pkg"
+fi
 if [[ $1 == --validate-app && -n ${KNOT_RL_VALIDATE_FAIL:-} ]] || [[ $1 == --upload-package && -n ${KNOT_RL_UPLOAD_FAIL:-} ]] ||
    [[ $1 == --validate-app && $2 == *.pkg && -n ${KNOT_RL_MAC_VALIDATE_FAIL:-} ]]; then
     echo "ERROR: synthetic: the server did not answer"
@@ -3982,6 +3995,20 @@ rl_sidecar_ro_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl
 chmod 700 "$rl_sidecar_ro_run/export" 2>/dev/null || true
 rm -rf "$rl_sidecar_ro_run"
 rl_sidecar_ro="$rl_sidecar_ro_status/$(rl_calls sidecar-ro altool)/$rl_sidecar_ro_kept/$rl_sidecar_ro_out_clean"
+rl_sidecar_unlisted_status="$(rl_run sidecar-unlisted "${rl_key[@]}" KNOT_RL_EXPORT_BREAK=sidecar-unlisted -- M2 --commit "$rl_head" --build-number 7 --upload)"
+rl_sidecar_unlisted_run="$rl/tree/.build/release/$(rl_folder sidecar-unlisted)"
+rl_sidecar_unlisted_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/sidecar-unlisted.out" && echo clean || echo leaked)"
+chmod 700 "$rl_sidecar_unlisted_run/export/sub" 2>/dev/null || true
+rl_sidecar_unlisted_kept="$([[ -e $rl_sidecar_unlisted_run/export/sub/Packaging-$rl_key_id-$rl_team.log ]] && echo kept || echo gone)"
+rm -rf "$rl_sidecar_unlisted_run"
+rl_sidecar_unlisted="$rl_sidecar_unlisted_status/$(rl_calls sidecar-unlisted altool)/$rl_sidecar_unlisted_kept/$rl_sidecar_unlisted_out_clean"
+rl_tmp_ro_status="$(rl_run tmp-ro "${rl_key[@]}" KNOT_RL_TMP_LOG_RO=1 -- M2 --commit "$rl_head" --build-number 7 --validate)"
+rl_tmp_ro_run="$rl/tree/.build/release/$(rl_folder tmp-ro)"
+rl_tmp_ro_kept="$([[ -e $rl_tmp_ro_run/tmp ]] && echo kept || echo gone)"
+rl_tmp_ro_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/tmp-ro.out" && echo clean || echo leaked)"
+chmod -R u+w "$rl_tmp_ro_run/tmp" 2>/dev/null || true
+rm -rf "$rl_tmp_ro_run"
+rl_tmp_ro="$rl_tmp_ro_status/$rl_tmp_ro_kept/$rl_tmp_ro_out_clean"
 rl_foreign="$(getconf DARWIN_USER_TEMP_DIR)Knot_self-test-$$-$RANDOM.xcdistributionlogs"
 mkdir -p "$rl_foreign"
 echo "another run's log" >"$rl_foreign/IDEDistribution.standard.log"
@@ -3991,7 +4018,7 @@ rl_foreign_status="$rl_foreign_status/$([[ -f $rl_foreign/IDEDistribution.standa
 rm -rf "$rl_foreign"
 rl_diag="$(rl_run diag "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 KNOT_RL_DIAG_UNREADABLE=1 -- M2 --commit "$rl_head" --build-number 7 --upload)/$(rl_tmp diag)/$(rl_clean diag)"
 rl_diag_logs="$rl/tree/.build/release/$(rl_folder diag)/distribution-logs/Knot_synthetic.xcdistributionlogs"
-rl_verdicts="$rl_verdicts sidecar $rl_sidecar sidecar-ro $rl_sidecar_ro foreign $rl_foreign_status diag $rl_diag"
+rl_verdicts="$rl_verdicts sidecar $rl_sidecar sidecar-ro $rl_sidecar_ro sidecar-unlisted $rl_sidecar_unlisted tmp-ro $rl_tmp_ro foreign $rl_foreign_status diag $rl_diag"
 # A signal: TERM during the export, TERM and INT during the upload. Each run ends the stand-in it
 # started, which had not woken, says what it says, and leaves no value and no tmp/.
 rl_signal() { # rl_signal <name> <signal> <environment…>: the status, whether the stand-in ended, tmp/
@@ -4157,6 +4184,26 @@ rl_both_validate="$(rl_run both-validate "${rl_key[@]}" -- M2 --commit "$rl_head
 rl_both_upload="$(rl_run both-upload "${rl_key[@]}" -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
 rl_both_fail="$(rl_run both-fail "${rl_key[@]}" KNOT_RL_MAC_VALIDATE_FAIL=1 -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
 rl_both_partial="$(rl_run both-partial "${rl_key[@]}" KNOT_RL_TAMPER_PKG_AFTER_IPA=1 -- M2 --commit "$rl_head" --build-number 7 --products both --upload)"
+# Both log_line and stdout writes fail after Knot.ipa uploads: Knot.pkg tampering still reports unsafe.
+: >"$rl/both-partial-unlogged.record"
+rm -f "$rl/both-partial-unlogged.fifo" "$rl/both-partial-unlogged.record.pid" "$rl/both-partial-unlogged.record.sleeping" \
+    "$rl/both-partial-unlogged.record.woke" "$rl/both-partial-unlogged.record.go"
+mkfifo "$rl/both-partial-unlogged.fifo"
+cat "$rl/both-partial-unlogged.fifo" >/dev/null &
+rl_unlogged_reader=$!
+/usr/bin/perl -e '$SIG{PIPE} = "IGNORE"; exec @ARGV or die' \
+    env "${rl_unset[@]}" $(rl_env both-partial-unlogged) "${rl_key[@]}" KNOT_RL_UNLOGGED_PARTIAL=1 \
+    "$rl_release" M2 --commit "$rl_head" --build-number 7 --products both --upload \
+    >"$rl/both-partial-unlogged.fifo" 2>"$rl/both-partial-unlogged.out" &
+rl_unlogged_pid=$!
+rl_unlogged_limit=$((SECONDS + 600))
+while [[ ! -e $rl/both-partial-unlogged.record.sleeping ]] && ((SECONDS < rl_unlogged_limit)); do sleep 0.1; done
+kill "$rl_unlogged_reader" 2>/dev/null || true
+wait "$rl_unlogged_reader" 2>/dev/null || true
+: >"$rl/both-partial-unlogged.record.go"
+rl_both_unlogged=0
+wait "$rl_unlogged_pid" || rl_both_unlogged=$?
+chmod 600 "$rl"/tree/.build/release/*/release.log 2>/dev/null || true
 # Signal between uploads: SIGTERM while rechecking Knot.pkg's hash after Knot.ipa has uploaded.
 : >"$rl/both-sig-between.record"
 rm -f "$rl/both-sig-between.record.pid" "$rl/both-sig-between.record.sleeping" "$rl/both-sig-between.record.woke" "$rl/both-sig-between.record.go"
@@ -4175,8 +4222,8 @@ rl_between_alive="ended"
 rl_both_between="$rl_between_status/$rl_between_alive/$(rl_tmp both-sig-between)/$(rl_clean both-sig-between)"
 rl_both_between_run="$rl/tree/.build/release/$(rl_folder both-sig-between)"
 rl_pkg_tamper="$(rl_run pkg-tamper "${rl_key[@]}" KNOT_RL_TAMPER=1 -- M2 --commit "$rl_head" --build-number 7 --products mac --upload)"
-rl_mac_verdicts="$rl_mac_rehearsal/$rl_mac_rehearsal_bad $rl_both_dry/$rl_both_validate/$rl_both_upload/$rl_both_fail/$rl_both_partial $rl_both_between $rl_pkg_tamper"
-if [[ $rl_mac_verdicts == "0/1 0/0/0/1/1 143/ended/tmp-gone/clean 1" ]] &&
+rl_mac_verdicts="$rl_mac_rehearsal/$rl_mac_rehearsal_bad $rl_both_dry/$rl_both_validate/$rl_both_upload/$rl_both_fail/$rl_both_partial/$rl_both_unlogged $rl_both_between $rl_pkg_tamper"
+if [[ $rl_mac_verdicts == "0/1 0/0/0/1/1/1 143/ended/tmp-gone/clean 1" ]] &&
     grep -e 'xcodebuild .* -scheme Knot-macOS -destination generic/platform=macOS .*CODE_SIGNING_ALLOWED=NO' "$rl/mac-rehearsal.record" >/dev/null &&
     grep -e '^lsregister -u .*/Knot-mac.xcarchive/Products/Applications/Knot.app$' "$rl/mac-rehearsal.record" >/dev/null &&
     rl_has mac-rehearsal "ok    binaries: no fakes and no debug launch argument in its 2 Mach-O files" &&
@@ -4191,6 +4238,8 @@ if [[ $rl_mac_verdicts == "0/1 0/0/0/1/1 143/ended/tmp-gone/clean 1" ]] &&
     rl_has both-fail "validation refused Knot.pkg" &&
     [[ $(rl_calls both-partial 'altool --upload-package') == 1 && $(rl_clean both-partial) == clean ]] &&
     rl_has both-partial "release-changed" && rl_has both-partial "Already uploaded in this run: Knot.ipa" && rl_has both-partial "retry:   unsafe" &&
+    [[ $(rl_calls both-partial-unlogged 'altool --upload-package') == 1 && $(rl_clean both-partial-unlogged) == clean ]] &&
+    rl_has both-partial-unlogged "release-changed" && rl_has both-partial-unlogged "Already uploaded in this run: Knot.ipa" && rl_has both-partial-unlogged "retry:   unsafe" &&
     [[ $(rl_calls both-sig-between 'altool --upload-package') == 1 ]] &&
     rl_has both-sig-between "release-upload-interrupted" && rl_has both-sig-between "before uploading build 7 in Knot.pkg" &&
     rl_has both-sig-between "Already uploaded in this run: Knot.ipa" && rl_has both-sig-between "retry:   unsafe" &&
@@ -4200,10 +4249,10 @@ if [[ $rl_mac_verdicts == "0/1 0/0/0/1/1 143/ended/tmp-gone/clean 1" ]] &&
     [[ $(awk '/^sent / { print $2 }' "$rl/both-upload.record" | sort | uniq -c | awk '{print $1}') == $'2\n2' ]]; then
     pass "release.sh checks the Mac archive and installer, validates both products before uploading either, and rechecks the installer hash before upload"
 else
-    fail "Mac release: $rl_mac_verdicts; $(grep -e FAIL "$rl/both-upload.out" "$rl/both-sig-between.out" "$rl/mac-rehearsal.out" | tail -n 8 | tr '\n' ' ')"
+    fail "Mac release: $rl_mac_verdicts; $(grep -e FAIL "$rl/both-upload.out" "$rl/both-partial-unlogged.out" "$rl/both-sig-between.out" "$rl/mac-rehearsal.out" | tail -n 8 | tr '\n' ' ')"
 fi
 
-rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
+rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean sidecar-unlisted 1/0/kept/clean tmp-ro 1/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
 if [[ $rl_verdicts == "$rl_expected" && -z $rl_broken ]] &&
     grep -e "^milestone-build M2 --commit $rl_head --products ios --archive $rl/tree/.build/release/dry-run-M2-${rl_head:0:12}-b7-[0-9TZ]*-[A-Za-z0-9]*/candidate --build-number 7$" "$rl/good.record" >/dev/null &&
     rl_has good "dry run passed" && rl_has good "ok    evidence: the annotated tags of the milestones below M2, at or before ${rl_head:0:12}: m1" &&
@@ -4267,6 +4316,12 @@ if [[ $rl_verdicts == "$rl_expected" && -z $rl_broken ]] &&
     rl_has sidecar-ro "release-export-record" &&
     rl_has sidecar-ro "Packaging-<KEY-ID>-<TEAM>.log, beside Knot.ipa, cannot be read and filtered and could not be removed: it remains on disk" &&
     rl_lacks sidecar-ro "it is removed" && rl_lacks sidecar-ro "Nothing unfiltered is kept" &&
+    rl_has sidecar-unlisted "release-export-record" &&
+    rl_has sidecar-unlisted "the files beside Knot.ipa cannot be listed whole: unfiltered files may remain on disk" &&
+    rl_lacks sidecar-unlisted "it is removed" && rl_lacks sidecar-unlisted "Nothing unfiltered is kept" &&
+    rl_has tmp-ro "release-record" &&
+    rl_has tmp-ro "temporary folder tmp could not be removed: unfiltered files may remain on disk" &&
+    rl_lacks tmp-ro "Nothing unfiltered is kept" &&
     rl_has diag "release-record" && rl_has diag "IDEDistribution.verbose-<KEY-ID>.log of Xcode's distribution log Knot_synthetic.xcdistributionlogs cannot be read and filtered" &&
     grep -e '<KEY-ID>' "$rl_diag_logs/IDEDistribution.standard.log" >/dev/null &&
     rl_none -r -l -e . --include='IDEDistribution.verbose*.log*' "$rl_diag_logs" &&
