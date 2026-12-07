@@ -202,6 +202,7 @@ public final class NoteViewModel {
     private var conflictTitleNote: NoteID?
     /// Follows the running recording's capture, which can end by itself.
     private var recordingWatch: Task<Void, Never>?
+    @ObservationIgnored private var stopAnnouncementPolicy: (@MainActor (CaptureID) -> Bool)?
     private var arrivalsCleared = false
     private var showGeneration: UInt64 = 0
     private var requestedNoteID: NoteID?
@@ -678,7 +679,7 @@ public final class NoteViewModel {
                 watchRecording(state.captureID, in: states)
                 await adoptRecording(state, startedHere: press.kind)
             case .stopped(let state):
-                await finishRecording(state)
+                await finishRecording(state, announce: shouldAnnounceEnd(of: state.captureID))
             }
         } catch {
             recording = before
@@ -699,6 +700,8 @@ public final class NoteViewModel {
         announceStart: Bool = true,
         shouldAnnounceStop: @escaping @MainActor (CaptureID) -> Bool = { _ in true }
     ) async {
+        stopAnnouncementPolicy = shouldAnnounceStop
+        defer { stopAnnouncementPolicy = nil }
         for await state in environment.engine.states() where state.kind == .voice {
             if state.outcome == .open {
                 if activeRecording == state.captureID {
@@ -707,18 +710,21 @@ public final class NoteViewModel {
                     await adoptRecording(state, startedHere: nil, announceStart: announceStart)
                 }
             } else if activeRecording == state.captureID {
-                let announce = lastLocalRecording == state.captureID || shouldAnnounceStop(state.captureID)
-                acceptRecordingEnd(state, announce: announce)
+                acceptRecordingEnd(state, announce: shouldAnnounceEnd(of: state.captureID))
                 // Finish this recording before considering the next open state.
                 await settle()
             }
         }
     }
 
+    private func shouldAnnounceEnd(of id: CaptureID) -> Bool {
+        lastLocalRecording == id || (stopAnnouncementPolicy?(id) ?? true)
+    }
+
     private func adoptRecording(_ state: CaptureState, startedHere: PressKind?, announceStart: Bool = true) async {
         if startedHere != nil { lastLocalRecording = state.captureID }
         guard state.outcome == .open else {
-            await finishRecording(state)
+            await finishRecording(state, announce: shouldAnnounceEnd(of: state.captureID))
             return
         }
         showRecordingOutcome(nil)
@@ -783,7 +789,7 @@ public final class NoteViewModel {
             for await state in states where state.captureID == id {
                 guard let self, activeRecording == id else { return }
                 if state.outcome != .open {
-                    acceptRecordingEnd(state)
+                    acceptRecordingEnd(state, announce: shouldAnnounceEnd(of: state.captureID))
                     return
                 }
                 updateRecordingTiming(state, announceStart: true)

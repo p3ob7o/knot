@@ -151,6 +151,51 @@ import Testing
             #expect(freshNote != convertedNote)
         }
 
+        @Test
+        @MainActor
+        func crossSurfaceStopsAnnounceOnceInBothDirections() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMainLifecycleCross-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let captureAnnouncer = RecordingAnnouncer()
+            let panelAnnouncer = RecordingAnnouncer()
+            let capture = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
+                announcer: captureAnnouncer)
+            let panel = NoteViewModel(
+                environment: environment, context: context, surface: .macPanel, followsAppendWindow: false,
+                announcer: panelAnnouncer)
+            let lifecycle = MainWindowLifecycle(capture: capture) {}
+            lifecycle.startObservingCapture()
+            defer { lifecycle.stopObserving() }
+            let panelObserver = Task {
+                await panel.observeRecordings(announceStart: false) { capture.lastLocalRecording != $0 }
+            }
+            defer { panelObserver.cancel() }
+            await Task.yield()
+
+            // Panel starts, main window stops directly.
+            panel.press(.holdStart)
+            await panel.settle()
+            #expect(await eventually { capture.recording.isRecording })
+            capture.press(.holdRelease)
+            await capture.settle()
+            #expect(await eventually { panel.recording == .idle && capture.recording == .idle })
+            #expect(panelAnnouncer.heard == [.recordingStarted, .recordingStopped])
+            #expect(captureAnnouncer.heard.isEmpty)
+
+            // Main window starts, panel stops directly.
+            capture.press(.holdStart)
+            await capture.settle()
+            #expect(await eventually { panel.recording.isRecording })
+            panel.press(.holdRelease)
+            await panel.settle()
+            #expect(await eventually { capture.recording == .idle && panel.recording == .idle })
+            #expect(captureAnnouncer.heard == [.recordingStarted, .recordingStopped])
+            #expect(panelAnnouncer.heard == [.recordingStarted, .recordingStopped])
+        }
+
         @MainActor
         private func eventually(_ condition: @MainActor () -> Bool) async -> Bool {
             let deadline = ContinuousClock.now + .seconds(5)
