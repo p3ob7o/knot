@@ -16,9 +16,11 @@ struct RecordControl: ControlWidget {
                 if isOn, let startedAt = value.startedAt {
                     Text(
                         timerInterval: startedAt...startedAt.addingTimeInterval(Limits.longestRecording),
-                        countsDown: false, showsHours: false)
-                } else {
-                    Text(isOn ? "Recording" : "Ready")
+                        countsDown: false, showsHours: false
+                    )
+                    .monospacedDigit()
+                } else if isOn {
+                    Text("Recording")
                 }
             }
             .tint(ColorPalette.designed[.record])

@@ -125,11 +125,11 @@ struct RecordScreen: View {
     }
 
     private var content: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: theme.spacing.space1) {
             if let startedAt = model.startedAt {
-                HStack(spacing: 8) {
+                HStack(spacing: theme.spacing.space2) {
                     Text(timerInterval: startedAt...Date.distantFuture, countsDown: false, showsHours: false)
-                        .font(.title3.monospacedDigit())
+                        .font(theme.type[.recordingTime].monospacedDigit())
                         .accessibilityIdentifier("knot.timer")
                     if !dimmed {
                         WaveformView(levels: reduceMotion ? Array(model.levels.suffix(1)) : model.levels)
@@ -138,66 +138,110 @@ struct RecordScreen: View {
                 }
             }
             recordButton
-            if let text = model.status.text {
+            if let text = model.status.primaryText {
                 Text(text)
-                    .font(.footnote)
-                    .multilineTextAlignment(.center)
+                    .font(theme.type[model.status.usesOutcomeTitle ? .outcomeTitle : .outcomeBody])
                     .accessibilityIdentifier("knot.status")
+            }
+            if let text = model.status.detailText {
+                Text(text)
+                    .font(theme.type[.outcomeDetail])
+                    .foregroundStyle(theme.colors[.textSecondary])
+                    .accessibilityIdentifier("knot.status.detail")
             }
             if model.phase.isRecording {
                 Text(model.continuesNote ? "Continues a note" : "Starts a new note")
-                    .font(.caption2)
+                    .font(theme.type[.outcomeDetail])
+                    .foregroundStyle(theme.colors[.textSecondary])
                     .accessibilityIdentifier("knot.placement")
             }
             if model.lowSpace {
-                Label("Watch storage nearly full", systemImage: "exclamationmark.triangle")
-                    .font(.caption2)
-                    .accessibilityIdentifier("knot.storage")
+                Label {
+                    Text("Watch storage nearly full")
+                        .foregroundStyle(theme.colors[.textSecondary])
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(theme.colors[.attention])
+                }
+                .font(theme.type[.outcomeDetail])
+                .accessibilityIdentifier("knot.storage")
             }
 
             #if DEBUG
                 if let report = model.compositionText {
-                    Text(report).font(.caption2).accessibilityIdentifier("knot.composition")
+                    Text(report).font(theme.type[.outcomeDetail]).accessibilityIdentifier("knot.composition")
                 }
                 if let report = model.suiteText {
-                    Text(report).font(.caption2).accessibilityIdentifier("knot.recording-suite")
+                    Text(report).font(theme.type[.outcomeDetail]).accessibilityIdentifier("knot.recording-suite")
                 }
                 if model.intentCheckPassed {
-                    Text("Directional recording passed").font(.caption2)
+                    Text("Directional recording passed").font(theme.type[.outcomeDetail])
                 }
             #endif
         }
-        .padding(.horizontal, 4)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, theme.spacing.space1)
     }
 
     private var recordButton: some View {
+        styledButton
+            .buttonBorderShape(.circle)
+            .buttonSizing(.flexible)
+            .frame(width: theme.sizes.recordControlWatch, height: theme.sizes.recordControlWatch)
+            .disabled(model.controlDisabled)
+            .handGestureShortcut(.primaryAction, isEnabled: !model.controlDisabled)
+            .animation(theme.motion.animation(for: .recordingPhase, reduceMotion: reduceMotion), value: model.phase)
+            .accessibilityLabel(recordLabel)
+            .accessibilityAddTraits(model.phase == .idle ? .startsMediaSession : [])
+            .accessibilityIdentifier("knot.record")
+    }
+
+    @ViewBuilder private var styledButton: some View {
+        if usesRecordingTint {
+            button.buttonStyle(.glassProminent).tint(theme.colors[.recording])
+        } else {
+            button.buttonStyle(.glass)
+        }
+    }
+
+    private var button: some View {
         Button(action: model.press) {
             Image(systemName: symbol)
                 .font(.title2)
-                .frame(width: 88, height: 88)
-                .contentShape(.circle)
-                .foregroundStyle(model.phase.isRecording && !dimmed ? Color.white : Color.primary)
-                .background {
-                    if model.phase.isRecording && !dimmed {
-                        Circle().fill(theme.colors[.recording])
-                    }
-                }
-                .glassEffect(in: .circle)
+                .foregroundStyle(theme.colors[glyphColor])
+                .opacity(model.phase == .stopping ? 0.5 : 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .buttonStyle(.plain)
-        .disabled(model.controlDisabled)
-        .handGestureShortcut(.primaryAction, isEnabled: !model.controlDisabled)
-        .accessibilityLabel(model.phase.isRecording ? "Stop recording" : "Start recording")
-        .accessibilityIdentifier("knot.record")
+    }
+
+    private var usesRecordingTint: Bool {
+        !dimmed && (model.phase.isRecording || model.phase == .stopping)
+    }
+
+    private var glyphColor: ColorRole {
+        if usesRecordingTint { return .onRecord }
+        return symbol == "mic.slash" ? .textSecondary : .textPrimary
     }
 
     private var symbol: String {
-        if model.phase.isRecording { return "stop.fill" }
-        if model.phase == .starting { return "mic.fill" }
-        switch model.status {
-        case .stopped(.saved), .stoppedEarly(_, .saved?): return "checkmark"
-        case .couldNotStart: return "mic.slash"
-        default: return "mic"
+        switch model.phase {
+        case .recording, .stopping: "stop.fill"
+        case .starting: "mic.fill"
+        case .idle:
+            switch model.status {
+            case .stopped(.saved), .stoppedEarly(_, .saved?): "checkmark"
+            case .couldNotStart: "mic.slash"
+            default: "mic"
+            }
+        }
+    }
+
+    private var recordLabel: Text {
+        switch model.phase {
+        case .recording: Text("Stop recording")
+        case .stopping: Text("Saving recording")
+        case .starting: Text("Starting recording")
+        case .idle: symbol == "checkmark" ? Text("Saved") : Text("Record")
         }
     }
 }
