@@ -186,10 +186,9 @@ knot_report() {
 usage() { sed -n '2,/^[^#]/{ /^#/p; }' "$0" | sed 's/^# \{0,1\}//'; }
 usage_fail() { knot_fail "release-usage" "$1" "Run scripts/release.sh --help." "safe" "nothing"; }
 
-# The committed CloudKit schema file, which appears with the production schema (docs/plan/WP-43.md,
-# Failure rules). No document names its path yet (docs/plan/open-points.md, item 1): until the
-# orchestrator names it here, every level that opens sync is refused.
-CLOUDKIT_SCHEMA_FILE=""
+# The committed CloudKit schema file, matching the production schema deployed on
+# iCloud.com.p3ob7o.knot (docs/plan/WP-43.md, Failure rules).
+CLOUDKIT_SCHEMA_FILE="CloudKit/schema.ckdb"
 
 LOG=""
 say() {

@@ -4100,6 +4100,17 @@ rl_no_tag="$(rl_run no-tag -- M3 --commit "$rl_head" --build-number 7)"
 rl_git tag m2 "$rl_head"
 rl_light="$(rl_run light -- M3 --commit "$rl_head" --build-number 7)"
 rl_git tag -d m2 >/dev/null
+rl_git switch -q -c with-schema
+mkdir -p "$rl/tree/CloudKit"
+printf 'DEFINE SCHEMA\n' >"$rl/tree/CloudKit/schema.ckdb"
+rl_git add CloudKit/schema.ckdb
+rl_git commit -q -m "commit synthetic CloudKit schema"
+rl_with_schema="$(rl_git rev-parse HEAD)"
+rl_git tag -a m2 -m "M2: synthetic" "$rl_with_schema"
+rl_git tag -a m3 -m "M3: synthetic" "$rl_with_schema"
+rl_sync_ok="$(rl_run sync-ok -- M4 --commit "$rl_with_schema" --build-number 7)"
+rl_git tag -d m2 m3 >/dev/null
+rl_git switch -q -
 rl_alpha_icon="$(rl_run alpha-icon -- M2 --commit "$rl_alpha" --build-number 7)"
 rl_mac="$(rl_run mac -- M2 --commit "$rl_head" --build-number 7 --products mac)"
 rl_no_key="$(rl_run no-key KNOT_ASC_KEY_ID="$rl_key_id" -- M2 --commit "$rl_head" --build-number 7 --validate)"
@@ -4118,7 +4129,7 @@ for tool in xcodebuild altool; do /usr/bin/codesign --verify -R='anchor apple' "
 rl_override="$(rl_run override XCODE_XCCONFIG_FILE="$rl/fx/override.xcconfig" -- M2 --commit "$rl_head" --build-number 7)"
 rl_argument="$(rl_run argument -- M2 --commit "$rl_head" --build-number 7 "--key=$rl_key_id")"
 rl_mb_fail="$(rl_run mb-fail KNOT_RL_MB_FAIL=1 -- M2 --commit "$rl_head" --build-number 7)"
-rl_verdicts="$rl_verdicts before sync $rl_sync/$(rl_calls sync milestone-build) no-tag $rl_no_tag light $rl_light alpha $rl_alpha_icon mac $rl_mac no-key $rl_no_key/$(rl_calls no-key milestone-build)/$(rl_clean no-key) bad-key $rl_bad_key/$(rl_calls bad-key milestone-build)/$(rl_clean bad-key) seam $rl_seam/$(rl_calls seam milestone-build) relative $rl_relative/$(rl_calls relative-key milestone-build) anchored $rl_anchored apple $rl_apple override $rl_override/$(rl_calls override milestone-build) argument $rl_argument/$(rl_clean argument) mb-fail $rl_mb_fail"
+rl_verdicts="$rl_verdicts before sync $rl_sync/$(rl_calls sync milestone-build) sync-ok $rl_sync_ok no-tag $rl_no_tag light $rl_light alpha $rl_alpha_icon mac $rl_mac no-key $rl_no_key/$(rl_calls no-key milestone-build)/$(rl_clean no-key) bad-key $rl_bad_key/$(rl_calls bad-key milestone-build)/$(rl_clean bad-key) seam $rl_seam/$(rl_calls seam milestone-build) relative $rl_relative/$(rl_calls relative-key milestone-build) anchored $rl_anchored apple $rl_apple override $rl_override/$(rl_calls override milestone-build) argument $rl_argument/$(rl_clean argument) mb-fail $rl_mb_fail"
 # A validation and an upload; what would be uploaded, short of each thing the export checks; and
 # the export, the validation and the upload that fail.
 rl_validate="$(rl_run validate "${rl_key[@]}" -- M2 --commit "$rl_head" --build-number 7 --validate)/$(rl_tmp validate)"
@@ -4327,7 +4338,7 @@ else
     fi
 fi
 
-rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean sidecar-unlisted 1/0/kept/clean tmp-ro 1/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean diag-in-run 1/kept/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
+rl_expected="good 0/tmp-gone/swept names 0/clean traced 0/clean/0 before sync 1/0 sync-ok 0 no-tag 1 light 1 alpha 1 mac 0 no-key 1/0/clean bad-key 1/0/clean seam 1/0 relative 1/0 anchored 1/0/0/clean 1/1/0/clean apple 0 override 1/0 argument 1/clean mb-fail 1 validate 0/tmp-gone/1/0/clean upload 0/tmp-gone/1/clean upload-fail 1/tmp-gone/1/clean validate-fail 1/tmp-gone/0/clean export-fail 1/tmp-gone/0/clean tamper 1/0 exported 0/clean/3 sidecar 1/0/clean sidecar-ro 1/0/kept/clean sidecar-unlisted 1/0/kept/clean tmp-ro 1/kept/clean foreign 1/kept/clean diag 1/tmp-gone/clean diag-in-run 1/kept/clean signals 143/ended/tmp-gone/clean 143/ended/tmp-gone/clean 130/ended/tmp-gone/clean sig-validate 143/ended/tmp-gone/clean readers default:143/ended/tmp-gone/141/ended/tmp-gone/0/ended/tmp-gone ignored:143/ended/tmp-gone/1/ended/tmp-gone/0/ended/tmp-gone together 0/1/0/tmp-left rehearsal 0/tmp-gone/0/0/0 rehearsal-milestone 1 unknown 0 no-checkout 1/0"
 if [[ $rl_verdicts == "$rl_expected" && -z $rl_broken ]] &&
     grep -e "^milestone-build M2 --commit $rl_head --products ios --archive $rl/tree/.build/release/dry-run-M2-${rl_head:0:12}-b7-[0-9TZ]*-[A-Za-z0-9]*/candidate --build-number 7$" "$rl/good.record" >/dev/null &&
     rl_has good "dry run passed" && rl_has good "ok    evidence: the annotated tags of the milestones below M2, at or before ${rl_head:0:12}: m1" &&
@@ -4343,7 +4354,9 @@ if [[ $rl_verdicts == "$rl_expected" && -z $rl_broken ]] &&
     [[ $(grep -c -e '^environment ' "$rl/validate.record") == 3 ]] &&
     [[ $(rl_calls good xcodebuild) == 0 && $(rl_calls good altool) == 0 ]] &&
     rl_has traced "dry run passed" &&
-    rl_has sync "M4 opens sync, which opens at M4, and the tree has no committed CloudKit schema file" &&
+    rl_has sync "M4 opens sync, which opens at M4, and the tree at ${rl_head:0:12} holds no CloudKit/schema.ckdb, the committed CloudKit schema" &&
+    rl_has sync-ok "ok    level: M4 opens sync, and the tree holds the committed CloudKit schema, CloudKit/schema.ckdb" &&
+    rl_has sync-ok "dry run passed" &&
     rl_has no-tag "evidence: M2 has no evidence: the repository holds no annotated tag m2" &&
     rl_has light "only a tag that is not annotated" &&
     rl_has alpha-icon "icons: Apps/iOS/Assets.xcassets/AppIcon.appiconset/icon-1024.png carries an alpha channel" &&
