@@ -60,7 +60,20 @@ public struct RecordButton: View {
 
     @ViewBuilder private var styledButton: some View {
         if usesRecordingTint {
-            prominentButton
+            #if os(iOS)
+                if toolbar {
+                    // Prominent glass in the system toolbar reduces the hit target to 36 points.
+                    // The toolbar supplies the glass, and this button keeps the full 44-point target.
+                    button
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.colors[.onRecord])
+                        .background(theme.colors[.recording], in: .circle)
+                } else {
+                    prominentButton
+                }
+            #else
+                prominentButton
+            #endif
         } else {
             #if os(iOS)
                 if toolbar {
