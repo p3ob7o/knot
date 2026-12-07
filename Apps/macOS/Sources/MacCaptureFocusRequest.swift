@@ -5,11 +5,13 @@ import SwiftUI
 /// Request focus once AppKit has installed the note's hosting view and editor.
 struct MacCaptureFocusRequest: NSViewRepresentable {
     let model: NoteViewModel
+    var onFocused: (() -> Void)?
 
     func makeNSView(context: Context) -> FocusRequestView { FocusRequestView() }
 
     func updateNSView(_ view: FocusRequestView, context: Context) {
         view.canFocus = model.fieldAcceptsTyping
+        view.onFocused = onFocused
     }
 
     static func captureHasFocus(in window: NSWindow) -> Bool {
@@ -43,6 +45,7 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
 
     final class FocusRequestView: NSView {
         var canFocus = true
+        var onFocused: (() -> Void)?
         private var didRequest = false
         private var requestPending = false
 
@@ -68,12 +71,16 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
                 guard self.canFocus, let window = self.window, let content = window.contentView else { return }
                 if captureHasFocus(in: window) {
                     self.didRequest = true
+                    self.onFocused?()
                     return
                 }
                 let frame = captureElement(in: content)?.accessibilityFrame()
                 if let field = self.captureField(in: content, matching: frame, window: window) {
                     window.initialFirstResponder = field
-                    self.didRequest = window.makeFirstResponder(field)
+                    if window.makeFirstResponder(field) {
+                        self.didRequest = true
+                        self.onFocused?()
+                    }
                 }
             }
         }

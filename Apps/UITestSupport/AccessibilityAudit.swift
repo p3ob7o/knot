@@ -42,6 +42,8 @@ enum AccessibilityAudit {
         var ancestry: [XCUIElement.ElementType] = []
         /// The frame of the system keyboard while one is up, which a failure names too.
         var systemKeyboardFrame: CGRect?
+        /// The frame of the macOS AutoFill popup while one is up over a focused text field.
+        var systemAutoFillFrame: CGRect?
         /// The index, among the app's windows, of the window that holds the element, and of the
         /// one that holds the system keyboard.
         var windowIndex: Int?
@@ -55,6 +57,7 @@ enum AccessibilityAudit {
                 + (ancestry.isEmpty
                     ? "" : ", path " + ancestry.map { AccessibilityAudit.name(of: $0) }.joined(separator: " > "))
                 + (systemKeyboardFrame.map { ", system keyboard at \($0)" } ?? "")
+                + (systemAutoFillFrame.map { ", system AutoFill at \($0)" } ?? "")
                 + (windowIndex.map { ", window \($0)" } ?? "")
                 + (keyboardWindowIndex.map { ", keyboard's window \($0)" } ?? "")
         }
@@ -145,6 +148,32 @@ enum AccessibilityAudit {
         element.inSystemKeyboard
     }
 
+    static let autoFillWindowIdentifier = "SafariPlatformSupportAutoCompleteWindow"
+
+    /// macOS 27 can show this system AutoFill popup over a focused text field.
+    static let systemAutoFillWindow = StructuralExclusion(
+        reason:
+            "The macOS AutoFill suggestion window (SafariPlatformSupportAutoCompleteWindow) has no app-supplied label.",
+        type: .sufficientElementDescription
+    ) { element in
+        element.kind == .window && element.identifier == autoFillWindowIdentifier
+    }
+
+    /// When macOS 27 floats the system AutoFill popup over a focused text field, its translucent
+    /// backdrop and shadow can cover unnamed static text directly above or inside the popup during
+    /// the screenshot-based contrast audit.
+    static let systemAutoFillOccludedContrast = StructuralExclusion(
+        reason:
+            "Only the contrast audit is excluded for unnamed static text fully spanned by the macOS AutoFill "
+            + "popup window (SafariPlatformSupportAutoCompleteWindow).",
+        type: .contrast
+    ) { element in
+        guard element.kind == .staticText, element.identifier.isEmpty,
+            let autoFill = element.systemAutoFillFrame, !autoFill.isEmpty, !element.frame.isEmpty
+        else { return false }
+        return autoFill.insetBy(dx: -0.5, dy: -8).contains(element.frame)
+    }
+
     /// The system draws a 20-point-square clear button inside its search field. The hit-region
     /// audit reports "Hit area is too small". SwiftUI's searchable modifier gives Knot the
     /// system's field, and Knot cannot enlarge its clear button. WP-41 revisits this exclusion.
@@ -157,7 +186,9 @@ enum AccessibilityAudit {
     }
 
     #if os(macOS)
-        static let structuralExclusions: [StructuralExclusion] = [windowContent, splitViewColumn, windowTitle]
+        static let structuralExclusions: [StructuralExclusion] = [
+            windowContent, splitViewColumn, windowTitle, systemAutoFillWindow, systemAutoFillOccludedContrast,
+        ]
     #elseif os(iOS)
         static let structuralExclusions: [StructuralExclusion] = [systemKeyboard, systemSearchFieldClearButton]
 
@@ -316,7 +347,13 @@ extension XCUIApplication {
             }
         }
         audited.ancestry = ancestry(of: audited)
-        #if os(iOS)
+        #if os(macOS)
+            let autoFill = windows[AccessibilityAudit.autoFillWindowIdentifier]
+            if autoFill.exists {
+                let frame = autoFill.frame
+                if !frame.isEmpty { audited.systemAutoFillFrame = frame }
+            }
+        #elseif os(iOS)
             let keyboard = keyboards.firstMatch
             if keyboard.exists {
                 audited.systemKeyboardFrame = keyboard.frame
@@ -671,6 +708,60 @@ final class AccessibilityAuditExclusionTests: XCTestCase {
             XCTAssertFalse(AccessibilityAudit.isExcluded(.hitRegion, on: button))
         }
     #endif
+
+    func testOnlyTheMacAutoFillWindowIsExcludedForMissingDescription() {
+        let popup = AccessibilityAudit.Element(
+            kind: .window, identifier: "SafariPlatformSupportAutoCompleteWindow", label: "", frame: .zero)
+        #if os(macOS)
+            XCTAssertTrue(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: popup))
+        #else
+            XCTAssertFalse(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: popup))
+        #endif
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: popup))
+        var appWindow = popup
+        appWindow.identifier = "app.window"
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: appWindow))
+        var control = popup
+        control.kind = .button
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: control))
+        XCTAssertFalse(AccessibilityAudit.systemAutoFillWindow.reason.isEmpty)
+    }
+
+    func testContrastOccludedByTheMacAutoFillWindowIsExcludedOnTheMacOnly() {
+        let popup = CGRect(x: 318, y: 137, width: 312, height: 237)
+        let occluded = AccessibilityAudit.Element(
+            kind: .staticText, identifier: "", label: "Adding to the note from 4:35",
+            frame: CGRect(x: 336, y: 132, width: 153, height: 14),
+            systemAutoFillFrame: popup)
+        #if os(macOS)
+            XCTAssertTrue(AccessibilityAudit.isExcluded(.contrast, on: occluded))
+        #else
+            XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: occluded))
+        #endif
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: occluded))
+        #if os(macOS)
+            XCTAssertFalse(AccessibilityAudit.isExcluded(.action, on: occluded))
+        #endif
+        var partiallyOverlapping = occluded
+        partiallyOverlapping.frame = CGRect(x: 120, y: 132, width: 240, height: 14)
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: partiallyOverlapping))
+        var control = occluded
+        control.kind = .button
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: control))
+        var named = occluded
+        named.identifier = "note.caption"
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: named))
+        var clear = occluded
+        clear.frame = CGRect(x: 40, y: 132, width: 153, height: 14)
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: clear))
+        var noPopup = occluded
+        noPopup.systemAutoFillFrame = nil
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: noPopup))
+        var emptyPopup = occluded
+        emptyPopup.systemAutoFillFrame = .zero
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: emptyPopup))
+        XCTAssertFalse(AccessibilityAudit.systemAutoFillOccludedContrast.reason.isEmpty)
+    }
 
     func testAnElementOfTheAppWithNoDescriptionStillFailsWhileTheKeyboardIsUp() {
         // The same kind of element, with the same empty name, drawn by the app above the keyboard.

@@ -124,6 +124,9 @@ struct MacAbout: View {
 
     var body: some View {
         VStack(alignment: .leading) {
+            Text("About")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
             List {
                 LabeledContent(
                     "Version",
@@ -150,6 +153,7 @@ struct MacAbout: View {
                 }
             }
             Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(24)
         .frame(width: 450, height: 290)

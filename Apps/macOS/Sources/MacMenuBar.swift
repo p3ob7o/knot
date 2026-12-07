@@ -1,25 +1,44 @@
 import AppKit
 
 @MainActor
-final class MacMenuBar: NSObject {
+final class MacMenuBar: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let newNote: () -> Void
     private let open: () -> Void
     private let settings: () -> Void
+    private let hotkeyHint: () -> String?
+    private let hotkeyItem = NSMenuItem()
 
-    init(newNote: @escaping () -> Void, open: @escaping () -> Void, settings: @escaping () -> Void) {
+    init(
+        newNote: @escaping () -> Void, open: @escaping () -> Void,
+        settings: @escaping () -> Void, hotkeyHint: @escaping () -> String?
+    ) {
         self.newNote = newNote
         self.open = open
         self.settings = settings
+        self.hotkeyHint = hotkeyHint
         super.init()
         setRecording(false)
         let menu = NSMenu()
-        menu.addItem(makeItem("New Note", #selector(newNoteFromMenu)))
+        menu.delegate = self
+        hotkeyItem.isEnabled = false
+        hotkeyItem.isHidden = true
+        menu.addItem(hotkeyItem)
+        menu.addItem(makeItem("New note", #selector(newNoteFromMenu)))
         menu.addItem(makeItem("Open Knot", #selector(openFromMenu)))
         menu.addItem(makeItem("Settings…", #selector(settingsFromMenu), key: ","))
         menu.addItem(.separator())
         menu.addItem(makeItem("Quit Knot", #selector(quitFromMenu), key: "q"))
         item.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        if let hint = hotkeyHint() {
+            hotkeyItem.title = String(localized: "Hotkey: \(hint)")
+            hotkeyItem.isHidden = false
+        } else {
+            hotkeyItem.isHidden = true
+        }
     }
 
     func setRecording(_ recording: Bool) {
