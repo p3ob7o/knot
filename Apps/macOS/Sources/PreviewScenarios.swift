@@ -54,6 +54,9 @@
                 else { return }
                 guard await openNoteAfterSaving(first.noteID), let note = openNote else { return }
                 await note.refresh()
+                // Wait for the opened note's view to settle its initial focus before moving,
+                // so a transient AppKit focus handoff through Title cannot dismiss the undo offer.
+                await waitForFocus(on: .note(first.noteID))
                 guard let id = second.segmentIDs.first else { return }
                 note.moveToOwnNote(id)
                 await note.settle()
@@ -75,6 +78,14 @@
                 let receipt = try? await seedLine("A synthetic note to drag", at: now, placement: .newNote)
             {
                 await openNoteAfterSaving(receipt.noteID)
+            }
+        }
+
+        private func waitForFocus(on expected: Detail) async {
+            let clock = ContinuousClock()
+            let deadline = clock.now + .seconds(2)
+            while focusedDetail != expected, clock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(20))
             }
         }
 

@@ -170,5 +170,119 @@ import Testing
             panel.show(.typing)
             #expect(!panel.canAutoHide)
         }
+
+        @Test
+        @MainActor
+        func panelStopDuringStartStopsOnceReadyAndExternalCueStaysDisabledBeforeAdoption() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacCoord-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            var environment = AppEnvironment.makePreview(root: root)
+            let captureID: CaptureID = environment.ids.make()
+            let engine = GatedRecordingEngine(captureID: captureID, liveSince: environment.clock.now())
+            environment.engine = engine
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let panelModel = NoteViewModel(
+                environment: environment, context: context, surface: .macPanel, followsAppendWindow: false,
+                announcer: RecordingAnnouncer())
+            let panel = StubCapturePanel(model: panelModel)
+            let coordinator = MacCaptureCoordinator(panel: panel, environment: environment, onboardingDefaults: nil)
+
+            // External live cue before the panel adopts any recording keeps the button disabled (.starting).
+            coordinator.cue(.recordingLive)
+            #expect(coordinator.panelRecordingPhase == .starting)
+            coordinator.cue(.saved)
+            #expect(coordinator.panelRecordingPhase == .idle)
+
+            // Local start: once the first-buffer cue arrives, clicking Stop transitions to .stopping
+            // and stops the recording as soon as start settles instead of dropping the click.
+            coordinator.start(held: false)
+            var started = engine.startEntered.makeAsyncIterator()
+            _ = await started.next()
+            coordinator.cue(.recordingLive)
+            #expect(coordinator.panelRecordingPhase.isRecording)
+
+            coordinator.stop()
+            #expect(coordinator.panelRecordingPhase == .stopping)
+            await engine.releaseStart()
+            var stopped = engine.stopEntered.makeAsyncIterator()
+            _ = await stopped.next()
+            await panelModel.settle()
+            #expect(await engine.stopCount == 1)
+            #expect(panelModel.recording == .idle)
+        }
+    }
+
+    @MainActor
+    private final class StubCapturePanel: MacCapturePanel {
+        let model: NoteViewModel
+        var held = false
+        var finished: CaptureState?
+        var isVisible = true
+        var needsHotkey = false
+        var externalProblem: SurfaceProblem?
+        var stopOrStart: (() -> Void)?
+
+        init(model: NoteViewModel) { self.model = model }
+        func toggleTyping(_ presentation: PanelPresentation) {}
+        func showRecording(held: Bool, continuing: Bool?, presentation: PanelPresentation) { self.held = held }
+        func decidedDestination(_ continues: Bool) {}
+        func setRecordingLive(_ live: Bool) {}
+        func ended(_ state: CaptureState) { finished = state }
+        func updateOutcome(_ record: NoteRecord, for capture: CaptureID) {}
+    }
+
+    private actor GatedRecordingEngine: CaptureEngine {
+        let captureID: CaptureID
+        let liveSince: Date
+        private let startEnteredCont: AsyncStream<Void>.Continuation
+        nonisolated let startEntered: AsyncStream<Void>
+        private let stopEnteredCont: AsyncStream<Void>.Continuation
+        nonisolated let stopEntered: AsyncStream<Void>
+        private var startGate: CheckedContinuation<Void, Never>?
+        private var startReleased = false
+        private(set) var stopCount = 0
+
+        init(captureID: CaptureID, liveSince: Date) {
+            self.captureID = captureID
+            self.liveSince = liveSince
+            (startEntered, startEnteredCont) = AsyncStream<Void>.makeStream()
+            (stopEntered, stopEnteredCont) = AsyncStream<Void>.makeStream()
+        }
+
+        func releaseStart() {
+            startReleased = true
+            if let startGate {
+                self.startGate = nil
+                startGate.resume()
+            }
+        }
+
+        nonisolated func states() -> AsyncStream<CaptureState> { AsyncStream { $0.finish() } }
+        func begin(_ request: CaptureRequest) async throws(KnotError) -> CaptureState { throw .portUnavailable }
+        func update(_ capture: CaptureID, with content: CaptureUpdate) async throws(KnotError) -> CaptureState {
+            throw .portUnavailable
+        }
+        func end(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
+        func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState { throw .portUnavailable }
+        func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+            -> RecordingPressOutcome
+        {
+            if stopCount == 0, !startReleased, startGate == nil {
+                startEnteredCont.yield(())
+                startEnteredCont.finish()
+                await withCheckedContinuation { startGate = $0 }
+                return .started(
+                    CaptureState(
+                        captureID: captureID, kind: .voice, noteID: nil, outcome: .open, path: .store,
+                        durableRevision: 1, liveSince: liveSince))
+            }
+            stopCount += 1
+            stopEnteredCont.yield(())
+            stopEnteredCont.finish()
+            return .stopped(
+                CaptureState(
+                    captureID: captureID, kind: .voice, noteID: nil, outcome: .stored, path: .store,
+                    durableRevision: 2))
+        }
     }
 #endif

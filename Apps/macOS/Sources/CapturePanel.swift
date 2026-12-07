@@ -348,7 +348,7 @@ private struct CapturePanelPage: View {
             }
             page
             if model.recordingOutcome == .saveFailed {
-                Banner(Announcement.recordingSaveFailed.text, symbol: "exclamationmark.triangle", role: .failed)
+                Banner(Announcement.recordingSaveFailed.text, symbol: "exclamationmark.triangle.fill", role: .failed)
             }
             if let ending = panel.finished?.recordingEnding, let message = notice(ending) {
                 Banner(message, symbol: "stop.fill")

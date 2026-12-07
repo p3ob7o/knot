@@ -50,10 +50,9 @@ final class SidebarNoteDeletion {
     private(set) var model: NoteViewModel?
 
     func delete(_ id: NoteID, detail: NoteViewModel, makeModel: () -> NoteViewModel) async {
-        model?.dismissUndo()
+        dismiss()
         let target: NoteViewModel
         if detail.mode == .note(id) || detail.noteID == id {
-            model = nil
             target = detail
         } else {
             target = makeModel()
@@ -61,5 +60,29 @@ final class SidebarNoteDeletion {
         }
         target.deleteNote()
         await target.settle()
+    }
+
+    func dismiss() {
+        model?.dismissUndo()
+        model = nil
+    }
+
+    /// Clears the sidebar Undo offer if the note was restored or purged outside this model.
+    func reconcile(using notes: any NoteStore) async {
+        guard case .deletedNote(let id) = model?.undoOffer else { return }
+        do {
+            let read = try await notes.note(id)
+            if read?.note.deletedAt == nil { dismiss() }
+        } catch {}
+    }
+}
+
+/// Keeps a single `RecentlyDeletedViewModel.observeStore()` subscription active across Settings
+/// and any open Recently Deleted sheet.
+enum MacRecentlyDeletedObservation {
+    static func observesInSettings(
+        settingsOpen: Bool, settingsSheetOpen: Bool, mainWindowSheetOpen: Bool
+    ) -> Bool {
+        settingsOpen && !settingsSheetOpen && !mainWindowSheetOpen
     }
 }

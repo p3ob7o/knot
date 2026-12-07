@@ -62,7 +62,7 @@ struct KnotMacApp: App {
         }
 
         Settings {
-            MacSettings(shell: delegate.shell, onWindowChange: delegate.settingsWindowChanged)
+            MacSettings(shell: delegate.shell)
         }
     }
 }

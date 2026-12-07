@@ -131,6 +131,58 @@ import Testing
             #expect(detail.undoOffer == nil)
         }
 
+        @Test
+        func sidebarUndoClearsOnRemoteRestoreAndNavigation() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let openID = try await record("Open note", in: environment, context: context).noteID
+            let firstRow = try await record("Restored remotely", in: environment, context: context).noteID
+            let secondRow = try await record("Dismissed by navigation", in: environment, context: context).noteID
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: openID,
+                announcer: RecordingAnnouncer())
+            let deletion = SidebarNoteDeletion()
+
+            await deletion.delete(firstRow, detail: detail) {
+                NoteViewModel(
+                    environment: environment, context: context, surface: .macWindow, opening: firstRow,
+                    announcer: RecordingAnnouncer())
+            }
+            #expect(deletion.model?.undoOffer == .deletedNote(firstRow))
+
+            // Remote restore bypasses RecentlyDeletedUndo; reconciliation clears the stale offer.
+            _ = try await environment.notes.restore(.note(firstRow))
+            await deletion.reconcile(using: environment.notes)
+            #expect(deletion.model == nil)
+
+            await deletion.delete(secondRow, detail: detail) {
+                NoteViewModel(
+                    environment: environment, context: context, surface: .macWindow, opening: secondRow,
+                    announcer: RecordingAnnouncer())
+            }
+            #expect(deletion.model?.undoOffer == .deletedNote(secondRow))
+            deletion.dismiss()
+            #expect(deletion.model == nil)
+        }
+
+        @Test
+        func settingsObservesRecentlyDeletedOnlyWhenNoSheetObservesIt() {
+            #expect(
+                MacRecentlyDeletedObservation.observesInSettings(
+                    settingsOpen: true, settingsSheetOpen: false, mainWindowSheetOpen: false))
+            #expect(
+                !MacRecentlyDeletedObservation.observesInSettings(
+                    settingsOpen: false, settingsSheetOpen: false, mainWindowSheetOpen: false))
+            #expect(
+                !MacRecentlyDeletedObservation.observesInSettings(
+                    settingsOpen: true, settingsSheetOpen: true, mainWindowSheetOpen: false))
+            #expect(
+                !MacRecentlyDeletedObservation.observesInSettings(
+                    settingsOpen: true, settingsSheetOpen: false, mainWindowSheetOpen: true))
+        }
+
         private func record(_ text: String, in environment: AppEnvironment, context: UIContext) async throws
             -> CaptureReceipt
         {

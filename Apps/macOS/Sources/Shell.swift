@@ -35,6 +35,7 @@ final class Shell {
     }
     @ObservationIgnored private lazy var mainWindowLifecycle = MainWindowLifecycle(capture: capture) { [weak self] in
         self?.openNote = nil
+        self?.focusedDetail = nil
         self?.detail = .capture
     }
     let player: PlayerViewModel
@@ -44,6 +45,8 @@ final class Shell {
     let cues: MacCues
     var searchRequested = false
     var showsRecentlyDeleted = false
+    var settingsWindowOpen = false
+    var settingsShowsRecentlyDeleted = false
     private(set) var syncIndicator = FirstSyncIndicator()
     private var cursor: StoreCursor?
     private var checkingCursor = false
@@ -52,6 +55,12 @@ final class Shell {
 
     var environment: AppEnvironment { composition.environment }
     var isRestoringStream: Bool { syncIndicator.isVisible(hasRows: !stream.rows.isEmpty) }
+    var observesRecentlyDeletedInSettings: Bool {
+        MacRecentlyDeletedObservation.observesInSettings(
+            settingsOpen: settingsWindowOpen,
+            settingsSheetOpen: settingsShowsRecentlyDeleted,
+            mainWindowSheetOpen: showsRecentlyDeleted)
+    }
     var detailModel: NoteViewModel { openNote ?? capture }
     var isTestLaunch: Bool {
         #if DEBUG
@@ -63,6 +72,12 @@ final class Shell {
     private(set) var detail: Detail = .capture
     /// The model of the note in the detail column, while one is open.
     private(set) var openNote: NoteViewModel?
+    @ObservationIgnored private(set) var focusedDetail: Detail?
+
+    func captureFocusReady(for target: Detail) {
+        guard target == detail else { return }
+        focusedDetail = target
+    }
 
     init() {
         let surfaces = MacSurfaceRouter()
@@ -100,29 +115,60 @@ final class Shell {
 
     /// Opens a note from the stream in the detail column.
     private var changingNote = false
+    private var pendingOpenNote: NoteID?
 
     func open(_ id: NoteID) {
+        if changingNote {
+            pendingOpenNote = id
+            return
+        }
         Task { await openNoteAfterSaving(id) }
     }
 
     @discardableResult
     func openNoteAfterSaving(_ id: NoteID) async -> Bool {
-        if openNote?.mode == .note(id) { return true }
-        guard !changingNote else { return false }
+        if openNote?.mode == .note(id), !changingNote {
+            sidebarDeletion.dismiss()
+            return true
+        }
+        guard !changingNote else {
+            pendingOpenNote = id
+            return false
+        }
         changingNote = true
         defer { changingNote = false }
+        let opened = await openUnlocked(id)
+        await drainPendingOpens()
+        return opened
+    }
+
+    private func openUnlocked(_ id: NoteID) async -> Bool {
+        sidebarDeletion.dismiss()
+        if openNote?.mode == .note(id) { return true }
         let outgoing = detailModel
         outgoing.endCapture()
         await outgoing.settle()
-        guard captureFinished(outgoing) else { return false }
+        guard captureFinished(outgoing) else {
+            pendingOpenNote = nil
+            return false
+        }
         let model = NoteViewModel(
             environment: composition.environment, context: composition.context, surface: .macWindow, opening: id,
             followsAppendWindow: false, announcer: VoiceOverAnnouncer(),
             fetchAttachmentMetadata: composition.attachmentMetadata)
         openNote = model
         mainWindowLifecycle.trackOpenNote(model)
+        focusedDetail = nil
         detail = .note(id)
         return true
+    }
+
+    private func drainPendingOpens(ignoring deletedID: NoteID? = nil) async {
+        while let requested = pendingOpenNote {
+            pendingOpenNote = nil
+            if requested == deletedID { continue }
+            guard await openUnlocked(requested) else { return }
+        }
     }
 
     func deleteNote(_ id: NoteID) {
@@ -140,6 +186,7 @@ final class Shell {
                 followsAppendWindow: false, announcer: VoiceOverAnnouncer())
         }
         if !search.query.isEmpty { search.setQuery(search.query) }
+        await drainPendingOpens(ignoring: id)
     }
 
     func undoSidebarDeletion() {
@@ -206,6 +253,7 @@ final class Shell {
         if !search.query.isEmpty { search.setQuery(search.query) }
         await capture.refresh()
         await openNote?.refresh()
+        await sidebarDeletion.reconcile(using: environment.notes)
         if panel.isVisible { await panel.model.refresh() }
     }
 
@@ -214,12 +262,14 @@ final class Shell {
     }
 
     func newNote() {
+        sidebarDeletion.dismiss()
         detailModel.newNote()
     }
 
     /// Clears a capture surface when the main window closes. A live recording stays undisturbed,
     /// and reopening the window after it ends resets the surface.
     func mainWindowClosed() {
+        sidebarDeletion.dismiss()
         leave()
         mainWindowLifecycle.windowClosed()
     }
@@ -311,7 +361,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let shell = Shell()
     private var menuBar: MacMenuBar?
     var openSettings: OpenSettingsAction?
-    private weak var settingsWindow: NSWindow?
     #if DEBUG
         private var gateTermination: (any DispatchSourceSignal)?
     #endif
@@ -372,20 +421,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func mainWindowClosed() {
         shell.mainWindowClosed()
-        if settingsWindow?.isVisible != true { NSApp.setActivationPolicy(.accessory) }
+        NSApp.setActivationPolicy(.accessory)
     }
 
     func showSettings() {
-        NSApp.setActivationPolicy(.regular)
+        // The Dock icon belongs to the main window alone (docs/product-spec.md §6).
         NSApp.activate()
         openSettings?()
-    }
-
-    func settingsWindowChanged(_ window: NSWindow?) {
-        settingsWindow = window
-        if window == nil, MainWindowOpener.window == nil {
-            NSApp.setActivationPolicy(.accessory)
-        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

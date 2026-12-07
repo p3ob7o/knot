@@ -32,7 +32,7 @@ struct MainWindow: View {
                         UndoCapsule(offer, undo: shell.undoSidebarDeletion)
                     }
                     if let problem = shell.sidebarDeletion.model?.problem {
-                        Banner(problem.message, symbol: "exclamationmark.triangle", role: .failed)
+                        Banner(problem.message, symbol: "exclamationmark.triangle.fill", role: .failed)
                     }
                     if let code = shell.problemCode { ProblemCode(code: code) }
                 }
@@ -51,7 +51,10 @@ struct MainWindow: View {
                 )
                 .background {
                     if !searchPresented, !shell.searchRequested {
-                        MacCaptureFocusRequest(model: shell.detailModel)
+                        let detail = shell.detail
+                        MacCaptureFocusRequest(model: shell.detailModel) {
+                            shell.captureFocusReady(for: detail)
+                        }
                     }
                 }
                 .id(shell.detail)
@@ -114,6 +117,15 @@ struct MainWindow: View {
         .sheet(isPresented: $shell.showsRecentlyDeleted) {
             MacRecentlyDeleted(model: shell.recentlyDeleted)
         }
+        .task(id: shell.sidebarDeletion.model?.undoOffer) {
+            guard shell.sidebarDeletion.model?.undoOffer != nil else { return }
+            let signals = shell.environment.notes.changeSignals()
+            await shell.sidebarDeletion.reconcile(using: shell.environment.notes)
+            for await _ in signals {
+                guard shell.sidebarDeletion.model?.undoOffer != nil else { return }
+                await shell.sidebarDeletion.reconcile(using: shell.environment.notes)
+            }
+        }
         .sheet(item: $sharedFile) { file in
             VStack(spacing: 16) {
                 ShareLink(item: file.url) { Label("Share file", systemImage: "square.and.arrow.up") }
@@ -140,25 +152,10 @@ struct MainWindow: View {
     }
 
     private func noteActions(for record: NoteRecord) -> some View {
-        Menu {
-            Button("Copy note", systemImage: "doc.on.doc") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(NoteMarkdown.plainText(record), forType: .string)
-            }
-            ShareLink(
-                item: MarkdownShare(record: record, timeZone: timeZone), preview: SharePreview("Note")
-            ) {
-                Label("Share note…", systemImage: "square.and.arrow.up")
-            }
-            Button("Recently deleted", systemImage: "trash") { shell.showsRecentlyDeleted = true }
-            Divider()
-            Button("Delete note", systemImage: "trash", role: .destructive) {
-                shell.deleteNote(record.note.id)
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-        }
-        .accessibilityLabel("Note actions")
+        NoteActionsButton(
+            record: record, timeZone: timeZone,
+            openRecentlyDeleted: { shell.showsRecentlyDeleted = true },
+            deleteNote: { shell.deleteNote(record.note.id) })
     }
 
     private func shareSegment(_ id: SegmentID) {
@@ -176,6 +173,126 @@ struct MainWindow: View {
     private struct ShareFile: Identifiable {
         let url: URL
         var id: URL { url }
+    }
+}
+
+/// A native toolbar button that opens an AppKit menu. SwiftUI's toolbar `Menu` produces a menu
+/// button element that macOS 27's accessibility audit faults as missing an action.
+private struct NoteActionsButton: View {
+    let record: NoteRecord
+    let timeZone: TimeZone
+    let openRecentlyDeleted: () -> Void
+    let deleteNote: () -> Void
+    @State private var presenter = NoteActionsMenuPresenter()
+
+    var body: some View {
+        Button("Note actions", systemImage: "ellipsis") {
+            presenter.present(
+                for: record, timeZone: timeZone,
+                openRecentlyDeleted: openRecentlyDeleted,
+                deleteNote: deleteNote)
+        }
+        .help("Note actions")
+    }
+}
+
+@MainActor
+private final class NoteActionsMenuPresenter: NSObject {
+    private var activePicker: NSSharingServicePicker?
+    private var copyAction: (() -> Void)?
+    private var recentlyDeletedAction: (() -> Void)?
+    private var deleteAction: (() -> Void)?
+
+    func present(
+        for record: NoteRecord, timeZone: TimeZone,
+        openRecentlyDeleted: @escaping () -> Void, deleteNote: @escaping () -> Void
+    ) {
+        guard let window = MainWindowOpener.window ?? NSApp.keyWindow,
+            let content = window.contentView
+        else { return }
+
+        copyAction = {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(NoteMarkdown.plainText(record), forType: .string)
+        }
+        recentlyDeletedAction = openRecentlyDeleted
+        deleteAction = deleteNote
+
+        let menu = NSMenu(title: String(localized: "Note actions"))
+        let copyItem = NSMenuItem(
+            title: String(localized: "Copy note"), action: #selector(performCopy(_:)), keyEquivalent: "")
+        copyItem.target = self
+        copyItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        menu.addItem(copyItem)
+
+        let markdown = ShareItems.markdown(of: record, timeZone: timeZone)
+        let data: Data
+        if case .data(let bytes) = markdown.content {
+            data = bytes
+        } else {
+            data = Data(NoteMarkdown.render(record).utf8)
+        }
+        let provider = NSItemProvider()
+        provider.suggestedName = markdown.suggestedName ?? "Note.md"
+        let contentType = UTType(ShareItem.markdownType) ?? .plainText
+        provider.registerDataRepresentation(for: contentType, visibility: .all) { completion in
+            completion(data, nil)
+            return nil
+        }
+        let picker = NSSharingServicePicker(items: [provider])
+        activePicker = picker
+        let shareItem = picker.standardShareMenuItem
+        shareItem.title = String(localized: "Share note…")
+        shareItem.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: nil)
+        menu.addItem(shareItem)
+
+        let deletedItem = NSMenuItem(
+            title: String(localized: "Recently deleted"), action: #selector(performRecentlyDeleted(_:)),
+            keyEquivalent: "")
+        deletedItem.target = self
+        deletedItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        menu.addItem(deletedItem)
+
+        menu.addItem(.separator())
+
+        let deleteItem = NSMenuItem(
+            title: String(localized: "Delete note"), action: #selector(performDelete(_:)), keyEquivalent: "")
+        deleteItem.target = self
+        deleteItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        menu.addItem(deleteItem)
+
+        let host = content.superview ?? content
+        let point: NSPoint
+        if let event = NSApp.currentEvent, event.window === window,
+            event.type == .leftMouseUp || event.type == .leftMouseDown
+        {
+            let inHost = host.convert(event.locationInWindow, from: nil)
+            point = NSPoint(x: inHost.x, y: host.isFlipped ? inHost.y + 12 : inHost.y - 12)
+        } else if let anchor = Self.actionButton(in: host) {
+            let frame = host.convert(anchor.bounds, from: anchor)
+            point = NSPoint(x: frame.minX, y: host.isFlipped ? frame.maxY + 4 : frame.minY - 4)
+        } else {
+            point = NSPoint(x: host.bounds.maxX - 48, y: host.isFlipped ? 48 : host.bounds.maxY - 48)
+        }
+        menu.popUp(positioning: nil, at: point, in: host)
+    }
+
+    @objc private func performCopy(_ sender: Any?) { copyAction?() }
+    @objc private func performRecentlyDeleted(_ sender: Any?) { recentlyDeletedAction?() }
+    @objc private func performDelete(_ sender: Any?) { deleteAction?() }
+
+    private static func actionButton(in root: NSView) -> NSButton? {
+        let title = String(localized: "Note actions")
+        var pending: [NSView] = [root]
+        while let next = pending.popLast() {
+            if let button = next as? NSButton,
+                button.accessibilityLabel() == title || button.accessibilityTitle() == title
+            {
+                return button
+            }
+            pending += next.subviews
+        }
+        return nil
     }
 }
 
@@ -259,13 +376,13 @@ private struct RecentlyDeletedSheetAccessibility: NSViewRepresentable {
 extension Theme {
     fileprivate var macWindow: Theme {
         var result = self
-        // Keep full-strength ink for small text and a heavier weight for notices in the Mac audit.
+        // Keep full-strength ink for small text and a heavier weight for small notices in the Mac audit.
         result.colors = ColorPalette(
             Dictionary(
                 uniqueKeysWithValues: ColorRole.allCases.map { role in
                     let color =
                         switch role {
-                        case .textSecondary, .labelSecondary:
+                        case .textSecondary, .labelSecondary, .pending, .quietMark:
                             colors[.accent]
                         default: colors[role]
                         }
@@ -274,7 +391,13 @@ extension Theme {
         result.type = TypeRamp(
             Dictionary(
                 uniqueKeysWithValues: TypeRole.allCases.map { role in
-                    (role, role == .notice || role == .banner ? .headline : type[role])
+                    let font: Font =
+                        switch role {
+                        case .notice, .banner: .headline
+                        case .appendCaption: .subheadline.weight(.medium)
+                        default: type[role]
+                        }
+                    return (role, font)
                 }))
         return result
     }

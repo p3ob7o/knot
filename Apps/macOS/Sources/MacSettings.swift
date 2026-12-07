@@ -9,8 +9,6 @@ import SwiftUI
 
 struct MacSettings: View {
     let shell: Shell
-    let onWindowChange: (NSWindow?) -> Void
-    @State private var windowOpen = false
     @State private var destination: SettingsRow?
     @State private var permission = MacMicrophone.status
 
@@ -78,12 +76,19 @@ struct MacSettings: View {
         .task { await model.observeSync() }
         .background {
             SettingsWindowReader { window in
-                windowOpen = window != nil
-                onWindowChange(window)
+                shell.settingsWindowOpen = window != nil
+                if window == nil { shell.settingsShowsRecentlyDeleted = false }
             }
         }
-        .task(id: windowOpen && destination != .recentlyDeleted) {
-            if windowOpen, destination != .recentlyDeleted { await shell.recentlyDeleted.observeStore() }
+        .onChange(of: destination) { _, current in
+            shell.settingsShowsRecentlyDeleted = current == .recentlyDeleted
+            if current == .recentlyDeleted { shell.showsRecentlyDeleted = false }
+        }
+        .onChange(of: shell.showsRecentlyDeleted) { _, shown in
+            if shown, destination == .recentlyDeleted { destination = nil }
+        }
+        .task(id: shell.observesRecentlyDeletedInSettings) {
+            if shell.observesRecentlyDeletedInSettings { await shell.recentlyDeleted.observeStore() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permission = MacMicrophone.status

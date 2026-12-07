@@ -35,7 +35,7 @@ final class MacCaptureCoordinator {
     private var polling: DispatchSourceTimer?
     private var startTask: Task<Void, Never>?
     private var stopTask: Task<Void, Never>?
-    private var holdReleasedWhileStarting = false
+    private var stopRequestedWhileStarting = false
     private var recordingModel: NoteViewModel?
     private var activeID: CaptureID?
     // The first-buffer cue can arrive before the engine publishes the capture ID.
@@ -46,9 +46,11 @@ final class MacCaptureCoordinator {
     private(set) var isLive = false
 
     var panelRecordingPhase: KnotUI.RecordingPhase {
+        if stopRequestedWhileStarting { return .stopping }
         let phase = (recordingModel ?? panel.model).recording
         if phase == .stopping || phase.isRecording { return phase }
-        return isLive ? .recording(activeID ?? firstBufferDisplayID) : phase
+        if startTask != nil, isLive { return .recording(activeID ?? firstBufferDisplayID) }
+        return isLive ? .starting : phase
     }
 
     var shortcutDidChange: (() -> Void)?
@@ -203,7 +205,7 @@ final class MacCaptureCoordinator {
         guard startTask == nil, stopTask == nil, !isLive, panel.model.recording == .idle else { return }
         let model = panel.model.fieldText.isEmpty ? (mainDraft?() ?? panel.model) : panel.model
         recordingModel = model
-        holdReleasedWhileStarting = false
+        stopRequestedWhileStarting = false
         // A hidden panel can hold a note from a recording it only observed, such as the main
         // window's. A recording that brings the panel up starts a new note.
         let startsFresh = model === panel.model && !panel.isVisible
@@ -219,8 +221,12 @@ final class MacCaptureCoordinator {
                 if let note = model.noteID {
                     panel.decidedDestination(note == prior || (model.record?.liveSegments.count ?? 0) > 1)
                 }
-                if holdReleasedWhileStarting { stopRecording() }
+                if stopRequestedWhileStarting {
+                    stopRequestedWhileStarting = false
+                    stopRecording()
+                }
             } else {
+                stopRequestedWhileStarting = false
                 _ = gesture.receive(.escape)
                 cancelPolling()
                 if model !== panel.model { panel.externalProblem = model.problem }
@@ -230,19 +236,24 @@ final class MacCaptureCoordinator {
     }
 
     func stop() {
-        guard startTask == nil else { return }
         cancelMark()
+        if startTask != nil {
+            stopRequestedWhileStarting = true
+            cancelPolling()
+            _ = gesture.receive(.escape)
+            return
+        }
         let effects = gesture.receive(.escape)
         apply(effects)
-        if !effects.contains(.stopRecording), isLive || startTask != nil || panel.model.recording.isRecording {
+        if !effects.contains(.stopRecording), isLive || panel.model.recording.isRecording {
             stopRecording()
         }
     }
 
     private func stopRecording(fromCarbonRelease: Bool = false) {
         if startTask != nil {
-            if fromCarbonRelease, panel.held {
-                holdReleasedWhileStarting = true
+            if !fromCarbonRelease || panel.held {
+                stopRequestedWhileStarting = true
                 cancelPolling()
             }
             return
