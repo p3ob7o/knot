@@ -33,10 +33,14 @@ struct WatchLauncherEntry: TimelineEntry {
         return Timeline(entries: [self, fallback], policy: .after(expiresAt))
     }
 
+    var showsMark: Bool {
+        !recordingIsUnknown && startedAt == nil && waiting == 0 && failed == 0
+    }
+
     var symbol: String {
         if recordingIsUnknown { return "waveform" }
         if startedAt != nil { return "mic.fill" }
-        if failed > 0 { return "exclamationmark.triangle" }
+        if failed > 0 { return "exclamationmark.triangle.fill" }
         if waiting > 0 { return "arrow.up.circle" }
         return "mic"
     }
@@ -44,9 +48,15 @@ struct WatchLauncherEntry: TimelineEntry {
     var title: LocalizedStringResource {
         if recordingIsUnknown { return "Knot" }
         if startedAt != nil { return "Recording" }
-        if failed > 0, waiting > 0 { return "\(waiting) waiting, \(failed) failed" }
-        if failed > 0 { return "\(failed) failed" }
+        if failed > 0, waiting > 0 {
+            return failed == 1
+                ? "\(waiting) waiting, \(failed) needs you"
+                : "\(waiting) waiting, \(failed) need you"
+        }
+        if failed > 0 {
+            return failed == 1 ? "\(failed) needs you" : "\(failed) need you"
+        }
         if waiting > 0 { return "\(waiting) waiting" }
-        return "Start recording"
+        return "Record"
     }
 }
