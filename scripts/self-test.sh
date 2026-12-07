@@ -36,15 +36,20 @@ pass() { printf 'ok    %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; FAILED=1; }
 scratch="$(mktemp -d)"
 rl_mac_worker=""
+rl_ios2_worker=""
 # The folder is this script's own, from mktemp, so it removes it at the end, after ending any
 # background worker that is still alive on early exit or signal.
 cleanup_self_test() {
     trap '' EXIT TERM INT
-    if [[ -n ${rl_mac_worker:-} ]]; then
-        knot_end_process "$rl_mac_worker" 2>/dev/null || true
-        wait "$rl_mac_worker" 2>/dev/null || true
-        rl_mac_worker=""
-    fi
+    local worker
+    for worker in "${rl_mac_worker:-}" "${rl_ios2_worker:-}"; do
+        if [[ -n $worker ]]; then
+            knot_end_process "$worker" 2>/dev/null || true
+            wait "$worker" 2>/dev/null || true
+        fi
+    done
+    rl_mac_worker=""
+    rl_ios2_worker=""
     rm -rf "$scratch"
 }
 trap cleanup_self_test EXIT
@@ -4020,6 +4025,150 @@ $rl_me4|release-package-signature"
     fi
 ) &
 rl_mac_worker=$!
+# Run the iOS cleanup, signal, reader, lock, and rehearsal release checks in a third isolated
+# scratch copy concurrently with the main iOS and Mac workers so self-test uses all three cores on
+# hosted runners and stays well inside the 10-minute step limit.
+cp -R "$rl/tree" "$rl/tree-ios2"
+(
+    trap - EXIT TERM INT
+    RL_TREE="$rl/tree-ios2"
+    rl_release="$RL_TREE/scripts/release.sh"
+    rl_pkg="$RL_TREE/.build/SourcePackages/checkouts/Synthetic"
+    # A file beside Knot.ipa that cannot be read: removed and reported, and nothing sent. A distribution
+    # log in the user's temporary folder that is not this run's: left alone by a failed export. A file
+    # of this run's distribution log that cannot be read: reported, and no copy of it kept.
+    rl_sidecar="$(rl_run sidecar "${rl_key[@]}" KNOT_RL_EXPORT_BREAK=sidecar -- M2 --commit "$rl_head" --build-number 7 --upload)/$(rl_calls sidecar altool)/$(rl_clean sidecar)"
+    rl_sidecar_ro_status="$(rl_run sidecar-ro "${rl_key[@]}" KNOT_RL_EXPORT_BREAK=sidecar-ro -- M2 --commit "$rl_head" --build-number 7 --upload)"
+    rl_sidecar_ro_run="$RL_TREE/.build/release/$(rl_folder sidecar-ro)"
+    rl_sidecar_ro_kept="$([[ -e $rl_sidecar_ro_run/export/Packaging-$rl_key_id-$rl_team.log ]] && echo kept || echo gone)"
+    rl_sidecar_ro_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/sidecar-ro.out" && echo clean || echo leaked)"
+    chmod 700 "$rl_sidecar_ro_run/export" 2>/dev/null || true
+    rm -rf "$rl_sidecar_ro_run"
+    rl_sidecar_ro="$rl_sidecar_ro_status/$(rl_calls sidecar-ro altool)/$rl_sidecar_ro_kept/$rl_sidecar_ro_out_clean"
+    rl_sidecar_unlisted_status="$(rl_run sidecar-unlisted "${rl_key[@]}" KNOT_RL_EXPORT_BREAK=sidecar-unlisted -- M2 --commit "$rl_head" --build-number 7 --upload)"
+    rl_sidecar_unlisted_run="$RL_TREE/.build/release/$(rl_folder sidecar-unlisted)"
+    rl_sidecar_unlisted_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/sidecar-unlisted.out" && echo clean || echo leaked)"
+    chmod 700 "$rl_sidecar_unlisted_run/export/sub" 2>/dev/null || true
+    rl_sidecar_unlisted_kept="$([[ -e $rl_sidecar_unlisted_run/export/sub/Packaging-$rl_key_id-$rl_team.log ]] && echo kept || echo gone)"
+    rm -rf "$rl_sidecar_unlisted_run"
+    rl_sidecar_unlisted="$rl_sidecar_unlisted_status/$(rl_calls sidecar-unlisted altool)/$rl_sidecar_unlisted_kept/$rl_sidecar_unlisted_out_clean"
+    rl_tmp_ro_status="$(rl_run tmp-ro "${rl_key[@]}" KNOT_RL_TMP_LOG_RO=1 -- M2 --commit "$rl_head" --build-number 7 --validate)"
+    rl_tmp_ro_run="$RL_TREE/.build/release/$(rl_folder tmp-ro)"
+    rl_tmp_ro_kept="$([[ -e $rl_tmp_ro_run/tmp ]] && echo kept || echo gone)"
+    rl_tmp_ro_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/tmp-ro.out" && echo clean || echo leaked)"
+    chmod -R u+w "$rl_tmp_ro_run/tmp" 2>/dev/null || true
+    rm -rf "$rl_tmp_ro_run"
+    rl_tmp_ro="$rl_tmp_ro_status/$rl_tmp_ro_kept/$rl_tmp_ro_out_clean"
+    rl_foreign="$(getconf DARWIN_USER_TEMP_DIR)Knot_self-test-$$-$RANDOM.xcdistributionlogs"
+    mkdir -p "$rl_foreign"
+    echo "another run's log" >"$rl_foreign/IDEDistribution.standard.log"
+    rl_foreign_status="$(rl_run foreign "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 -- M2 --commit "$rl_head" --build-number 7 --upload)"
+    rl_foreign_run="$RL_TREE/.build/release/$(rl_folder foreign)"
+    rl_foreign_status="$rl_foreign_status/$([[ -f $rl_foreign/IDEDistribution.standard.log && ! -e $rl_foreign_run/distribution-logs/$(basename "$rl_foreign") ]] && echo kept || echo touched)/$(rl_clean foreign)"
+    rm -rf "$rl_foreign"
+    rl_diag="$(rl_run diag "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 KNOT_RL_DIAG_UNREADABLE=1 -- M2 --commit "$rl_head" --build-number 7 --upload)/$(rl_tmp diag)/$(rl_clean diag)"
+    rl_diag_in_run_status="$(rl_run diag-in-run "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 KNOT_RL_DIAG_IN_RUN=1 KNOT_RL_DIAG_UNREADABLE=1 -- M2 --commit "$rl_head" --build-number 7 --upload)"
+    rl_diag_in_run_run="$RL_TREE/.build/release/$(rl_folder diag-in-run)"
+    rl_diag_in_run_kept="$([[ -e $rl_diag_in_run_run/Knot_in_run.xcdistributionlogs/IDEDistribution.verbose-$rl_key_id.log ]] && echo kept || echo gone)"
+    rl_diag_in_run_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/diag-in-run.out" && echo clean || echo leaked)"
+    chmod -R u+rwX "$rl_diag_in_run_run" 2>/dev/null || true
+    rm -rf "$rl_diag_in_run_run"
+    rl_diag_in_run="$rl_diag_in_run_status/$rl_diag_in_run_kept/$rl_diag_in_run_clean"
+    rl_ios2_verdicts="sidecar $rl_sidecar sidecar-ro $rl_sidecar_ro sidecar-unlisted $rl_sidecar_unlisted tmp-ro $rl_tmp_ro foreign $rl_foreign_status diag $rl_diag diag-in-run $rl_diag_in_run"
+    # A signal: TERM during the export, TERM and INT during the upload. Each run ends the stand-in it
+    # started, which had not woken, says what it says, and leaves no value and no tmp/.
+    rl_signal() { # rl_signal <name> <signal> <environment…>: the status, whether the stand-in ended, tmp/
+        local name=$1 signal=$2 pid status=0 limit=$((SECONDS + 600)) stand_in alive
+        shift 2
+        : >"$rl/$name.record"
+        rm -f "$rl/$name.record.pid" "$rl/$name.record.sleeping" "$rl/$name.record.woke" "$rl/$name.record.go"
+        # A job in the background of a shell that is not interactive starts with INT ignored, which bash
+        # cannot then trap: perl gives INT back its default before it starts the run, as a terminal's
+        # run has it.
+        env "${rl_unset[@]}" $(rl_env "$name") "${rl_key[@]}" "$@" /usr/bin/perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' \
+            "$rl_release" M2 --commit "$rl_head" --build-number 7 --upload >"$rl/$name.out" 2>&1 &
+        pid=$!
+        while [[ ! -e $rl/$name.record.sleeping ]] && ((SECONDS < limit)); do sleep 0.1; done
+        stand_in="$(cat "$rl/$name.record.pid" 2>/dev/null || true)"
+        kill "-$signal" "$pid" 2>/dev/null || true
+        wait "$pid" || status=$?
+        alive="ended"
+        [[ -z $stand_in ]] || ! kill -0 "$stand_in" 2>/dev/null || alive="alive"
+        [[ ! -e $rl/$name.record.woke ]] || alive="woke"
+        echo "$status/$alive/$(rl_tmp "$name")/$(rl_clean "$name")"
+    }
+    rl_sig_export="$(rl_signal sig-export TERM KNOT_RL_EXPORT_HOLD=1)"
+    rl_sig_upload="$(rl_signal sig-upload TERM KNOT_RL_UPLOAD_HOLD=1)"
+    rl_sig_upload_int="$(rl_signal sig-upload-int INT KNOT_RL_UPLOAD_HOLD=1)"
+    rl_sig_validate="$(rl_signal sig-validate TERM KNOT_RL_VALIDATE_HOLD=1)"
+    # The reader of the run's output goes away while the upload holds: the writes that follow find no
+    # reader. rl_reader <name> <TERM, or none> <default | ignored> <environment…>, the run started with
+    # SIGPIPE at its default or ignored: the status, whether the stand-in ended, tmp/. With TERM after
+    # it, under both, the run ends its stand-in and removes its tmp/. With no other signal the upload's
+    # hold ends once the reader is gone. An upload that fails then ends, at the default, through PIPE's
+    # trap, 141, with the sentence on a retry in release.log and altool's transcript in upload.log;
+    # with SIGPIPE ignored no signal comes, and it ends as a failure, 1, with the sentence and the
+    # transcript in release.log. An upload that succeeds is in release.log, status 0, under both.
+    rl_reader() {
+        local name=$1 signal=$2 how=$3 reader run stand_in limit=$((SECONDS + 600)) status=0 alive=ended
+        shift 3
+        rm -f "$rl/$name.fifo" "$rl/$name.record.pid" "$rl/$name.record.sleeping" "$rl/$name.record.woke" "$rl/$name.record.go"
+        : >"$rl/$name.record"
+        mkfifo "$rl/$name.fifo"
+        cat "$rl/$name.fifo" >"$rl/$name.out" &
+        reader=$!
+        # perl itself in the background, not with_pipe, a function whose subshell would be the pid the
+        # signal reaches: perl execs env, which execs the run, so $! is the run's own.
+        /usr/bin/perl -e "$KNOT_WITH_PIPE" "$how" env "${rl_unset[@]}" $(rl_env "$name") "${rl_key[@]}" "$@" "$rl_release" M2 --commit "$rl_head" \
+            --build-number 7 --upload >"$rl/$name.fifo" 2>&1 &
+        run=$!
+        while [[ ! -e $rl/$name.record.sleeping ]] && ((SECONDS < limit)); do sleep 0.1; done
+        stand_in="$(cat "$rl/$name.record.pid" 2>/dev/null || true)"
+        kill "$reader" 2>/dev/null || true
+        wait "$reader" 2>/dev/null || true
+        if [[ $signal == none ]]; then : >"$rl/$name.record.go"; else kill "-$signal" "$run" 2>/dev/null || true; fi
+        wait "$run" || status=$?
+        if [[ $signal != none ]]; then
+            [[ -n $stand_in ]] && ! kill -0 "$stand_in" 2>/dev/null || alive=alive
+            [[ ! -e $rl/$name.record.woke ]] || alive=woke
+        fi
+        echo "$status/$alive/$(rl_tmp "$name")"
+    }
+    rl_readers=""
+    for how in default ignored; do
+        rl_readers="$rl_readers $how:$(rl_reader "reader-gone-$how" TERM "$how" KNOT_RL_UPLOAD_HOLD=1)"
+        rl_readers="$rl_readers/$(rl_reader "reader-fail-$how" none "$how" KNOT_RL_UPLOAD_HOLD=1 KNOT_RL_UPLOAD_FAIL=1)"
+        rl_readers="$rl_readers/$(rl_reader "reader-ok-$how" none "$how" KNOT_RL_UPLOAD_HOLD=1)"
+    done
+    # Two runs at once in one worktree: the second refuses while the first waits in its milestone build.
+    : >"$rl/first.record"
+    rm -f "$rl/first.record.sleeping" "$rl/first.record.go"
+    env "${rl_unset[@]}" $(rl_env first) KNOT_RL_MB_HOLD=1 "$rl_release" M2 --commit "$rl_head" --build-number 7 >"$rl/first.out" 2>&1 &
+    rl_first=$!
+    rl_limit=$((SECONDS + 600))
+    while [[ ! -e $rl/first.record.sleeping ]] && ((SECONDS < rl_limit)); do sleep 0.1; done
+    rl_second="$(rl_run second -- M2 --commit "$rl_head" --build-number 7)"
+    rl_first_tmp="$(rl_tmp first)"
+    : >"$rl/first.record.go"
+    rl_first_status=0
+    wait "$rl_first" || rl_first_status=$?
+    rl_ios2_verdicts="$rl_ios2_verdicts signals $rl_sig_export $rl_sig_upload $rl_sig_upload_int sig-validate $rl_sig_validate readers$rl_readers together $rl_first_status/$rl_second/$(rl_calls second milestone-build)/$rl_first_tmp"
+    # The rehearsal: the development flavour, signed by nothing, resolving nothing, with no signature
+    # read and the key out of its environment; one whose archive carries the milestone's bundle ID in
+    # a part; one with the pinned checkout missing; and one that LaunchServices' tool cannot serve.
+    rl_rehearsal="$(rl_run rehearsal "${rl_rehearsal_env[@]}" "${rl_key[@]}" -- --rehearsal M2 --build-number 7)/$(rl_tmp rehearsal)"
+    rl_rehearsal_milestone="$(rl_run rehearsal-milestone "${rl_rehearsal_env[@]}" KNOT_RL_REHEARSAL_FAMILY=milestone -- --rehearsal M2 --build-number 7)"
+    printf '#!/bin/bash\necho "lsregister $*" >>"$KNOT_RL_RECORD"\n[[ $1 == -dump ]] && { echo "path: /Applications/Other.app"; exit 0; }\nexit 1\n' >"$rl/stub/lsregister-unknown"
+    chmod +x "$rl/stub/lsregister-unknown"
+    rl_unknown="$(rl_run rehearsal-unknown "${rl_rehearsal_env[@]}" KNOT_LSREGISTER="$rl/stub/lsregister-unknown" -- --rehearsal M2 --build-number 7)"
+    mv "$rl_pkg" "$rl/fx/moved-checkout-ios2"
+    rl_no_checkout="$(rl_run rehearsal-no-checkout "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7)/$(rl_calls rehearsal-no-checkout xcodebuild)"
+    mv "$rl/fx/moved-checkout-ios2" "$rl_pkg"
+    rl_ios2_verdicts="$rl_ios2_verdicts rehearsal $rl_rehearsal/$(rl_calls rehearsal milestone-build)/$(rl_calls rehearsal 'xcodebuild -exportArchive')/$(rl_calls rehearsal altool) rehearsal-milestone $rl_rehearsal_milestone unknown $rl_unknown no-checkout $rl_no_checkout"
+    printf '%s' "$rl_ios2_verdicts" >"$rl/ios2-worker.verdicts"
+    if rl_clean_tree; then printf 'clean\n' >"$rl/ios2-worker.clean"; else printf 'leaked\n' >"$rl/ios2-worker.clean"; fi
+) &
+rl_ios2_worker=$!
 # A whole archive, by a dry run, with a tmp/ that a dead run left, and with the key's values set;
 # a dry run under tracing.
 mkdir -p "$rl/tree/.build/release/killed/tmp"
@@ -4180,145 +4329,22 @@ for broken in "$rl_e1" "$rl_e2" "$rl_e3" "$rl_e4"; do
         rl_has "$name" "FAIL  $expected" || rl_broken="$rl_broken [$expected]"
     done <<<"$rl_export_cases"
 done
-# A file beside Knot.ipa that cannot be read: removed and reported, and nothing sent. A distribution
-# log in the user's temporary folder that is not this run's: left alone by a failed export. A file
-# of this run's distribution log that cannot be read: reported, and no copy of it kept.
-rl_sidecar="$(rl_run sidecar "${rl_key[@]}" KNOT_RL_EXPORT_BREAK=sidecar -- M2 --commit "$rl_head" --build-number 7 --upload)/$(rl_calls sidecar altool)/$(rl_clean sidecar)"
-rl_sidecar_run="$rl/tree/.build/release/$(rl_folder sidecar)"
-rl_sidecar_ro_status="$(rl_run sidecar-ro "${rl_key[@]}" KNOT_RL_EXPORT_BREAK=sidecar-ro -- M2 --commit "$rl_head" --build-number 7 --upload)"
-rl_sidecar_ro_run="$rl/tree/.build/release/$(rl_folder sidecar-ro)"
-rl_sidecar_ro_kept="$([[ -e $rl_sidecar_ro_run/export/Packaging-$rl_key_id-$rl_team.log ]] && echo kept || echo gone)"
-rl_sidecar_ro_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/sidecar-ro.out" && echo clean || echo leaked)"
-chmod 700 "$rl_sidecar_ro_run/export" 2>/dev/null || true
-rm -rf "$rl_sidecar_ro_run"
-rl_sidecar_ro="$rl_sidecar_ro_status/$(rl_calls sidecar-ro altool)/$rl_sidecar_ro_kept/$rl_sidecar_ro_out_clean"
-rl_sidecar_unlisted_status="$(rl_run sidecar-unlisted "${rl_key[@]}" KNOT_RL_EXPORT_BREAK=sidecar-unlisted -- M2 --commit "$rl_head" --build-number 7 --upload)"
-rl_sidecar_unlisted_run="$rl/tree/.build/release/$(rl_folder sidecar-unlisted)"
-rl_sidecar_unlisted_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/sidecar-unlisted.out" && echo clean || echo leaked)"
-chmod 700 "$rl_sidecar_unlisted_run/export/sub" 2>/dev/null || true
-rl_sidecar_unlisted_kept="$([[ -e $rl_sidecar_unlisted_run/export/sub/Packaging-$rl_key_id-$rl_team.log ]] && echo kept || echo gone)"
-rm -rf "$rl_sidecar_unlisted_run"
-rl_sidecar_unlisted="$rl_sidecar_unlisted_status/$(rl_calls sidecar-unlisted altool)/$rl_sidecar_unlisted_kept/$rl_sidecar_unlisted_out_clean"
-rl_tmp_ro_status="$(rl_run tmp-ro "${rl_key[@]}" KNOT_RL_TMP_LOG_RO=1 -- M2 --commit "$rl_head" --build-number 7 --validate)"
-rl_tmp_ro_run="$rl/tree/.build/release/$(rl_folder tmp-ro)"
-rl_tmp_ro_kept="$([[ -e $rl_tmp_ro_run/tmp ]] && echo kept || echo gone)"
-rl_tmp_ro_out_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/tmp-ro.out" && echo clean || echo leaked)"
-chmod -R u+w "$rl_tmp_ro_run/tmp" 2>/dev/null || true
-rm -rf "$rl_tmp_ro_run"
-rl_tmp_ro="$rl_tmp_ro_status/$rl_tmp_ro_kept/$rl_tmp_ro_out_clean"
-rl_foreign="$(getconf DARWIN_USER_TEMP_DIR)Knot_self-test-$$-$RANDOM.xcdistributionlogs"
-mkdir -p "$rl_foreign"
-echo "another run's log" >"$rl_foreign/IDEDistribution.standard.log"
-rl_foreign_status="$(rl_run foreign "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 -- M2 --commit "$rl_head" --build-number 7 --upload)"
-rl_foreign_run="$rl/tree/.build/release/$(rl_folder foreign)"
-rl_foreign_status="$rl_foreign_status/$([[ -f $rl_foreign/IDEDistribution.standard.log && ! -e $rl_foreign_run/distribution-logs/$(basename "$rl_foreign") ]] && echo kept || echo touched)/$(rl_clean foreign)"
-rm -rf "$rl_foreign"
-rl_diag="$(rl_run diag "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 KNOT_RL_DIAG_UNREADABLE=1 -- M2 --commit "$rl_head" --build-number 7 --upload)/$(rl_tmp diag)/$(rl_clean diag)"
-rl_diag_logs="$rl/tree/.build/release/$(rl_folder diag)/distribution-logs/Knot_synthetic.xcdistributionlogs"
-rl_diag_in_run_status="$(rl_run diag-in-run "${rl_key[@]}" KNOT_RL_EXPORT_FAIL=1 KNOT_RL_DIAG_IN_RUN=1 KNOT_RL_DIAG_UNREADABLE=1 -- M2 --commit "$rl_head" --build-number 7 --upload)"
-rl_diag_in_run_run="$rl/tree/.build/release/$(rl_folder diag-in-run)"
-rl_diag_in_run_kept="$([[ -e $rl_diag_in_run_run/Knot_in_run.xcdistributionlogs/IDEDistribution.verbose-$rl_key_id.log ]] && echo kept || echo gone)"
-rl_diag_in_run_clean="$(rl_none -i -F -e "$rl_key_id" -e "$rl_issuer" -e "$rl_key_path" -e "$rl_key_real" -e "$rl_team" "$rl/diag-in-run.out" && echo clean || echo leaked)"
-chmod -R u+rwX "$rl_diag_in_run_run" 2>/dev/null || true
-rm -rf "$rl_diag_in_run_run"
-rl_diag_in_run="$rl_diag_in_run_status/$rl_diag_in_run_kept/$rl_diag_in_run_clean"
-rl_verdicts="$rl_verdicts sidecar $rl_sidecar sidecar-ro $rl_sidecar_ro sidecar-unlisted $rl_sidecar_unlisted tmp-ro $rl_tmp_ro foreign $rl_foreign_status diag $rl_diag diag-in-run $rl_diag_in_run"
-# A signal: TERM during the export, TERM and INT during the upload. Each run ends the stand-in it
-# started, which had not woken, says what it says, and leaves no value and no tmp/.
-rl_signal() { # rl_signal <name> <signal> <environment…>: the status, whether the stand-in ended, tmp/
-    local name=$1 signal=$2 pid status=0 limit=$((SECONDS + 600)) stand_in alive
-    shift 2
-    : >"$rl/$name.record"
-    rm -f "$rl/$name.record.pid" "$rl/$name.record.sleeping" "$rl/$name.record.woke" "$rl/$name.record.go"
-    # A job in the background of a shell that is not interactive starts with INT ignored, which bash
-    # cannot then trap: perl gives INT back its default before it starts the run, as a terminal's
-    # run has it.
-    env "${rl_unset[@]}" $(rl_env "$name") "${rl_key[@]}" "$@" /usr/bin/perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' \
-        "$rl_release" M2 --commit "$rl_head" --build-number 7 --upload >"$rl/$name.out" 2>&1 &
-    pid=$!
-    while [[ ! -e $rl/$name.record.sleeping ]] && ((SECONDS < limit)); do sleep 0.1; done
-    stand_in="$(cat "$rl/$name.record.pid" 2>/dev/null || true)"
-    kill "-$signal" "$pid" 2>/dev/null || true
-    wait "$pid" || status=$?
-    alive="ended"
-    [[ -z $stand_in ]] || ! kill -0 "$stand_in" 2>/dev/null || alive="alive"
-    [[ ! -e $rl/$name.record.woke ]] || alive="woke"
-    echo "$status/$alive/$(rl_tmp "$name")/$(rl_clean "$name")"
-}
-rl_sig_export="$(rl_signal sig-export TERM KNOT_RL_EXPORT_HOLD=1)"
-rl_sig_upload="$(rl_signal sig-upload TERM KNOT_RL_UPLOAD_HOLD=1)"
-rl_sig_upload_int="$(rl_signal sig-upload-int INT KNOT_RL_UPLOAD_HOLD=1)"
-rl_sig_validate="$(rl_signal sig-validate TERM KNOT_RL_VALIDATE_HOLD=1)"
-rl_sig_upload_run="$rl/tree/.build/release/$(rl_folder sig-upload)"
-rl_sig_validate_run="$rl/tree/.build/release/$(rl_folder sig-validate)"
-# The reader of the run's output goes away while the upload holds: the writes that follow find no
-# reader. rl_reader <name> <TERM, or none> <default | ignored> <environment…>, the run started with
-# SIGPIPE at its default or ignored: the status, whether the stand-in ended, tmp/. With TERM after
-# it, under both, the run ends its stand-in and removes its tmp/. With no other signal the upload's
-# hold ends once the reader is gone. An upload that fails then ends, at the default, through PIPE's
-# trap, 141, with the sentence on a retry in release.log and altool's transcript in upload.log;
-# with SIGPIPE ignored no signal comes, and it ends as a failure, 1, with the sentence and the
-# transcript in release.log. An upload that succeeds is in release.log, status 0, under both.
-rl_reader() {
-    local name=$1 signal=$2 how=$3 reader run stand_in limit=$((SECONDS + 600)) status=0 alive=ended
-    shift 3
-    rm -f "$rl/$name.fifo" "$rl/$name.record.pid" "$rl/$name.record.sleeping" "$rl/$name.record.woke" "$rl/$name.record.go"
-    : >"$rl/$name.record"
-    mkfifo "$rl/$name.fifo"
-    cat "$rl/$name.fifo" >"$rl/$name.out" &
-    reader=$!
-    # perl itself in the background, not with_pipe, a function whose subshell would be the pid the
-    # signal reaches: perl execs env, which execs the run, so $! is the run's own.
-    /usr/bin/perl -e "$KNOT_WITH_PIPE" "$how" env "${rl_unset[@]}" $(rl_env "$name") "${rl_key[@]}" "$@" "$rl_release" M2 --commit "$rl_head" \
-        --build-number 7 --upload >"$rl/$name.fifo" 2>&1 &
-    run=$!
-    while [[ ! -e $rl/$name.record.sleeping ]] && ((SECONDS < limit)); do sleep 0.1; done
-    stand_in="$(cat "$rl/$name.record.pid" 2>/dev/null || true)"
-    kill "$reader" 2>/dev/null || true
-    wait "$reader" 2>/dev/null || true
-    if [[ $signal == none ]]; then : >"$rl/$name.record.go"; else kill "-$signal" "$run" 2>/dev/null || true; fi
-    wait "$run" || status=$?
-    if [[ $signal != none ]]; then
-        [[ -n $stand_in ]] && ! kill -0 "$stand_in" 2>/dev/null || alive=alive
-        [[ ! -e $rl/$name.record.woke ]] || alive=woke
-    fi
-    echo "$status/$alive/$(rl_tmp "$name")"
-}
-rl_readers=""
-for how in default ignored; do
-    rl_readers="$rl_readers $how:$(rl_reader "reader-gone-$how" TERM "$how" KNOT_RL_UPLOAD_HOLD=1)"
-    rl_readers="$rl_readers/$(rl_reader "reader-fail-$how" none "$how" KNOT_RL_UPLOAD_HOLD=1 KNOT_RL_UPLOAD_FAIL=1)"
-    rl_readers="$rl_readers/$(rl_reader "reader-ok-$how" none "$how" KNOT_RL_UPLOAD_HOLD=1)"
-done
-rl_fail_default="$rl/tree/.build/release/$(rl_folder reader-fail-default)"
-rl_fail_ignored="$rl/tree/.build/release/$(rl_folder reader-fail-ignored)"
-rl_ok_default="$rl/tree/.build/release/$(rl_folder reader-ok-default)"
-rl_ok_ignored="$rl/tree/.build/release/$(rl_folder reader-ok-ignored)"
-# Two runs at once in one worktree: the second refuses while the first waits in its milestone build.
-: >"$rl/first.record"
-rm -f "$rl/first.record.sleeping" "$rl/first.record.go"
-env "${rl_unset[@]}" $(rl_env first) KNOT_RL_MB_HOLD=1 "$rl_release" M2 --commit "$rl_head" --build-number 7 >"$rl/first.out" 2>&1 &
-rl_first=$!
-rl_limit=$((SECONDS + 600))
-while [[ ! -e $rl/first.record.sleeping ]] && ((SECONDS < rl_limit)); do sleep 0.1; done
-rl_second="$(rl_run second -- M2 --commit "$rl_head" --build-number 7)"
-rl_first_tmp="$(rl_tmp first)"
-: >"$rl/first.record.go"
-rl_first_status=0
-wait "$rl_first" || rl_first_status=$?
-rl_verdicts="$rl_verdicts signals $rl_sig_export $rl_sig_upload $rl_sig_upload_int sig-validate $rl_sig_validate readers$rl_readers together $rl_first_status/$rl_second/$(rl_calls second milestone-build)/$rl_first_tmp"
-# The rehearsal: the development flavour, signed by nothing, resolving nothing, with no signature
-# read and the key out of its environment; one whose archive carries the milestone's bundle ID in
-# a part; one with the pinned checkout missing; and one that LaunchServices' tool cannot serve.
-rl_rehearsal="$(rl_run rehearsal "${rl_rehearsal_env[@]}" "${rl_key[@]}" -- --rehearsal M2 --build-number 7)/$(rl_tmp rehearsal)"
-rl_rehearsal_milestone="$(rl_run rehearsal-milestone "${rl_rehearsal_env[@]}" KNOT_RL_REHEARSAL_FAMILY=milestone -- --rehearsal M2 --build-number 7)"
-printf '#!/bin/bash\necho "lsregister $*" >>"$KNOT_RL_RECORD"\n[[ $1 == -dump ]] && { echo "path: /Applications/Other.app"; exit 0; }\nexit 1\n' >"$rl/stub/lsregister-unknown"
-chmod +x "$rl/stub/lsregister-unknown"
-rl_unknown="$(rl_run rehearsal-unknown "${rl_rehearsal_env[@]}" KNOT_LSREGISTER="$rl/stub/lsregister-unknown" -- --rehearsal M2 --build-number 7)"
-mv "$rl_pkg" "$rl/fx/moved-checkout"
-rl_no_checkout="$(rl_run rehearsal-no-checkout "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7)/$(rl_calls rehearsal-no-checkout xcodebuild)"
-mv "$rl/fx/moved-checkout" "$rl_pkg"
-rl_verdicts="$rl_verdicts rehearsal $rl_rehearsal/$(rl_calls rehearsal milestone-build)/$(rl_calls rehearsal 'xcodebuild -exportArchive')/$(rl_calls rehearsal altool) rehearsal-milestone $rl_rehearsal_milestone unknown $rl_unknown no-checkout $rl_no_checkout"
+rl_ios2_status=0
+wait "$rl_ios2_worker" || rl_ios2_status=$?
+rl_ios2_worker=""
+if ((rl_ios2_status != 0)) || [[ ! -r $rl/ios2-worker.verdicts || ! -r $rl/ios2-worker.clean || $(cat "$rl/ios2-worker.clean") != clean ]]; then
+    rl_broken="$rl_broken ios2-worker($rl_ios2_status)"
+else
+    rl_verdicts="$rl_verdicts $(cat "$rl/ios2-worker.verdicts")"
+fi
+rl_sidecar_run="$rl/tree-ios2/.build/release/$(rl_folder sidecar)"
+rl_diag_logs="$rl/tree-ios2/.build/release/$(rl_folder diag)/distribution-logs/Knot_synthetic.xcdistributionlogs"
+rl_sig_upload_run="$rl/tree-ios2/.build/release/$(rl_folder sig-upload)"
+rl_sig_validate_run="$rl/tree-ios2/.build/release/$(rl_folder sig-validate)"
+rl_fail_default="$rl/tree-ios2/.build/release/$(rl_folder reader-fail-default)"
+rl_fail_ignored="$rl/tree-ios2/.build/release/$(rl_folder reader-fail-ignored)"
+rl_ok_default="$rl/tree-ios2/.build/release/$(rl_folder reader-ok-default)"
+rl_ok_ignored="$rl/tree-ios2/.build/release/$(rl_folder reader-ok-ignored)"
 # The bytes sent: the SHA-256 the run printed, and what altool was given at each call.
 rl_digest="$(sed -n -E 's/.*Knot\.ipa, SHA-256 ([0-9a-f]{64}):.*/\1/p' "$rl/upload.out" | head -n 1)"
 rl_sent="$(sed -n -E 's/^sent ([0-9a-f]{64})$/\1/p' "$rl/upload.record" | sort -u | tr '\n' ' ')"
