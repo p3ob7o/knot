@@ -46,6 +46,7 @@ final class Shell {
     var isSearching = false
     var setupRow: SetupRow?
     private(set) var presentsCaptureAtLaunch = true
+    private(set) var captureInitialFocus: NoteView.InitialFocus = .capture
     private(set) var deletedNote: NoteViewModel?
     private let sync: StreamSyncObservation
     private var preparedLaunch = false
@@ -147,7 +148,10 @@ final class Shell {
 
     /// Opens the capture sheet on a blank page, or on the recording that runs.
     func showCapture() {
-        if sheet != .capture { capture.prepareNewCapture() }
+        if sheet != .capture {
+            captureInitialFocus = capture.recording == .idle ? .capture : .none
+            capture.prepareNewCapture()
+        }
         isSearching = false
         sheet = .capture
     }
@@ -155,7 +159,12 @@ final class Shell {
     /// The record control on Notes: one tap starts a recording in a new note, on the capture
     /// sheet, or stops the one that runs.
     func toggleRecordingFromNotes() {
-        if capture.recording == .idle { showCapture() }
+        if capture.recording == .idle {
+            captureInitialFocus = .none
+            if sheet != .capture { capture.prepareNewCapture() }
+            isSearching = false
+            sheet = .capture
+        }
         capture.toggleRecording()
     }
 
@@ -364,10 +373,11 @@ struct ShellView: View {
             switch sheet {
             case .capture:
                 NavigationStack {
-                    // A sheet that opens on a recording keeps the keyboard down.
+                    // A sheet that opens on a recording keeps the keyboard down, even if the
+                    // recording start fails before the sheet appears.
                     NoteScreen(
                         model: shell.capture, player: shell.player,
-                        initialFocus: shell.capture.recording == .idle ? .capture : NoteView.InitialFocus.none
+                        initialFocus: shell.captureInitialFocus
                     )
                     .toolbar { CaptureSheetToolbar(showNotes: shell.dismissCapture) }
                 }

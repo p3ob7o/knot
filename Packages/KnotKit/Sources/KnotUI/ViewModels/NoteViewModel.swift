@@ -452,10 +452,18 @@ public final class NoteViewModel {
     /// Makes the capture surface a blank page whose next capture starts a new note. It leaves
     /// text that is not saved yet, and a recording that runs, as they are.
     ///
-    /// A press of the record control may follow at once: its recording is sent after this has
-    /// run, so it starts the new note.
+    /// A keystroke or a press of the record control may follow at once without yielding: when no
+    /// draft is open, the new destination takes effect immediately and the queued reset keeps it
+    /// clear behind any earlier work.
     public func prepareNewCapture() {
         guard recording == .idle else { return }
+        if mode == .capture, draft == nil, fieldText.isEmpty {
+            isNewNote = true
+            lastRecording = nil
+            recordingEndNotice = nil
+            undoOffer = nil
+            clearNote()
+        }
         enqueue { model in
             // `.starting` is that press, which came after this call and waits behind it.
             guard model.mode == .capture, model.draft == nil, model.fieldText.isEmpty,

@@ -33,7 +33,7 @@ Two things follow from the spec and the brief, and no drawing shows them. At lau
 
 ### Question 2. With the append window open, how does the note you are adding to appear, how do you start a new note, and how does a capture without a screen show which note it joined?
 
-The note being added to sits above the field in secondary ink, under one footnote line that names it by its time: "Adding to the note from 9:38". The field is below it and has the focus. "New note" is one tap away, at the leading edge above the keyboard, and ⌘N does the same with a hardware keyboard. When the window runs out while the field is still empty, the earlier note leaves the surface, as `docs/product-spec.md` §4.1 says. The handoff draws no moment for that, so it happens with the theme's list change and no other sign.
+The owner settled this on 2026-12-06: inside the apps (including the Mac panel and the Mac's held hotkey), opening a capture surface or tapping New note or Record starts a new note rather than joining an earlier one through the five-minute append window (`docs/product-spec.md` §3, rules 1 and 4). While a capture surface stays open, further captures there continue the note it shows until New note is tapped or the surface is dismissed, and to add to an earlier note you open that note. The append window still applies to captures started outside the app: the Watch, the Action Button, widgets, controls, Siri and Shortcuts, and the command line and MCP. Where a surface does follow the append window, the note being added to sits above the field in secondary ink under one footnote line that names it by its time ("Adding to the note from 9:38").
 
 A capture that starts without a screen has no answer in the handoff. The Live Activity, the Watch and the Mac panel during a hold carry no sign of whether the recording continues a note or starts a new one. That stays open, below.
 
@@ -54,12 +54,12 @@ Regions of the capture surface, a sheet at the large detent over Notes:
 | Region | Holds |
 |---|---|
 | Top bar | Leading: the list button (`list.bullet`), which shows Notes. Trailing: Done, the system's confirming button, with the checkmark on prominent glass, tinted ink. |
-| Page | Paper to the edges, with the system's layout margin. From the top: the footnote line and the note being added to, in secondary ink, when the append window is open; then the capture field, in Body, with the placeholder "Type a thought". |
+| Page | Paper to the edges, with the system's layout margin. From the top: the note currently on the capture page, if any; then the capture field, in Body, with the placeholder "Type a thought". |
 | Above the keyboard | Leading: New note (`square.and.pencil`), when there is a note to leave. Trailing: the record control, 44 points. With the keyboard down, the two sit in the bottom toolbar. |
 
 Navigation: Notes is the root, and the capture surface is a sheet over it. At launch the sheet is up in the first frame, with no animation. The list button and a swipe down dismiss it, and dismissing it ends a typed capture. Done and ⌘↩ end a typed capture and leave the surface up, as it is built. There is no save button. A return from the background shows what was left, as it is built: the sheet if it was up, else Notes or the note. iOS cannot tell a tap on the icon from a return through the app switcher. The owner's answer on it, of 2026-11-26, was "for now, where we left it".
 
-Notes itself has the `ellipsis` menu in its top trailing corner, with Settings and Recently deleted, and a bottom toolbar with search and, beside it, the button that brings the capture surface back (`square.and.pencil`). Settings opens from the menu as a sheet with a close button. An open note is a pushed page with the back button and the note's own `ellipsis` menu: Copy note, Share note… and Delete note.
+Notes itself has the `ellipsis` menu in its top trailing corner, with Settings and Recently deleted, and a bottom toolbar with search and, beside it, New note (`square.and.pencil`) and Record (`mic`, or `stop.fill` while live), each starting a new note (New note with the keyboard up, Record with the keyboard down). Settings opens from the menu as a sheet with a close button. An open note is a pushed page with the back button and the note's own `ellipsis` menu: Copy note, Share note… and Delete note.
 
 With the capture surface dismissed while a recording is live, Notes shows it: a notice at the top with the word "Recording", the elapsed time and one action, Show, which brings the sheet back. Nothing shows before the microphone is live. The owner asked for it on 2026-11-26. The form is the orchestrator's ruling, and his to overturn. The handoff draws nothing for it, and it is on the list for the designer in `handoff-check.md`.
 
@@ -68,8 +68,8 @@ The component in each state:
 | State | Top bar | Page | Above the keyboard, or the bottom toolbar |
 |---|---|---|---|
 | Empty | The list button; Done | The field, empty, focused | The record control, idle: `mic` in ink on glass |
-| Typing | The list button; Done | The field with its text | New note when the window is open; the record control, idle |
-| Adding to an open note | The list button; Done | The footnote line, the note in secondary ink, the field | New note; the record control, idle |
+| Typing | The list button; Done | The field with its text | New note when there is a note to leave; the record control, idle |
+| Adding to an open note | The list button; Done | The note shown on the surface (with the footnote line when following the append window), then the field | New note; the record control, idle |
 | Recording, before the microphone is live | The list button; Done | The field does not accept typing | New note, where the model offers it; the record control with `mic.fill` in ink on glass, and no timer: until the microphone is live, nothing implies a recording (`docs/product-spec.md` §4.5). Both parts of the handoff give this phase red: see `handoff-differences.md`, I-09 |
 | Recording, live | The list button; Done | The live segment in the field's place: its waveform, the words in secondary ink until they are final, and the line "Recording. Typing waits until you stop." | New note, where the model offers it; the timer in ink with monospaced digits, leading the record control, which is filled red with `stop.fill` |
 | Just stopped | The list button; Done | The voice segment: its player, its duration, and the line "Saved, text on its way" until the text is there; the field below it | "Saved" beside the record control, which shows `checkmark` for one second and then is idle |

@@ -57,6 +57,7 @@ final class Shell {
     private(set) var detail: Detail = .capture
     /// The model of the note in the detail column, while one is open.
     private(set) var openNote: NoteViewModel?
+    private var mainWindowWasClosed = false
 
     init() {
         let surfaces = MacSurfaceRouter()
@@ -174,6 +175,30 @@ final class Shell {
 
     func newNote() {
         detailModel.newNote()
+    }
+
+    /// Clears a capture surface when the main window closes. A live recording stays undisturbed,
+    /// and reopening the window after it ends resets the surface.
+    func mainWindowClosed() {
+        leave()
+        mainWindowWasClosed = true
+        resetMainCaptureIfIdle()
+    }
+
+    func mainWindowWillShow() {
+        guard mainWindowWasClosed else { return }
+        mainWindowWasClosed = false
+        resetMainCaptureIfIdle()
+    }
+
+    private func resetMainCaptureIfIdle() {
+        guard detailModel.mode == .capture, detailModel.recording == .idle else { return }
+        if openNote != nil, detailModel.fieldText.isEmpty {
+            openNote = nil
+            detail = .capture
+        }
+        capture.prepareNewCapture()
+        openNote?.prepareNewCapture()
     }
 
     #if DEBUG
@@ -296,6 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showMainWindow() {
+        shell.mainWindowWillShow()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         if let window = MainWindowOpener.window {
@@ -307,9 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func mainWindowClosed() {
-        shell.leave()
-        // The finished note leaves with the window, so the next one starts blank.
-        shell.capture.prepareNewCapture()
+        shell.mainWindowClosed()
         NSApp.setActivationPolicy(.accessory)
     }
 

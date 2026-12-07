@@ -239,6 +239,27 @@ import Testing
         #expect(try await texts(of: first, in: rig) == ["first", "second"])
     }
 
+    /// New note on Notes: typing may begin right after preparing without yielding, and must
+    /// start a new note rather than joining the previous one.
+    @Test func typingRightAfterPreparingStartsANewNote() async throws {
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let model = rig.capture(followsAppendWindow: false)
+        model.fieldChanged("the first note")
+        model.endCapture()
+        await settled(model)
+        let first = try #require(model.noteID)
+
+        model.prepareNewCapture()
+        model.fieldChanged("the second note")
+        model.endCapture()
+        await settled(model)
+        let second = try #require(model.noteID)
+        #expect(second != first)
+        #expect(try await texts(of: first, in: rig) == ["the first note"])
+        #expect(try await texts(of: second, in: rig) == ["the second note"])
+    }
+
     /// Record on Notes: the press follows the reset at once, and must not outrun it.
     @Test func aPressRightAfterPreparingRecordsIntoANewNote() async throws {
         let rig = await PreviewRig.make()
