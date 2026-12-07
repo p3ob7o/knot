@@ -15,5 +15,7 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.widgetkit-extension</string>
 	</dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Knot records what you say and keeps it as a note on this device.</string>
 </dict>
 </plist>
