@@ -43,7 +43,7 @@ struct KnotMacApp: App {
         .defaultLaunchBehavior(delegate.shell.isTestLaunch ? .presented : .suppressed)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Note") {
+                Button("New note") {
                     if !delegate.shell.panel.isKey, MainWindowOpener.window?.isKeyWindow == true {
                         delegate.shell.newNote()
                     } else {
@@ -55,13 +55,14 @@ struct KnotMacApp: App {
                 Button("Done") { delegate.shell.done() }
                     .keyboardShortcut(.return, modifiers: .command)
             }
+            OpenSettingsCommands(delegate: delegate)
             CommandGroup(before: .windowList) {
                 OpenMainWindowButton()
             }
         }
 
         Settings {
-            MacSettings(shell: delegate.shell)
+            MacSettings(shell: delegate.shell, onWindowChange: delegate.settingsWindowChanged)
         }
     }
 }
@@ -76,5 +77,55 @@ struct OpenMainWindowButton: View {
             openWindow(id: MainWindowOpener.sceneID)
         }
         .keyboardShortcut("0", modifiers: .command)
+    }
+}
+
+/// Commands are installed even when the main window is closed. Keep their scene action
+/// available to AppKit's status menu and the floating panel.
+private struct OpenSettingsCommands: Commands {
+    @Environment(\.openSettings) private var openSettings
+    let delegate: AppDelegate
+
+    var body: some Commands {
+        delegate.openSettings = openSettings
+        return CommandGroup(replacing: .appSettings) {
+            Button("Settings…", action: delegate.showSettings)
+                .keyboardShortcut(",", modifiers: .command)
+        }
+    }
+}
+
+struct SettingsWindowReader: NSViewRepresentable {
+    let onChange: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> WindowReader { WindowReader(onChange: onChange) }
+    func updateNSView(_ view: WindowReader, context: Context) {}
+
+    final class WindowReader: NSView {
+        private let onChange: (NSWindow?) -> Void
+
+        init(onChange: @escaping (NSWindow?) -> Void) {
+            self.onChange = onChange
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window, window.isVisible else { return }
+                onChange(window)
+            }
+            guard let window else { return }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: window)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowDidBecomeKey), name: NSWindow.didBecomeKeyNotification, object: window)
+        }
+
+        @objc private func windowWillClose(_ notification: Notification) { onChange(nil) }
+        @objc private func windowDidBecomeKey(_ notification: Notification) { onChange(window) }
     }
 }

@@ -1,5 +1,6 @@
 import KnotCore
 import KnotUI
+import Observation
 
 @MainActor
 final class RecentlyDeletedUndo: Announcer {
@@ -39,5 +40,26 @@ final class RecentlyDeletedUndo: Announcer {
             }
         }
         announcer.announce(announcement)
+    }
+}
+
+/// A row deleted outside the detail column needs somewhere to show its undo offer.
+@MainActor
+@Observable
+final class SidebarNoteDeletion {
+    private(set) var model: NoteViewModel?
+
+    func delete(_ id: NoteID, detail: NoteViewModel, makeModel: () -> NoteViewModel) async {
+        model?.dismissUndo()
+        let target: NoteViewModel
+        if detail.mode == .note(id) || detail.noteID == id {
+            model = nil
+            target = detail
+        } else {
+            target = makeModel()
+            model = target
+        }
+        target.deleteNote()
+        await target.settle()
     }
 }

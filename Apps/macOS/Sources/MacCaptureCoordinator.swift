@@ -38,11 +38,20 @@ final class MacCaptureCoordinator {
     private var holdReleasedWhileStarting = false
     private var recordingModel: NoteViewModel?
     private var activeID: CaptureID?
+    // The first-buffer cue can arrive before the engine publishes the capture ID.
+    private let firstBufferDisplayID = CaptureID(uuid: UUID())
     private var savingHotkey = false
     private(set) var shortcut: Hotkey?
     private(set) var shortcutProblem: String?
     private(set) var isLive = false
 
+    var panelRecordingPhase: KnotUI.RecordingPhase {
+        let phase = (recordingModel ?? panel.model).recording
+        if phase == .stopping || phase.isRecording { return phase }
+        return isLive ? .recording(activeID ?? firstBufferDisplayID) : phase
+    }
+
+    var shortcutDidChange: (() -> Void)?
     var mainModel: (() -> NoteViewModel?)?
     var mainDraft: (() -> NoteViewModel?)?
     var showRecordingIndicator: ((Bool) -> Void)?
@@ -69,6 +78,7 @@ final class MacCaptureCoordinator {
         do {
             hotkeys.use(try hotkeys.reserve(hotkey))
             shortcut = hotkey
+            shortcutDidChange?()
             onboardingDefaults?.set(true, forKey: Self.onboardingKey)
         } catch {
             shortcutProblem = Self.message(error)
@@ -101,6 +111,7 @@ final class MacCaptureCoordinator {
             }
             if candidate != shortcut { hotkeys.use(replacement) }
             shortcut = candidate
+            shortcutDidChange?()
             onboardingDefaults?.set(true, forKey: Self.onboardingKey)
             panel.needsHotkey = false
             return true

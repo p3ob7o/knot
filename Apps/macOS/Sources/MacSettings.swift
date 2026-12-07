@@ -9,68 +9,82 @@ import SwiftUI
 
 struct MacSettings: View {
     let shell: Shell
-    @State private var model: SettingsViewModel
+    let onWindowChange: (NSWindow?) -> Void
+    @State private var windowOpen = false
     @State private var destination: SettingsRow?
     @State private var permission = MacMicrophone.status
 
-    init(shell: Shell) {
-        self.shell = shell
+    private var model: SettingsViewModel { shell.settingsModel }
+
+    static func makeModel(for shell: Shell) -> SettingsViewModel {
         var environment = shell.environment
         if !shell.isTestLaunch {
             environment.settings = MacDeviceSettings(settings: environment.settings, gates: environment.gates)
         }
-        _model = State(
-            initialValue: SettingsViewModel(
-                environment: environment, context: shell.composition.context, platform: .mac))
+        return SettingsViewModel(environment: environment, context: shell.composition.context, platform: .mac)
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                if !model.isAvailable { Text("Settings can’t be read right now.") }
-                if model.saveProblem != nil { Text("That change couldn’t be saved.") }
-                ForEach(model.rows.filter { $0 != .commandLineAccess || commandLineAvailable }) { row in
-                    setting(row)
+        Form {
+            Section {
+                ForEach(model.rows.filter { !isDestination($0) && ($0 != .commandLineAccess || commandLineAvailable) })
+                {
+                    setting($0)
+                        .disabled(!model.isAvailable)
                 }
-            }
-            .formStyle(.grouped)
-            .disabled(!model.isAvailable)
-            .task { await model.observeSync() }
-            Divider()
-            Form {
-                if !model.isAvailable {
-                    // Diagnostics and recovery must remain reachable if Settings cannot read the store.
-                    Button("About") { destination = .about }
-                }
-                LabeledContent("Microphone") {
-                    switch permission {
-                    case .authorized: Text("Allowed")
-                    case .notDetermined:
-                        Button("Allow Microphone…") {
-                            Task { permission = await MacMicrophone.request() }
+                if permission != .authorized {
+                    LabeledContent("Microphone") {
+                        if permission == .notDetermined {
+                            Button("Allow microphone…") {
+                                Task { permission = await MacMicrophone.request() }
+                            }
+                        } else {
+                            Button("Open Settings", action: MacMicrophone.openPrivacySettings)
                         }
-                    case .denied, .restricted:
-                        Button("Open System Settings…", action: MacMicrophone.openPrivacySettings)
-                    @unknown default: Text("Unavailable")
                     }
                 }
                 if SMAppService.mainApp.status == .requiresApproval {
                     Button("Open Login Items…", action: SMAppService.openSystemSettingsLoginItems)
                 }
-                if shell.environment.gates.isOpen(.commandLine) {
-                    if model.settings.commandLineAccess {
-                        CommandLineInstructions()
+            } footer: {
+                VStack(alignment: .leading) {
+                    if !model.isAvailable {
+                        Text("Settings can’t be read right now.")
                     }
-                } else {
-                    Text("Command-line access is unavailable in this build.")
+                    if let note = model.cleanupNote { Text(note) }
+                    if commandLineAvailable {
+                        if model.settings.commandLineAccess { CommandLineInstructions() }
+                    } else {
+                        Text("Command-line access is unavailable in this build.")
+                    }
+                }
+                .foregroundStyle(.secondary)
+            }
+            Section {
+                ForEach(model.rows.filter(isDestination)) { row in
+                    setting(row)
+                        .disabled(!model.isAvailable && row != .about)
+                }
+            } footer: {
+                if model.saveProblem != nil {
+                    Label("That change couldn’t be saved.", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.secondary)
                 }
             }
-            .formStyle(.grouped)
-            .fixedSize(horizontal: false, vertical: true)
         }
+        .formStyle(.grouped)
         .frame(width: 540, height: 640)
         .task { await model.load() }
+        .task { await model.observeSync() }
+        .background {
+            SettingsWindowReader { window in
+                windowOpen = window != nil
+                onWindowChange(window)
+            }
+        }
+        .task(id: windowOpen && destination != .recentlyDeleted) {
+            if windowOpen, destination != .recentlyDeleted { await shell.recentlyDeleted.observeStore() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permission = MacMicrophone.status
             Task { await model.load() }
@@ -93,6 +107,10 @@ struct MacSettings: View {
 
     private var commandLineAvailable: Bool { shell.environment.gates.isOpen(.commandLine) }
 
+    private func isDestination(_ row: SettingsRow) -> Bool {
+        row == .exportAll || row == .recentlyDeleted || row == .about
+    }
+
     @ViewBuilder
     private func setting(_ row: SettingsRow) -> some View {
         switch row {
@@ -105,7 +123,6 @@ struct MacSettings: View {
             }
         case .cleanup:
             Toggle(row.title, isOn: binding(model.settings.cleanupEnabled, model.setCleanupEnabled))
-            if let note = model.cleanupNote { Text(note).font(.caption) }
         case .englishVariant:
             Picker(row.title, selection: binding(model.settings.englishVariant, model.setEnglishVariant)) {
                 ForEach(SettingsViewModel.englishVariants, id: \.self) { variant in
@@ -126,7 +143,29 @@ struct MacSettings: View {
         case .commandLineAccess:
             Toggle(row.title, isOn: binding(model.settings.commandLineAccess, model.setCommandLineAccess))
         case .exportAll, .recentlyDeleted, .about:
-            Button(row.title) { destination = row }
+            let count = row == .recentlyDeleted ? shell.recentlyDeleted.items.count : 0
+            Button {
+                destination = row
+            } label: {
+                HStack {
+                    Text(row.title)
+                    Spacer()
+                    if count > 0 {
+                        Text(count, format: .number)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    if row != .exportAll {
+                        Image(systemName: "chevron.right")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(row.title), isEnabled: count > 0)
+            .accessibilityValue(Text(count, format: .number), isEnabled: count > 0)
         }
     }
 
@@ -282,10 +321,10 @@ private struct HotkeyPicker: View {
             }
             if listening { Text("Press a shortcut now.").accessibilityAddTraits(.updatesFrequently) }
             HStack {
-                Button(listening ? "Cancel Recording" : "Record Shortcut") { listening.toggle() }
+                Button(listening ? "Cancel recording" : "Record shortcut") { listening.toggle() }
                     .disabled(saving)
                 if recording.shortcut != nil {
-                    Button("Clear Shortcut") { save(nil) }.disabled(saving)
+                    Button("Clear shortcut") { save(nil) }.disabled(saving)
                 }
                 Spacer()
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)

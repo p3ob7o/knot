@@ -60,6 +60,77 @@ import Testing
             #expect(otherNote.undoOffer == .deletedNote(otherReceipt.noteID))
         }
 
+        @Test
+        func sidebarDeletionOfOpenNoteUsesTheDetailModel() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let id = try await record("Synthetic open note", in: environment, context: context).noteID
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: id,
+                announcer: RecordingAnnouncer())
+            let deletion = SidebarNoteDeletion()
+
+            // The explicit detail selection is known even before its first read.
+            await deletion.delete(id, detail: detail) {
+                Issue.record("The selected note already has a model.")
+                return detail
+            }
+
+            #expect(deletion.model == nil)
+            #expect(detail.isClosed)
+            #expect(!detail.isDeletedElsewhere)
+            #expect(detail.undoOffer == .deletedNote(id))
+            detail.undo()
+            await detail.settle()
+            #expect(!detail.isClosed)
+            #expect(detail.record?.isShown == true)
+            #expect(detail.undoOffer == nil)
+        }
+
+        @Test(arguments: [false, true])
+        func sidebarDeletionOfAnotherNoteLeavesTheDetailOpen(restoreFromList: Bool) async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let openID = try await record("Synthetic open note", in: environment, context: context).noteID
+            let rowID = try await record("Synthetic sidebar note", in: environment, context: context).noteID
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: openID,
+                announcer: RecordingAnnouncer())
+            let deletion = SidebarNoteDeletion()
+            await detail.refresh()
+
+            await deletion.delete(rowID, detail: detail) {
+                NoteViewModel(
+                    environment: environment, context: context, surface: .macWindow, opening: rowID,
+                    announcer: RecordingAnnouncer())
+            }
+
+            let model = try #require(deletion.model)
+            #expect(model.undoOffer == .deletedNote(rowID))
+            #expect(try await environment.notes.note(rowID)?.note.deletedAt != nil)
+            if restoreFromList {
+                let recentlyDeleted = RecentlyDeletedUndo.makeModel(environment: environment) {
+                    [detail, deletion.model].compactMap { $0 }
+                }
+                await recentlyDeleted.refresh()
+                await recentlyDeleted.restore(.note(rowID))
+                #expect(recentlyDeleted.notice == .restored)
+            } else {
+                model.undo()
+                await model.settle()
+            }
+            #expect(model.undoOffer == nil)
+            #expect(try await environment.notes.note(rowID)?.isShown == true)
+            #expect(detail.noteID == openID)
+            #expect(!detail.isClosed)
+            #expect(!detail.isDeletedElsewhere)
+            #expect(detail.undoOffer == nil)
+        }
+
         private func record(_ text: String, in environment: AppEnvironment, context: UIContext) async throws
             -> CaptureReceipt
         {

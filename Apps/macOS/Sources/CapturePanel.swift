@@ -15,7 +15,7 @@ final class CapturePanelWindow: NSPanel {
 
     init() {
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 128),
+            contentRect: NSRect(x: 0, y: 0, width: Theme.designed.sizes.macPanelWidth, height: 128),
             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications, .ignoresCycle]
         isFloatingPanel = true
@@ -94,6 +94,7 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     var needsHotkey = false
     var externalProblem: SurfaceProblem?
     var stopOrStart: (() -> Void)?
+    var recordingPhase: (() -> KnotUI.RecordingPhase)?
     var openSettings: (() -> Void)?
     var isVisible: Bool { window.isVisible }
     var isKey: Bool { window.isKeyWindow }
@@ -314,30 +315,35 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
 
 private struct CapturePanelPage: View {
     @Environment(\.knotTheme) private var theme
+    @Environment(\.calendar) private var calendar
+    @Environment(\.locale) private var locale
     @FocusState private var fieldFocused: Bool
     let panel: CapturePanel
 
     private var model: NoteViewModel { panel.model }
-    private var phase: KnotUI.RecordingPhase { model.recording }
+    private var phase: KnotUI.RecordingPhase { panel.recordingPhase?() ?? model.recording }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: theme.spacing.space3) {
             if phase == .idle, panel.liveSince == nil, panel.finished == nil,
-                let date = model.record?.note.lastCaptureEndedAt
+                let note = model.record?.note
             {
-                Text("Adding to the note from \(date.formatted(date: .omitted, time: .shortened))")
-                    .font(.subheadline).foregroundStyle(theme.colors[.textSecondary])
+                Text("Adding to the note from \(appendCaptionTime(note.createdAt))")
+                    .font(theme.type[.appendCaption]).foregroundStyle(theme.colors[.textSecondary])
             }
             if let problem = panel.externalProblem ?? model.problem {
-                Banner(problem.message, symbol: "exclamationmark.triangle", role: .failed) {
-                    if problem == .couldNotStartRecording(KnotError.microphonePermissionRefused.code) {
+                let micRefused = problem == .couldNotStartRecording(KnotError.microphonePermissionRefused.code)
+                Banner(problem.message, symbol: micRefused ? "mic.slash" : "exclamationmark.triangle", role: .failed) {
+                    if micRefused {
                         Button("Open Settings", action: MacMicrophone.openPrivacySettings)
+                            .modifier(NoticeActionStyle())
                     }
                 }
             }
             if panel.needsHotkey, phase == .idle, panel.liveSince == nil, panel.finished == nil {
                 Banner("Tap your hotkey to type. Hold it to record.", symbol: "keyboard") {
-                    Button("Choose Hotkey…") { panel.openSettings?() }
+                    Button("Choose hotkey…") { panel.openSettings?() }
+                        .modifier(NoticeActionStyle())
                 }
             }
             page
@@ -347,34 +353,28 @@ private struct CapturePanelPage: View {
             if let ending = panel.finished?.recordingEnding, let message = notice(ending) {
                 Banner(message, symbol: "stop.fill")
             }
-            HStack {
+            HStack(spacing: theme.spacing.space3) {
                 Text(hints)
-                    .font(.subheadline).foregroundStyle(theme.colors[.textSecondary])
+                    .font(theme.type[.caption]).foregroundStyle(theme.colors[.textSecondary])
                 Spacer()
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
                     if let elapsed = elapsed {
-                        Text(ClockText.of(elapsed)).monospacedDigit().accessibilityHidden(true)
+                        Text(ClockText.of(elapsed))
+                            .font(theme.type[.recordingTime])
+                            .monospacedDigit()
+                            .accessibilityHidden(true)
                     }
                 }
-                if model.recordingOutcome == .saved { Text("Saved") }
-                if panel.liveSince != nil, !phase.isRecording {
-                    Button("Stop recording", systemImage: "stop.fill") { panel.stopOrStart?() }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.glassProminent)
-                        .tint(theme.colors[.recording])
-                        .frame(width: 28, height: 28)
-                } else {
-                    RecordButton(phase: phase, elapsed: elapsed, outcome: model.recordingOutcome) {
-                        panel.stopOrStart?()
-                    }
-                    .frame(width: 28, height: 28)
+                if model.recordingOutcome == .saved { Text("Saved").font(theme.type[.body]) }
+                RecordButton(phase: phase, elapsed: elapsed, outcome: model.recordingOutcome, compact: true) {
+                    panel.stopOrStart?()
                 }
             }
         }
-        .padding(20)
-        .frame(width: 640)
+        .padding(theme.spacing.space5)
+        .frame(width: theme.sizes.macPanelWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .glassEffect(in: RoundedRectangle(cornerRadius: 26))
+        .glassEffect(in: RoundedRectangle(cornerRadius: theme.radii.radiusXl))
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { panel.resize($0) }
         .onChange(of: panel.focusRequest, initial: true) { _, request in
             if request > 0 { fieldFocused = true }
@@ -409,11 +409,11 @@ private struct CapturePanelPage: View {
                 Text(segment.text).font(.title2).lineLimit(maxLines)
             } else if panel.finished?.outcome == .stored {
                 if case .voice(.ready) = panel.finalSegment?.state {
-                    Text("Kept, no text")
+                    SegmentStateLabel(.keptNoText)
                 } else if case .voice(.failed) = panel.finalSegment?.state {
-                    Text("Needs you")
+                    SegmentStateLabel(.needsYou)
                 } else {
-                    Text("Saved, text on its way")
+                    SegmentStateLabel(.savedTextOnItsWay)
                 }
             } else if model.recordingOutcome == .discarded {
                 Text("Too short. Nothing was kept.")
@@ -426,7 +426,19 @@ private struct CapturePanelPage: View {
         }
     }
 
-    private var maxLines: Int { max(1, Int((panel.maxHeight - 145) / 26)) }
+    private var maxLines: Int {
+        let lineHeight = NSFont.preferredFont(forTextStyle: .title2).boundingRectForFont.height
+        return max(1, Int((panel.maxHeight - 145) / lineHeight))
+    }
+
+    private func appendCaptionTime(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        formatter.setLocalizedDateFormatFromTemplate("Jm")
+        return formatter.string(from: date)
+    }
 
     private var elapsed: Duration? {
         if let start = panel.liveSince { return ContinuousClock.now - start }
@@ -434,10 +446,10 @@ private struct CapturePanelPage: View {
     }
 
     private var hints: String {
+        if phase == .stopping { return "Saving recording…" }
         if panel.liveSince != nil {
             return panel.held ? "Listening · Release the hotkey to stop" : "Listening"
         }
-        if phase == .stopping { return "Saving recording…" }
         return "⌘↩ Done, ⌘N New note, esc Close"
     }
 

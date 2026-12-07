@@ -145,6 +145,15 @@ enum AccessibilityAudit {
         element.inSystemKeyboard
     }
 
+    /// macOS 27 can show this system AutoFill popup over a focused text field.
+    static let systemAutoFillWindow = StructuralExclusion(
+        reason:
+            "The macOS AutoFill suggestion window (SafariPlatformSupportAutoCompleteWindow) has no app-supplied label.",
+        type: .sufficientElementDescription
+    ) { element in
+        element.kind == .window && element.identifier == "SafariPlatformSupportAutoCompleteWindow"
+    }
+
     /// The system draws a 20-point-square clear button inside its search field. The hit-region
     /// audit reports "Hit area is too small". SwiftUI's searchable modifier gives Knot the
     /// system's field, and Knot cannot enlarge its clear button. WP-41 revisits this exclusion.
@@ -157,7 +166,9 @@ enum AccessibilityAudit {
     }
 
     #if os(macOS)
-        static let structuralExclusions: [StructuralExclusion] = [windowContent, splitViewColumn, windowTitle]
+        static let structuralExclusions: [StructuralExclusion] = [
+            windowContent, splitViewColumn, windowTitle, systemAutoFillWindow,
+        ]
     #elseif os(iOS)
         static let structuralExclusions: [StructuralExclusion] = [systemKeyboard, systemSearchFieldClearButton]
 
@@ -671,6 +682,24 @@ final class AccessibilityAuditExclusionTests: XCTestCase {
             XCTAssertFalse(AccessibilityAudit.isExcluded(.hitRegion, on: button))
         }
     #endif
+
+    func testOnlyTheMacAutoFillWindowIsExcludedForMissingDescription() {
+        let popup = AccessibilityAudit.Element(
+            kind: .window, identifier: "SafariPlatformSupportAutoCompleteWindow", label: "", frame: .zero)
+        #if os(macOS)
+            XCTAssertTrue(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: popup))
+        #else
+            XCTAssertFalse(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: popup))
+        #endif
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: popup))
+        var appWindow = popup
+        appWindow.identifier = "app.window"
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: appWindow))
+        var control = popup
+        control.kind = .button
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.sufficientElementDescription, on: control))
+        XCTAssertFalse(AccessibilityAudit.systemAutoFillWindow.reason.isEmpty)
+    }
 
     func testAnElementOfTheAppWithNoDescriptionStillFailsWhileTheKeyboardIsUp() {
         // The same kind of element, with the same empty name, drawn by the app above the keyboard.

@@ -25,11 +25,13 @@ final class Shell {
     let capture: NoteViewModel
     let stream: StreamViewModel
     let search: SearchViewModel
+    @ObservationIgnored lazy var settingsModel = MacSettings.makeModel(for: self)
+    let sidebarDeletion = SidebarNoteDeletion()
     @ObservationIgnored private(set) lazy var recentlyDeleted = RecentlyDeletedUndo.makeModel(environment: environment)
     {
         [weak self] in
         guard let self else { return [] }
-        return [capture] + (openNote.map { [$0] } ?? [])
+        return [capture, openNote, sidebarDeletion.model].compactMap { $0 }
     }
     @ObservationIgnored private lazy var mainWindowLifecycle = MainWindowLifecycle(capture: capture) { [weak self] in
         self?.openNote = nil
@@ -85,6 +87,7 @@ final class Shell {
             panel: panel, environment: environment,
             onboardingDefaults: composition.live.flatMap { UserDefaults(suiteName: $0.configuration.settingsSuite) })
         self.recording = recording
+        panel.recordingPhase = { [weak recording] in recording?.panelRecordingPhase ?? .idle }
         recording.mainModel = { [weak self] in self?.detailModel }
         recording.mainDraft = { [weak self] in
             guard let self else { return nil }
@@ -120,6 +123,32 @@ final class Shell {
         mainWindowLifecycle.trackOpenNote(model)
         detail = .note(id)
         return true
+    }
+
+    func deleteNote(_ id: NoteID) {
+        Task { await deleteNoteFromSidebar(id) }
+    }
+
+    private func deleteNoteFromSidebar(_ id: NoteID) async {
+        guard !changingNote else { return }
+        changingNote = true
+        defer { changingNote = false }
+        let current = detailModel
+        await sidebarDeletion.delete(id, detail: current) {
+            NoteViewModel(
+                environment: environment, context: composition.context, surface: .macWindow, opening: id,
+                followsAppendWindow: false, announcer: VoiceOverAnnouncer())
+        }
+        if !search.query.isEmpty { search.setQuery(search.query) }
+    }
+
+    func undoSidebarDeletion() {
+        guard let model = sidebarDeletion.model else { return }
+        model.undo()
+        Task {
+            await model.settle()
+            if !search.query.isEmpty { search.setQuery(search.query) }
+        }
     }
 
     func start() {
@@ -281,6 +310,8 @@ extension SurfaceProblem {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let shell = Shell()
     private var menuBar: MacMenuBar?
+    var openSettings: OpenSettingsAction?
+    private weak var settingsWindow: NSWindow?
     #if DEBUG
         private var gateTermination: (any DispatchSourceSignal)?
     #endif
@@ -304,8 +335,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.shell.panel.newNote()
             },
             open: { [weak self] in self?.showMainWindow() },
-            settings: { [weak self] in self?.showSettings() })
+            settings: { [weak self] in self?.showSettings() },
+            hotkeyHint: { [weak shell] in
+                guard let shell, let shortcut = shell.recording.shortcut,
+                    shell.settingsModel.settings.hotkey == shortcut
+                else { return nil }
+                return shell.settingsModel.hotkeyText
+            })
         self.menuBar = menuBar
+        shell.recording.shortcutDidChange = { [weak shell] in
+            Task { await shell?.settingsModel.load() }
+        }
         shell.recording.showRecordingIndicator = { [weak menuBar] live in menuBar?.setRecording(live) }
         shell.surfaces.attach { [weak self] in self?.navigate($0) }
         shell.panel.openSettings = { [weak self] in self?.showSettings() }
@@ -332,14 +372,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func mainWindowClosed() {
         shell.mainWindowClosed()
-        NSApp.setActivationPolicy(.accessory)
+        if settingsWindow?.isVisible != true { NSApp.setActivationPolicy(.accessory) }
     }
 
     func showSettings() {
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate()
-        let appMenu = NSApp.mainMenu?.items.first?.submenu
-        if let appMenu, let index = appMenu.items.firstIndex(where: { $0.keyEquivalent == "," }) {
-            appMenu.performActionForItem(at: index)
+        openSettings?()
+    }
+
+    func settingsWindowChanged(_ window: NSWindow?) {
+        settingsWindow = window
+        if window == nil, MainWindowOpener.window == nil {
+            NSApp.setActivationPolicy(.accessory)
         }
     }
 
