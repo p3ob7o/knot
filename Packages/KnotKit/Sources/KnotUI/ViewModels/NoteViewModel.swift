@@ -206,6 +206,7 @@ public final class NoteViewModel {
     private var arrivalsCleared = false
     private var showGeneration: UInt64 = 0
     private var requestedNoteID: NoteID?
+    private var activeRecordingNoteID: NoteID?
     private(set) var metadataTask: Task<Void, Never>?
     private var metadataNote: NoteID?
     private var remoteMetadata: [AssetID: Asset] = [:]
@@ -252,7 +253,9 @@ public final class NoteViewModel {
                 await show(id)
             }
         case .capture:
-            if draft != nil || !fieldText.isEmpty || recording != .idle {
+            if recording != .idle {
+                if let id = activeRecordingNoteID ?? record?.note.id { await show(id) }
+            } else if draft != nil || !fieldText.isEmpty {
                 if let id = record?.note.id { await show(id) }
             } else if isNewNote {
                 clearNote()
@@ -730,6 +733,7 @@ public final class NoteViewModel {
         showRecordingOutcome(nil)
         recordingEndNotice = nil
         activeRecording = state.captureID
+        activeRecordingNoteID = state.noteID
         isHeldRecording = startedHere == .holdStart
         // A stopped microphone can leave an open capture that the record control must retry.
         recording = .recording(state.captureID)
@@ -755,6 +759,7 @@ public final class NoteViewModel {
     private func updateOpenRecording(_ state: CaptureState, announceStart: Bool) async {
         capturePath = state.path
         updateRecordingTiming(state, announceStart: announceStart)
+        if let id = state.noteID { activeRecordingNoteID = id }
         if mode == .capture, recording == .recording(state.captureID), let id = state.noteID,
             record?.note.id != id, requestedNoteID != id
         {
@@ -832,6 +837,7 @@ public final class NoteViewModel {
         recordingLive?.cancel()
         recordingLive = nil
         activeRecording = nil
+        activeRecordingNoteID = nil
         isHeldRecording = false
         recording = .idle
         capturePath = state.path
