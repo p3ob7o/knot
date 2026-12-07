@@ -705,7 +705,7 @@ public final class NoteViewModel {
         for await state in environment.engine.states() where state.kind == .voice {
             if state.outcome == .open {
                 if activeRecording == state.captureID {
-                    updateRecordingTiming(state, announceStart: announceStart)
+                    await updateOpenRecording(state, announceStart: announceStart)
                 } else if recording == .idle, !pressInFlight {
                     await adoptRecording(state, startedHere: nil, announceStart: announceStart)
                 }
@@ -752,6 +752,16 @@ public final class NoteViewModel {
         if mode == .capture, let id = state.noteID { await show(id) }
     }
 
+    private func updateOpenRecording(_ state: CaptureState, announceStart: Bool) async {
+        capturePath = state.path
+        updateRecordingTiming(state, announceStart: announceStart)
+        if mode == .capture, recording == .recording(state.captureID), let id = state.noteID,
+            record?.note.id != id, requestedNoteID != id
+        {
+            await show(id)
+        }
+    }
+
     private func updateRecordingTiming(_ state: CaptureState, announceStart: Bool) {
         guard let liveSince = state.liveSince else {
             if recordingLiveSince != nil {
@@ -792,7 +802,7 @@ public final class NoteViewModel {
                     acceptRecordingEnd(state, announce: shouldAnnounceEnd(of: state.captureID))
                     return
                 }
-                updateRecordingTiming(state, announceStart: true)
+                await updateOpenRecording(state, announceStart: true)
             }
         }
     }

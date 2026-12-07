@@ -455,6 +455,29 @@ private let endingExplanations: [(RecordingEndReason?, String?)] = [
         #expect(model.problem == .couldNotStartRecording(KnotError.portUnavailable.code))
     }
 
+    @Test func anObservedRecordingShowsItsNoteWhenPlacementArrivesOnALaterOpenState() async throws {
+        // The recorder can publish durable frames before the store answers with the note ID.
+        let rig = StoreRig()
+        let earlier = try await rig.typed("about the roof", at: rig.clock.now()).noteID
+        let id: CaptureID = rig.ids.make()
+        let liveSince = rig.clock.now()
+        let engine = RecordingStateEngine()
+        engine.publish([
+            voiceState(id, noteID: nil, liveSince: liveSince),
+            voiceState(id, noteID: earlier, path: .inbox(KnotError.storeBusy.code), liveSince: liveSince),
+        ])
+        rig.environment.engine = engine
+        let model = NoteViewModel(
+            environment: rig.environment, context: rig.context(), followsAppendWindow: false, announcer: rig.announcer)
+        model.prepareNewCapture()
+        await settled(model)
+
+        await model.observeRecordings()
+        #expect(model.recording == .recording(id))
+        #expect(model.noteID == earlier)
+        #expect(model.capturePath == .inbox(KnotError.storeBusy.code))
+    }
+
     @Test func textThatCannotBeSavedStaysInTheField() async throws {
         // No engine: the text cannot be saved anywhere, so it stays, and the surface says so.
         let rig = StoreRig()
@@ -483,10 +506,11 @@ private func waitForRecordingUpdate(_ condition: () -> Bool) async {
 }
 
 private func voiceState(
-    _ id: CaptureID, outcome: CaptureOutcome = .open, ending: RecordingEndReason? = nil, liveSince: Date? = nil
+    _ id: CaptureID, noteID: NoteID? = nil, outcome: CaptureOutcome = .open, path: CapturePath = .store,
+    ending: RecordingEndReason? = nil, liveSince: Date? = nil
 ) -> CaptureState {
     CaptureState(
-        captureID: id, kind: .voice, noteID: nil, outcome: outcome, path: .store, durableRevision: 1,
+        captureID: id, kind: .voice, noteID: noteID, outcome: outcome, path: path, durableRevision: 1,
         recordingEnding: ending, liveSince: liveSince)
 }
 
