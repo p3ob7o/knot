@@ -412,25 +412,18 @@ struct SegmentText: View {
     }
 
     private func formatted(_ markdown: SegmentMarkdown) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(markdown.lines.enumerated()), id: \.offset) { _, line in
-                Text(attributed(line))
-                    .font(theme.type[line.role])
-                    .accessibilityAddTraits(line.role == .body ? [] : .isHeader)
+        var content = AttributedString()
+        for (index, line) in markdown.lines.enumerated() {
+            if index > 0 { content += AttributedString("\n") }
+            for run in line.runs {
+                var part = AttributedString(run.text)
+                part.font = theme.type[run.emphasized && line.role == .body ? .emphasizedBody : line.role]
+                content += part
             }
         }
-        .foregroundStyle(theme.colors[isShowingOriginal || secondaryText ? .textSecondary : .textPrimary])
-        .accessibilityElement(children: .combine)
-    }
-
-    private func attributed(_ line: SegmentMarkdown.Line) -> AttributedString {
-        var content = AttributedString()
-        for run in line.runs {
-            var part = AttributedString(run.text)
-            part.font = theme.type[run.emphasized && line.role == .body ? .emphasizedBody : line.role]
-            content += part
-        }
-        return content.characters.isEmpty ? AttributedString(" ") : content
+        return Text(content)
+            .font(theme.type[.body])
+            .foregroundStyle(theme.colors[isShowingOriginal || secondaryText ? .textSecondary : .textPrimary])
     }
 
     private func commit() {
