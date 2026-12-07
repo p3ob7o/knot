@@ -160,17 +160,18 @@ enum AccessibilityAudit {
     }
 
     /// When macOS 27 floats the system AutoFill popup over a focused text field, its translucent
-    /// backdrop and shadow can overlap adjacent app text during the screenshot-based contrast audit.
+    /// backdrop and shadow can cover unnamed static text directly above or inside the popup during
+    /// the screenshot-based contrast audit.
     static let systemAutoFillOccludedContrast = StructuralExclusion(
         reason:
-            "Only the contrast audit is excluded for elements overlapped by the macOS AutoFill popup window "
-            + "(SafariPlatformSupportAutoCompleteWindow).",
+            "Only the contrast audit is excluded for unnamed static text fully spanned by the macOS AutoFill "
+            + "popup window (SafariPlatformSupportAutoCompleteWindow).",
         type: .contrast
     ) { element in
-        guard let autoFill = element.systemAutoFillFrame, !autoFill.isEmpty, !element.frame.isEmpty else {
-            return false
-        }
-        return autoFill.insetBy(dx: -8, dy: -8).intersects(element.frame)
+        guard element.kind == .staticText, element.identifier.isEmpty,
+            let autoFill = element.systemAutoFillFrame, !autoFill.isEmpty, !element.frame.isEmpty
+        else { return false }
+        return autoFill.insetBy(dx: -0.5, dy: -8).contains(element.frame)
     }
 
     /// The system draws a 20-point-square clear button inside its search field. The hit-region
@@ -741,6 +742,15 @@ final class AccessibilityAuditExclusionTests: XCTestCase {
         #if os(macOS)
             XCTAssertFalse(AccessibilityAudit.isExcluded(.action, on: occluded))
         #endif
+        var partiallyOverlapping = occluded
+        partiallyOverlapping.frame = CGRect(x: 120, y: 132, width: 240, height: 14)
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: partiallyOverlapping))
+        var control = occluded
+        control.kind = .button
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: control))
+        var named = occluded
+        named.identifier = "note.caption"
+        XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: named))
         var clear = occluded
         clear.frame = CGRect(x: 40, y: 132, width: 153, height: 14)
         XCTAssertFalse(AccessibilityAudit.isExcluded(.contrast, on: clear))

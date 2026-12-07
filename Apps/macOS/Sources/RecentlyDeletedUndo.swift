@@ -69,11 +69,23 @@ final class SidebarNoteDeletion {
 
     /// Clears the sidebar Undo offer if the note was restored or purged outside this model.
     func reconcile(using notes: any NoteStore) async {
-        guard case .deletedNote(let id) = model?.undoOffer else { return }
+        guard let current = model, case .deletedNote(let id) = current.undoOffer else { return }
         do {
             let read = try await notes.note(id)
+            guard model === current, case .deletedNote(id) = current.undoOffer else { return }
             if read?.note.deletedAt == nil { dismiss() }
         } catch {}
+    }
+
+    /// Watches store changes while a sidebar Undo offer is visible and dismisses it if restored.
+    func observeUndo(using notes: any NoteStore) async {
+        guard model?.undoOffer != nil else { return }
+        let signals = notes.changeSignals()
+        await reconcile(using: notes)
+        for await _ in signals {
+            guard !Task.isCancelled, model?.undoOffer != nil else { return }
+            await reconcile(using: notes)
+        }
     }
 }
 

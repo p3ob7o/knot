@@ -198,6 +198,10 @@ final class Shell {
         }
     }
 
+    func observeSidebarDeletionUndo() async {
+        await sidebarDeletion.observeUndo(using: environment.notes)
+    }
+
     func start() {
         guard launch == nil else { return }
         // Subscribe before launch can publish the stored success date and then start a fetch.

@@ -118,13 +118,7 @@ struct MainWindow: View {
             MacRecentlyDeleted(model: shell.recentlyDeleted)
         }
         .task(id: shell.sidebarDeletion.model?.undoOffer) {
-            guard shell.sidebarDeletion.model?.undoOffer != nil else { return }
-            let signals = shell.environment.notes.changeSignals()
-            await shell.sidebarDeletion.reconcile(using: shell.environment.notes)
-            for await _ in signals {
-                guard shell.sidebarDeletion.model?.undoOffer != nil else { return }
-                await shell.sidebarDeletion.reconcile(using: shell.environment.notes)
-            }
+            await shell.observeSidebarDeletionUndo()
         }
         .sheet(item: $sharedFile) { file in
             VStack(spacing: 16) {
