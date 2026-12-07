@@ -84,7 +84,7 @@ The design system draws Done at all times. Whether it is disabled while no typed
 
 The handoff has no picture of the iPad. Its rules are in `01-platforms.md`.
 
-- Regions: a `NavigationSplitView` with two columns. The stream is in the sidebar column, with search. The detail column is the capture surface: at launch it shows the note the append window is open on, or a new empty note, with the field focused. Done and New note are in the detail column's toolbar, and the record control is in its bottom bar.
+- Regions: a `NavigationSplitView` with two columns. The stream is in the sidebar column, with search. The detail column is the capture surface: at launch it opens on a new empty note with the field focused, and keeps a note it shows while open until New note. Done and New note are in the detail column's toolbar, and the record control is in its bottom bar.
 - Navigation: a row of the sidebar opens its note in the detail column. Where two columns do not fit, the iPad has the iPhone's structure.
 - States: as the iPhone's, in the detail column. Touching the Pencil to the page opens a blank ink canvas below the last segment, which grows as the person writes and ends only with Done. A Sketch control (`pencil.tip`) in the toolbar opens the same canvas for a finger. With a pointer, a segment under it takes a quiet fill and shows an `ellipsis` for its menu.
 - Not designed: ink in progress as a picture, the tool affordance, and every iPad cell of the matrix that needs a picture of its own.
@@ -95,7 +95,7 @@ The capture surface is the floating panel. The main window is the stream and the
 
 | Region of the panel | Holds |
 |---|---|
-| Caption | "Adding to the note from 9:38", in Subheadline and secondary ink, when the append window is open |
+| Caption | "Adding to the note from 9:38", in Subheadline and secondary ink, when the open panel is adding to the note it already shows |
 | Field | The text, in Title 2. It grows with the text, to half the screen's height |
 | Foot | Leading: the key hints, in Subheadline. Trailing: the record control, 28 points, with the timer beside it while a recording runs |
 
@@ -107,7 +107,7 @@ Navigation: a tap of the hotkey shows the panel with the field focused, and a se
 |---|---|---|
 | Empty | Empty, focused. Its placeholder is not designed | The key hints; the record control, idle |
 | Typing | The text | The key hints; the record control, idle |
-| Adding to an open note | The caption above; the text. The handoff shows the caption only, not the note's earlier segments | The key hints; the record control, idle |
+| Adding to an open note | The caption above; the text (while the panel stays open after finishing a capture, before ⌘N or closing) | The key hints; the record control, idle |
 | The key held, before the microphone is live | Not designed | The record control with `mic.fill` in ink on glass, by the same rule as the iPhone's. The line of hints is not designed |
 | Recording while the key is held | The words, secondary until final | "Release the hotkey to stop"; the timer; the record control filled red with `stop.fill`. No level is drawn |
 | Recording started by the control, Siri or Shortcuts | Not designed. The spec's rule stands: the panel shows with a stop control, and Esc also stops it | |

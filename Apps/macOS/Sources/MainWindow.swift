@@ -37,15 +37,18 @@ struct MainWindow: View {
                 if case .paused(let pause) = shell.syncIndicator.status {
                     syncQuestion(pause)
                 }
-                NoteView(model: shell.detailModel, player: shell.player, shareSegment: shareSegment)
-                    .background {
-                        if !searchPresented, !shell.searchRequested {
-                            MacCaptureFocusRequest(model: shell.detailModel)
-                        }
+                NoteView(
+                    model: shell.detailModel, player: shell.player, shareSegment: shareSegment,
+                    observesRecordings: false
+                )
+                .background {
+                    if !searchPresented, !shell.searchRequested {
+                        MacCaptureFocusRequest(model: shell.detailModel)
                     }
-                    .id(shell.detail)
-                    .frame(maxWidth: theme.sizes.readableWidth)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .id(shell.detail)
+                .frame(maxWidth: theme.sizes.readableWidth)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 #if DEBUG
                     if let action = shell.previewAction {
                         Text(action).accessibilityLabel(Text(verbatim: action)).accessibilityIdentifier("test.action")

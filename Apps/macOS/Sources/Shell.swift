@@ -31,6 +31,10 @@ final class Shell {
         guard let self else { return [] }
         return [capture] + (openNote.map { [$0] } ?? [])
     }
+    @ObservationIgnored private lazy var mainWindowLifecycle = MainWindowLifecycle(capture: capture) { [weak self] in
+        self?.openNote = nil
+        self?.detail = .capture
+    }
     let player: PlayerViewModel
     let panel: CapturePanel
     let recording: MacCaptureCoordinator
@@ -57,7 +61,6 @@ final class Shell {
     private(set) var detail: Detail = .capture
     /// The model of the note in the detail column, while one is open.
     private(set) var openNote: NoteViewModel?
-    private var mainWindowWasClosed = false
 
     init() {
         let surfaces = MacSurfaceRouter()
@@ -109,10 +112,12 @@ final class Shell {
         outgoing.endCapture()
         await outgoing.settle()
         guard captureFinished(outgoing) else { return false }
-        openNote = NoteViewModel(
+        let model = NoteViewModel(
             environment: composition.environment, context: composition.context, surface: .macWindow, opening: id,
             followsAppendWindow: false, announcer: VoiceOverAnnouncer(),
             fetchAttachmentMetadata: composition.attachmentMetadata)
+        openNote = model
+        mainWindowLifecycle.trackOpenNote(model)
         detail = .note(id)
         return true
     }
@@ -120,6 +125,7 @@ final class Shell {
     func start() {
         guard launch == nil else { return }
         // Subscribe before launch can publish the stored success date and then start a fetch.
+        mainWindowLifecycle.startObservingCapture()
         let syncStatuses = environment.sync.statusUpdates()
         observers = [
             Task { [weak self] in
@@ -181,24 +187,11 @@ final class Shell {
     /// and reopening the window after it ends resets the surface.
     func mainWindowClosed() {
         leave()
-        mainWindowWasClosed = true
-        resetMainCaptureIfIdle()
+        mainWindowLifecycle.windowClosed()
     }
 
     func mainWindowWillShow() {
-        guard mainWindowWasClosed else { return }
-        mainWindowWasClosed = false
-        resetMainCaptureIfIdle()
-    }
-
-    private func resetMainCaptureIfIdle() {
-        guard detailModel.mode == .capture, detailModel.recording == .idle else { return }
-        if openNote != nil, detailModel.fieldText.isEmpty {
-            openNote = nil
-            detail = .capture
-        }
-        capture.prepareNewCapture()
-        openNote?.prepareNewCapture()
+        mainWindowLifecycle.windowWillShow()
     }
 
     #if DEBUG
