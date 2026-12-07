@@ -15,6 +15,9 @@
         @Environment(\.openURL) private var openURL
         @Environment(\.calendar) private var calendar
         @Environment(\.locale) private var locale
+        #if os(iOS)
+            @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+        #endif
         @FocusState private var fieldFocused: Bool
         let model: NoteViewModel
         let player: PlayerViewModel
@@ -34,6 +37,29 @@
         private let initialFocus: InitialFocus?
         private let shareSegment: ((SegmentID) -> Void)?
         private let observesRecordings: Bool
+        private let openMicrophoneSettings: (() -> Void)?
+
+        private var usesReadableColumn: Bool {
+            #if os(iOS)
+                horizontalSizeClass == .regular
+            #else
+                true
+            #endif
+        }
+
+        private var bannerAnimation: Animation? {
+            theme.motion.animation(for: .banner, reduceMotion: reduceMotion)
+        }
+
+        private var microphoneSettingsAction: (() -> Void)? {
+            if let openMicrophoneSettings { return openMicrophoneSettings }
+            #if os(iOS)
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    return { openURL(url) }
+                }
+            #endif
+            return nil
+        }
 
         private var showsLiveControls: Bool { model.recording.isRecording || model.recording == .stopping }
         private var showsInsetControls: Bool {
@@ -52,13 +78,15 @@
         }
         public init(
             model: NoteViewModel, player: PlayerViewModel, initialFocus: InitialFocus? = nil,
-            shareSegment: ((SegmentID) -> Void)? = nil, observesRecordings: Bool = true
+            shareSegment: ((SegmentID) -> Void)? = nil, observesRecordings: Bool = true,
+            openMicrophoneSettings: (() -> Void)? = nil
         ) {
             self.model = model
             self.player = player
             self.initialFocus = initialFocus
             self.shareSegment = shareSegment
             self.observesRecordings = observesRecordings
+            self.openMicrophoneSettings = openMicrophoneSettings
         }
 
         public var body: some View {
@@ -72,13 +100,11 @@
                     banners
                     page
                 }
-                #if os(iOS)
-                    .padding(.horizontal)
-                    .padding(.top, theme.spacing.space8)
-                    .padding(.bottom, theme.spacing.space6)
-                #else
-                    .padding(theme.spacing.surfaceMargin)
-                #endif
+                .frame(maxWidth: usesReadableColumn ? theme.sizes.readableWidth : .infinity, alignment: .leading)
+                .padding(.horizontal, usesReadableColumn ? theme.spacing.space5 : theme.spacing.space4)
+                .padding(.top, theme.spacing.space8)
+                .padding(.bottom, theme.spacing.space6)
+                .frame(maxWidth: .infinity)
                 .animation(theme.motion.animation(for: .listChange, reduceMotion: reduceMotion), value: model.items)
             }
             #if os(iOS)
@@ -88,15 +114,17 @@
                         ToolbarItem(placement: .topBarTrailing) { done }
                     }
                     if !showsInsetControls, !editsExistingText {
-                        ToolbarItemGroup(placement: .bottomBar) { captureActions }
+                        if model.offersNewNote {
+                            ToolbarItem(placement: .bottomBar) { newNote }
+                        }
+                        ToolbarSpacer(.flexible, placement: .bottomBar)
+                        ToolbarItem(placement: .bottomBar) { recordingControls }
                     }
                 }
                 .toolbarVisibility(editsExistingText || showsInsetControls ? .hidden : .automatic, for: .bottomBar)
                 .safeAreaInset(edge: .bottom) {
                     VStack(spacing: theme.spacing.space2) {
-                        if let offer = model.undoOffer {
-                            UndoCapsule(offer, undo: model.undo)
-                        }
+                        undoCapsule
                         if showsInsetControls {
                             // The scroll view's bottom inset follows the keyboard's own safe area.
                             HStack { captureActions }
@@ -108,22 +136,33 @@
                 }
             #else
                 .safeAreaInset(edge: .bottom) {
-                    HStack {
-                        if model.surface == .macPanel {
-                            Text(
-                                model.isHeldRecording
-                                    ? "Release the hotkey to stop" : "⌘↩ Done, ⌘N New note, esc Close",
-                                bundle: .module
-                            )
-                            .font(theme.type[.rowPreview])
-                            .foregroundStyle(theme.colors[.textSecondary])
+                    VStack(spacing: 0) {
+                        undoCapsule
+                        HStack {
+                            if model.surface == .macPanel {
+                                Text(
+                                    model.isHeldRecording
+                                        ? "Release the hotkey to stop" : "⌘↩ Done, ⌘N New note, esc Close",
+                                    bundle: .module
+                                )
+                                .font(theme.type[.rowPreview])
+                                .foregroundStyle(theme.colors[.textSecondary])
+                            }
+                            newNote
+                            Spacer()
+                            recordingControls
                         }
-                        newNote
-                        Spacer()
-                        recordingControls
+                        .padding(theme.spacing.surfaceMargin)
                     }
-                    .padding(theme.spacing.surfaceMargin)
                 }
+            #endif
+            .animation(bannerAnimation, value: model.problem)
+            .animation(bannerAnimation, value: model.recordingOutcome)
+            .animation(bannerAnimation, value: model.recordingEndingMessage)
+            .animation(bannerAnimation, value: model.isDeletedElsewhere)
+            .animation(bannerAnimation, value: model.editConflicts)
+            #if os(iOS)
+                .sensoryFeedback(.impact(weight: .light), trigger: model.deletionFeedback)
             #endif
             .onAppear { fieldFocused = focusOnAppear == .capture }
             .onChange(of: model.recording) { _, phase in
@@ -143,6 +182,16 @@
             }
             .task { await model.followWindow(every: .seconds(5)) }
             .task { await player.observe() }
+        }
+
+        private var undoCapsule: some View {
+            Group {
+                if let offer = model.undoOffer {
+                    UndoCapsule(offer, undo: model.undo)
+                        .transition(.opacity)
+                }
+            }
+            .animation(bannerAnimation, value: model.undoOffer)
         }
 
         @ViewBuilder private var captureActions: some View {
@@ -210,7 +259,7 @@
                 .labelStyle(.iconOnly)
             }
             .buttonStyle(.glassProminent)
-            .tint(theme.colors[.textPrimary])
+            .tint(theme.colors[.accent])
             .accessibilityShowsLargeContentViewer {
                 Label {
                     Text("Done", bundle: .module)
@@ -224,12 +273,9 @@
 
         @ViewBuilder private var newNote: some View {
             #if os(iOS)
-                let showsNewNote = model.offersNewNote || showsLiveControls
                 let labelSize = showsInsetControls ? theme.sizes.insetGlassLabel : theme.sizes.hitTarget
-            #else
-                let showsNewNote = model.offersNewNote
             #endif
-            if showsNewNote {
+            if model.offersNewNote || showsLiveControls {
                 Button {
                     model.newNote()
                     fieldFocused = true
@@ -260,9 +306,7 @@
                     }
                 #endif
                 .keyboardShortcut("n", modifiers: .command)
-                #if os(iOS)
-                    .disabled(showsLiveControls)
-                #endif
+                .disabled(showsLiveControls)
             }
         }
 
@@ -291,7 +335,7 @@
                 }
                 RecordButton(
                     phase: model.recording, elapsed: elapsed, outcome: model.recordingOutcome,
-                    toolbar: model.surface == .app && !showsInsetControls
+                    toolbar: model.surface == .app && !showsInsetControls, compact: model.surface == .macPanel
                 ) {
                     if model.recording == .idle { restoreFieldFocus = fieldFocused }
                     model.toggleRecording()
@@ -319,32 +363,30 @@
             }
             if let message = model.recordingEndingMessage {
                 let failed = model.recordingEndNotice?.saved == false
+                let symbol =
+                    failed
+                    ? "exclamationmark.triangle.fill"
+                    : (model.recordingEnding == .limitReached ? "stop.fill" : "mic")
                 Banner(
-                    message, symbol: failed ? "exclamationmark.triangle" : "mic",
+                    message, symbol: symbol,
                     role: failed ? .failed : .textPrimary, dismiss: model.dismissRecordingOutcome)
             } else if model.recordingOutcome == .saveFailed {
                 Banner(
                     Announcement.recordingSaveFailed.text,
-                    symbol: "exclamationmark.triangle", role: .failed, dismiss: model.dismissRecordingOutcome)
+                    symbol: "exclamationmark.triangle.fill", role: .failed, dismiss: model.dismissRecordingOutcome)
             }
             if let problem = model.problem {
                 let permission = problem == .couldNotStartRecording(KnotError.microphonePermissionRefused.code)
                 Banner(
-                    problem.message, symbol: permission ? "mic.slash" : "exclamationmark.triangle",
+                    problem.message, symbol: permission ? "mic.slash" : "exclamationmark.triangle.fill",
                     role: .failed, dismiss: model.dismissProblem
                 ) {
-                    #if os(iOS)
-                        if permission,
-                            let settings = URL(string: UIApplication.openSettingsURLString)
-                        {
-                            Button {
-                                openURL(settings)
-                            } label: {
-                                Text("Open Settings", bundle: .module)
-                            }
-                            .modifier(NoticeActionStyle())
+                    if permission, let action = microphoneSettingsAction {
+                        Button(action: action) {
+                            Text("Open Settings", bundle: .module)
                         }
-                    #endif
+                        .modifier(NoticeActionStyle())
+                    }
 
                 }
             }
@@ -367,19 +409,6 @@
                     .modifier(NoticeActionStyle())
                 }
             }
-            #if !os(iOS)
-                if let offer = model.undoOffer {
-                    Banner(offer.label, symbol: "arrow.uturn.backward") {
-                        Button {
-                            model.undo()
-                        } label: {
-                            Text("Undo", bundle: .module)
-                        }
-                        .modifier(NoticeActionStyle())
-                        .keyboardShortcut("z", modifiers: .command)
-                    }
-                }
-            #endif
         }
 
         private func conflictMessage(_ conflict: EditConflict) -> String {

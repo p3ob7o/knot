@@ -190,6 +190,24 @@ import Testing
                 "Your notes were saved by a newer Knot."))
     }
 
+    @Test func aRowSharesTheWholeNoteAndDeletesWithUndo() async throws {
+        let rig = StoreRig()
+        let note = try await rig.typed("First thought", at: rig.clock.now(), placement: .newNote).noteID
+        _ = try await rig.typed(
+            "Second thought", at: rig.clock.now().addingTimeInterval(30), placement: .named(note))
+        let stream = StreamViewModel(environment: rig.environment, context: rig.context())
+        #expect(try await stream.shareableText(of: note) == "First thought\n\nSecond thought\n")
+        let deletion = await stream.deleteNote(note)
+        #expect(deletion.undoOffer == .deletedNote(note))
+        await stream.load()
+        #expect(stream.rows.isEmpty)
+
+        deletion.undo()
+        await deletion.settle()
+        await stream.load()
+        #expect(stream.rows.map(\.id) == [note])
+    }
+
     @Test func pagesFollowOneAnother() async throws {
         let rig = StoreRig()
         for index in 0..<5 {

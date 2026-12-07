@@ -28,6 +28,28 @@ import Testing
         #expect(mac.hotkeyText == "Not chosen")
     }
 
+    @Test func hotkeyUsesReadableVirtualKeyLabels() async throws {
+        let cases: [(UInt16, Hotkey.Modifiers, Bool, String)] = [
+            (0x31, .option, false, "⌥Space"),
+            (0x61, [], true, "F6"),
+            (0x28, [.command, .shift], false, "⌘⇧K"),
+            (0x24, .control, false, "⌃Return"),
+            (0x7B, .command, false, "⌘←"),
+            (0x1D, .option, false, "⌥0"),
+            (0x2C, .command, false, "⌘/"),
+            (0xFF, .command, false, "⌘Key 255"),
+        ]
+        for (code, modifiers, isFunctionKey, label) in cases {
+            var settings = Settings.defaults
+            settings.hotkey = try Hotkey(
+                keyCode: code, modifiers: modifiers, isFunctionKey: isFunctionKey, takenByAnotherApp: false)
+            let rig = StoreRig(settings: settings)
+            let model = SettingsViewModel(environment: rig.environment, context: rig.context(), platform: .mac)
+            await model.load()
+            #expect(model.hotkeyText == label)
+        }
+    }
+
     @Test func aChangeIsSavedWhole() async throws {
         let rig = StoreRig()
         let model = SettingsViewModel(environment: rig.environment, context: rig.context(), platform: .iPhone)

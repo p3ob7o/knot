@@ -31,7 +31,10 @@ public struct StreamRowView: View {
         let time = compactStreamTime(row.time, now: .now, calendar: calendar, locale: locale)
         VStack(alignment: .leading, spacing: theme.spacing.tight) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing.regular) {
-                if parts.contains(.arrivedMarker) { ArrivedMarker() }
+                if parts.contains(.arrivedMarker) {
+                    ArrivedMarker()
+                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + $0.height / 2 }
+                }
                 // The title is never clipped, at any text size: the row grows to hold it.
                 Text(row.title)
                     .font(theme.type[.rowTitle])
@@ -53,12 +56,12 @@ public struct StreamRowView: View {
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: theme.spacing.space1) {
-                    Text(time)
+                    Text(time).monospacedDigit()
                     markers(parts, size: size)
                 }
                 .fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading, spacing: theme.spacing.space1) {
-                    Text(time)
+                    Text(time).monospacedDigit()
                     markers(parts, size: size)
                 }
             }

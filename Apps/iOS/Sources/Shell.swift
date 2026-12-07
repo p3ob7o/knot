@@ -48,6 +48,7 @@ final class Shell {
     private(set) var presentsCaptureAtLaunch = true
     private(set) var captureInitialFocus: NoteView.InitialFocus = .capture
     private(set) var deletedNote: NoteViewModel?
+    private(set) var noteDeletionFeedback = 0
     private let sync: StreamSyncObservation
     private var preparedLaunch = false
 
@@ -148,6 +149,7 @@ final class Shell {
 
     /// Opens the capture sheet on a blank page, or on the recording that runs.
     func showCapture() {
+        deletedNote?.dismissUndo()
         if sheet != .capture {
             captureInitialFocus = capture.recording == .idle ? .capture : .none
             capture.prepareNewCapture()
@@ -159,6 +161,7 @@ final class Shell {
     /// The record control on Notes: one tap starts a recording in a new note, on the capture
     /// sheet, or stops the one that runs.
     func toggleRecordingFromNotes() {
+        deletedNote?.dismissUndo()
         if capture.recording == .idle {
             captureInitialFocus = .none
             if sheet != .capture { capture.prepareNewCapture() }
@@ -273,7 +276,26 @@ final class Shell {
         path = [.recentlyDeleted]
     }
 
+    func copyNote(_ id: NoteID) {
+        Task {
+            guard let text = try? await stream.shareableText(of: id) else { return }
+            UIPasteboard.general.string = text
+        }
+    }
+
+    func deleteNote(_ id: NoteID) {
+        Task {
+            let model = await stream.deleteNote(id)
+            if model.isClosed {
+                noteDeleted(model)
+            } else if model.problem != nil {
+                deletedNote = model
+            }
+        }
+    }
+
     func noteDeleted(_ model: NoteViewModel) {
+        noteDeletionFeedback &+= 1
         deletedNote = model
         path = []
         if !search.query.isEmpty { search.setQuery(search.query) }
@@ -309,6 +331,7 @@ final class Shell {
 /// Notes is the window's root. The capture surface starts above it, already focused.
 struct ShellView: View {
     @Bindable var shell: Shell
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var sceneDelegate: IOSSceneDelegate
     @Environment(\.knotTheme) private var theme
 
@@ -316,8 +339,10 @@ struct ShellView: View {
         NavigationStack(path: $shell.path) {
             StreamView(
                 stream: shell.stream, search: shell.search, showsInlineSearch: false,
-                isRestoring: shell.isRestoringStream, openSetupRow: { shell.setupRow = $0 }
+                isRestoring: shell.isRestoringStream, openSetupRow: { shell.setupRow = $0 },
+                copyNote: shell.copyNote, deleteNote: shell.deleteNote
             ) { id in
+                shell.deletedNote?.dismissUndo()
                 shell.path.append(.note(id))
             }
             .navigationTitle("Notes")
@@ -327,6 +352,7 @@ struct ShellView: View {
                 VStack(spacing: theme.spacing.regular) {
                     if shell.sheet == nil, shell.capture.recording.isRecording {
                         RecordingNotice(model: shell.capture, show: shell.showCapture)
+                            .padding(.horizontal)
                     }
                     if let question = shell.syncQuestion {
                         SyncPresentation(question: question) { shell.answer(question, $0) }
@@ -338,10 +364,15 @@ struct ShellView: View {
                     if let offer = deleted.undoOffer {
                         UndoCapsule(offer, undo: shell.undoNoteDeletion)
                     } else if let problem = deleted.problem {
-                        Banner(problem.message, symbol: "exclamationmark.triangle", role: .failed)
+                        Banner(problem.message, symbol: "exclamationmark.triangle.fill", role: .failed)
+                            .padding(.horizontal)
                     }
                 }
             }
+            .animation(
+                theme.motion.animation(for: .banner, reduceMotion: reduceMotion),
+                value: shell.deletedNote?.undoOffer
+            )
             .searchable(
                 text: Binding(get: { shell.search.query }, set: shell.search.setQuery),
                 isPresented: $shell.isSearching
@@ -388,7 +419,7 @@ struct ShellView: View {
             case .settings:
                 SettingsScreen(
                     model: shell.settingsModel(), app: shell.app, close: { shell.sheet = nil },
-                    recentlyDeleted: shell.showRecentlyDeleted
+                    recentlyDeleted: shell.showRecentlyDeleted, recentlyDeletedModel: shell.recentlyDeleted
                 )
             }
         }
@@ -409,6 +440,8 @@ struct ShellView: View {
             shell.reconcileDeletedNote(previousItems: previousItems)
         }
         .task { await shell.capture.observeRecordings(announceStart: false) }
+        .task { await shell.recentlyDeleted.observeStore() }
+        .sensoryFeedback(.impact(weight: .light), trigger: shell.noteDeletionFeedback)
         .sensoryFeedback(trigger: Shell.cues.pulse) { _, pulse in Shell.cues.feedback(for: pulse) }
     }
 }
@@ -437,19 +470,19 @@ private struct RecordingNotice: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { _ in
             let message = message(elapsed: model.recordingElapsed)
-            Button(action: show) {
-                Banner(message, symbol: "mic.fill", role: .recording) {
+            Banner(message, symbol: "mic.fill", role: .recording) {
+                Button(action: show) {
                     Text("Show")
-                        .font(theme.type[.banner])
-                        .foregroundStyle(theme.colors[.textPrimary])
+                        .frame(minWidth: theme.sizes.hitTarget, minHeight: theme.sizes.hitTarget)
+                        .contentShape(.rect)
                 }
-                .monospacedDigit()
-                .frame(minHeight: theme.sizes.hitTarget)
-                .contentShape(.rect)
+                .modifier(NoticeActionStyle())
+                .accessibilityLabel(Text("\(message), Show"))
+                .accessibilityIdentifier("shell.recordingNotice")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text("\(message), Show"))
-            .accessibilityIdentifier("shell.recordingNotice")
+            .monospacedDigit()
+            .contentShape(.rect)
+            .onTapGesture(perform: show)
         }
     }
 
@@ -511,13 +544,17 @@ struct SettingsScreen: View {
     let app: AppComposition
     let close: () -> Void
     let recentlyDeleted: () -> Void
+    let recentlyDeletedModel: RecentlyDeletedViewModel
     @State private var detail: SettingsRow?
     @State private var setupRow: SetupRow?
 
     var body: some View {
         NavigationStack {
             let setup: (() -> Void)? = model.platform == .iPhone ? { setupRow = .actionButton } : nil
-            SettingsForm(model, actionButtonSetup: setup) { row in
+            SettingsForm(
+                model, actionButtonSetup: setup,
+                recentlyDeletedCount: recentlyDeletedModel.isLoaded ? recentlyDeletedModel.items.count : 0
+            ) { row in
                 if row == .recentlyDeleted { recentlyDeleted() } else { detail = row }
             }
             .navigationTitle("Settings")

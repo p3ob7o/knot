@@ -29,20 +29,24 @@ struct OpenNoteScreen: View {
             .toolbar {
                 if let record = model.record, !model.isClosed {
                     PhoneNoteToolbar {
-                        Button("Copy note", systemImage: "document.on.document") {
+                        Button("Copy note", systemImage: "doc.on.doc") {
                             UIPasteboard.general.string = NoteMarkdown.plainText(record)
                         }
                         Menu("Share note…", systemImage: "square.and.arrow.up") {
-                            ShareLink(item: NoteMarkdown.plainText(record)) { Text("Plain text") }
+                            ShareLink(item: NoteMarkdown.plainText(record)) {
+                                Label("Plain text", systemImage: "doc.plaintext")
+                            }
                             ShareLink(
                                 item: SharedMarkdown(ShareItems.markdown(of: record, timeZone: timeZone)),
                                 preview: SharePreview("Markdown")
                             ) {
-                                Text("Markdown")
+                                Label("Markdown", systemImage: "doc.richtext")
                             }
                         }
-                        Button("Delete note", systemImage: "trash", role: .destructive, action: delete)
-                            .disabled(model.recording != .idle || model.isEnding)
+                        Section {
+                            Button("Delete note", systemImage: "trash", role: .destructive, action: delete)
+                                .disabled(model.recording != .idle || model.isEnding)
+                        }
                     }
                 }
             }

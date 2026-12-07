@@ -52,6 +52,9 @@ public struct SegmentView: View {
     @Environment(\.displayScale) private var displayScale
     @State private var drawing: CGImage?
     @State private var drawingUnreadable = false
+    @State private var isHovered = false
+    @FocusState private var menuFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     #if os(iOS)
         @State private var sharingText = false
     #endif
@@ -85,7 +88,6 @@ public struct SegmentView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.space2) {
-            if showsActionMenu { actionMenu }
             switch item.kind {
             case .voice:
                 VoiceSegmentBody(item: item, playback: playback, handlers: handlers, playbackAllowed: playbackAllowed)
@@ -116,8 +118,21 @@ public struct SegmentView: View {
             }
             stateLine
         }
+        .padding(.trailing, showsActionMenu ? menuSize : 0)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if showsActionMenu, isHovered {
+                RoundedRectangle(cornerRadius: theme.radii.radiusLg)
+                    .fill(theme.colors[.fillQuaternary])
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if showsActionMenu { actionMenu }
+        }
         .contentShape(.rect)
+        #if os(iOS) || os(macOS)
+            .onHover { isHovered = $0 }
+        #endif
         .task(id: DrawingRequest(attachment: item.attachment, scale: displayScale)) {
             guard item.kind == .ink else { return }
             drawing = nil
@@ -142,7 +157,7 @@ public struct SegmentView: View {
                     }
                 }
             #else
-                actionButtons
+                ForEach(availableActions) { action in actionButton(action) }
             #endif
         }
         #if os(iOS)
@@ -155,23 +170,28 @@ public struct SegmentView: View {
 
     private var stateLine: some View {
         VStack(alignment: .leading, spacing: theme.spacing.space1) {
-            if item.hasArrived { ArrivedMarker() }
+            if item.hasArrived {
+                HStack(spacing: theme.spacing.space2) {
+                    ArrivedMarker().accessibilityHidden(true)
+                    Text("Arrived", bundle: .module)
+                }
+                .font(theme.type[.stateLine])
+                .foregroundStyle(theme.colors[.textSecondary])
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text("Arrived", bundle: .module))
+            }
             if let attachmentNotice, item.state != .needsYou {
                 attachmentStatus(attachmentNotice.title, symbol: attachmentNotice.symbol)
             } else if drawingUnreadable {
                 SegmentStateLabel(.keptNoText)
             } else if item.state != .ready {
-                #if os(iOS)
-                    NoticeLayout(horizontalGap: theme.spacing.space2, verticalGap: theme.spacing.space1) {
-                        SegmentStateLabel(item.state, label: item.stateLabel)
-                        if availableActions.contains(.retry) {
-                            Button(actionLabel(.retry)) { perform(.retry) }
-                                .modifier(NoticeActionStyle())
-                        }
-                    }
-                #else
+                NoticeLayout(horizontalGap: theme.spacing.space2, verticalGap: theme.spacing.space1) {
                     SegmentStateLabel(item.state, label: item.stateLabel)
-                #endif
+                    if availableActions.contains(.retry) {
+                        Button(actionLabel(.retry)) { perform(.retry) }
+                            .modifier(NoticeActionStyle())
+                    }
+                }
             }
             if let mark = item.originMark { OriginMarkView(mark) }
             if let explanation = item.recordingEndingExplanation {
@@ -225,32 +245,41 @@ public struct SegmentView: View {
         #endif
     }
 
+    private var menuSize: CGFloat {
+        #if os(macOS)
+            theme.sizes.hitTargetMac
+        #else
+            theme.sizes.hitTarget
+        #endif
+    }
+
     @ViewBuilder private var actionMenu: some View {
         #if !os(watchOS)
-            HStack {
-                Spacer()
-                Menu {
-                    actionButtons
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        #if os(iOS)
-                            .frame(minWidth: theme.sizes.hitTarget, minHeight: theme.sizes.hitTarget)
-                            .contentShape(.rect)
-                        #endif
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .fixedSize()
-                .accessibilityLabel(Text("Segment actions", bundle: .module))
+            Menu {
+                actionButtons
+            } label: {
+                Image(systemName: "ellipsis")
+                    .foregroundStyle(theme.colors[.textSecondary])
+                    .opacity(isHovered || menuFocused || voiceOverEnabled ? 1 : 0)
+                    .frame(width: menuSize, height: menuSize)
+                    .contentShape(.rect)
             }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(.plain)
+            .fixedSize()
+            .focused($menuFocused)
+            .accessibilityLabel(Text("Segment actions", bundle: .module))
         #endif
     }
 
     @ViewBuilder private var actionButtons: some View {
-        ForEach(availableActions) { action in
+        ForEach(availableActions.filter { $0 != .delete }) { action in
             #if !os(watchOS)
                 if action == .shareText {
-                    ShareLink(item: text) { Text(actionLabel(action)) }
+                    ShareLink(item: text) {
+                        Label(actionLabel(action), systemImage: actionSymbol(action))
+                    }
                 } else {
                     actionButton(action)
                 }
@@ -258,13 +287,16 @@ public struct SegmentView: View {
                 actionButton(action)
             #endif
         }
+        if availableActions.contains(.delete) {
+            Section { actionButton(.delete) }
+        }
     }
 
     private func actionButton(_ action: SegmentAction) -> some View {
         Button(role: action == .delete ? .destructive : nil) {
             perform(action)
         } label: {
-            Text(actionLabel(action))
+            Label(actionLabel(action), systemImage: actionSymbol(action))
         }
     }
 
@@ -272,7 +304,23 @@ public struct SegmentView: View {
 
     private func actionLabel(_ action: SegmentAction) -> String {
         if action == .showOriginal, isShowingOriginal { return localized("Show cleaned text") }
+        if action == .play, case .playing = playback { return localized("Pause") }
         return action.label
+    }
+
+    private func actionSymbol(_ action: SegmentAction) -> String {
+        switch action {
+        case .copy: "doc.on.doc"
+        case .shareText, .shareFile: "square.and.arrow.up"
+        case .play:
+            if case .playing = playback { "pause.fill" } else { "play.fill" }
+        case .showOriginal: "text.alignleft"
+        case .retry: "arrow.clockwise"
+        case .moveWorkHere: "arrow.down.circle"
+        case .removeRecording: "waveform.slash"
+        case .moveToOwnNote: "square.and.arrow.up.on.square"
+        case .delete: "trash"
+        }
     }
 
     private func perform(_ action: SegmentAction) {
@@ -298,6 +346,7 @@ struct SegmentText: View {
     @Environment(\.knotTheme) private var theme
     @FocusState private var isEditing: Bool
     @State private var draft = ""
+    @State private var opensEditor = false
     let item: SegmentItem
     let text: String
     let isShowingOriginal: Bool
@@ -309,36 +358,79 @@ struct SegmentText: View {
     var editingChanged: (Bool) -> Void = { _ in }
 
     var body: some View {
-        if item.isEditable, !isShowingOriginal {
-            TextField(text: $draft, axis: .vertical) {
-                Text("Text", bundle: .module)
+        let markdown = SegmentMarkdown(text)
+        Group {
+            if item.isEditable, !isShowingOriginal {
+                if markdown.isStyled, !opensEditor, !isEditing {
+                    Button {
+                        opensEditor = true
+                    } label: {
+                        formatted(markdown)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    TextField(text: $draft, axis: .vertical) {
+                        Text("Text", bundle: .module)
+                    }
+                    .textFieldStyle(.plain)
+                    .font(theme.type[.body])
+                    .foregroundStyle(theme.colors[secondaryText ? .textSecondary : .textPrimary])
+                    .focused($isEditing)
+                    .onAppear {
+                        if opensEditor { isEditing = true }
+                    }
+                    .onSubmit(commit)
+                    .accessibilityLabel(Text(item.kind.label))
+                }
+            } else if !CaptureText.isEmpty(text) {
+                formatted(markdown)
+                    #if !os(watchOS)
+                        .textSelection(.enabled)
+                    #endif
             }
-            .textFieldStyle(.plain)
-            .font(theme.type[.body])
-            .foregroundStyle(theme.colors[secondaryText ? .textSecondary : .textPrimary])
-            .focused($isEditing)
-            .onAppear {
-                draft = text
-                isEditing = initiallyEditing
-            }
-            .onChange(of: text) { _, new in if !isEditing { draft = new } }
-            .onChange(of: isEditing) { _, editing in
-                editingChanged(editing)
-                if editing { beginEdit() } else { commit() }
-            }
-            .onDisappear {
-                if isEditing { editingChanged(false) }
-            }
-            .onSubmit(commit)
-            .accessibilityLabel(Text(item.kind.label))
-        } else if !CaptureText.isEmpty(text) {
-            Text(text)
-                .font(theme.type[.body])
-                .foregroundStyle(isShowingOriginal ? theme.colors[.textSecondary] : theme.colors[.textPrimary])
-                #if !os(watchOS)
-                    .textSelection(.enabled)
-                #endif
         }
+        .onAppear {
+            draft = text
+            opensEditor = initiallyEditing
+            isEditing = initiallyEditing
+        }
+        .onChange(of: text) { _, new in if !isEditing { draft = new } }
+        .onChange(of: isEditing) { _, editing in
+            editingChanged(editing)
+            if editing {
+                beginEdit()
+            } else {
+                commit()
+                opensEditor = false
+            }
+        }
+        .onDisappear {
+            if isEditing { editingChanged(false) }
+        }
+    }
+
+    private func formatted(_ markdown: SegmentMarkdown) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(markdown.lines.enumerated()), id: \.offset) { _, line in
+                Text(attributed(line))
+                    .font(theme.type[line.role])
+                    .accessibilityAddTraits(line.role == .body ? [] : .isHeader)
+            }
+        }
+        .foregroundStyle(theme.colors[isShowingOriginal || secondaryText ? .textSecondary : .textPrimary])
+        .accessibilityElement(children: .combine)
+    }
+
+    private func attributed(_ line: SegmentMarkdown.Line) -> AttributedString {
+        var content = AttributedString()
+        for run in line.runs {
+            var part = AttributedString(run.text)
+            part.font = theme.type[run.emphasized && line.role == .body ? .emphasizedBody : line.role]
+            content += part
+        }
+        return content.characters.isEmpty ? AttributedString(" ") : content
     }
 
     private func commit() {
@@ -364,12 +456,10 @@ struct VoiceSegmentBody: View {
                     state: playback, length: item.duration, peaks: peaks,
                     onToggle: handlers.togglePlay, onSeek: handlers.seek
                 )
-                #if os(iOS)
-                    .task(id: item.attachment) {
-                        let read = await handlers.recordingPeaks()
-                        if !Task.isCancelled { peaks = read }
-                    }
-                #endif
+                .task(id: item.attachment) {
+                    let read = await handlers.recordingPeaks()
+                    if !Task.isCancelled { peaks = read }
+                }
             }
         case .onAnotherDevice, .missing, .none:
             EmptyView()

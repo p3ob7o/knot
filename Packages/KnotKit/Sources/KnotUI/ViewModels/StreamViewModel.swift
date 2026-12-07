@@ -2,6 +2,10 @@ import Foundation
 import KnotCore
 import Observation
 
+#if os(iOS) || os(macOS)
+    import KnotExport
+#endif
+
 /// The stream says once that captures arrived, with a way to go to them
 /// (docs/product-spec.md §7).
 public struct ArrivalNotice: Hashable, Sendable {
@@ -49,6 +53,8 @@ public final class StreamViewModel {
     private var setupRows: [SetupRow]
     private let onDismissSetupRow: @Sendable (SetupRow) -> Void
     private var next: StreamPosition?
+    private var loadingMore = false
+    private var pageGeneration = 0
     private var pages = 1
     /// The notes whose arrivals the stream has already told the person about.
     private var announced: Set<NoteID> = []
@@ -71,6 +77,7 @@ public final class StreamViewModel {
 
     /// Reads the stream again from its start, as many pages as were read before.
     public func load() async {
+        pageGeneration &+= 1
         speech = await environment.transcriber.readiness()
         let settings = (try? await environment.settings.load()) ?? .defaults
         sync = FirstRunSync.resolve(sync: context.sync, settings: settings, gates: environment.gates)
@@ -98,9 +105,13 @@ public final class StreamViewModel {
 
     /// Reads the next page.
     public func loadMore() async {
-        guard let next else { return }
+        guard !loadingMore, let next else { return }
+        loadingMore = true
+        defer { loadingMore = false }
+        let generation = pageGeneration
         do {
             let page = try await environment.notes.stream(after: next, limit: pageSize)
+            guard generation == pageGeneration, !Task.isCancelled else { return }
             pages += 1
             self.next = page.next
             hasMore = page.next != nil
@@ -110,6 +121,30 @@ public final class StreamViewModel {
             problem = StoreProblem(error)
         }
     }
+
+    #if os(iOS) || os(macOS)
+        public func shareableText(of id: NoteID) async throws(KnotError) -> String {
+            do throws(KnotError) {
+                guard let record = try await environment.notes.note(id), record.note.deletedAt == nil else {
+                    throw KnotError.notFound
+                }
+                return NoteMarkdown.plainText(record)
+            } catch {
+                problem = StoreProblem(error)
+                throw error
+            }
+        }
+
+        /// A row action uses the same deletion and Undo path as an open note.
+        public func deleteNote(_ id: NoteID) async -> NoteViewModel {
+            let model = NoteViewModel(
+                environment: environment, context: context, opening: id, followsAppendWindow: false,
+                announcer: VoiceOverAnnouncer())
+            model.deleteNote()
+            await model.settle()
+            return model
+        }
+    #endif
 
     /// Reads the stream again after each change the store publishes.
     public func observeChanges() async {
