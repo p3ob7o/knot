@@ -226,9 +226,7 @@ if [[ ${1:-} == --in-archive ]]; then
     rehearsal_settings=()
     if [[ $KNOT_RL_PRODUCT == mac ]]; then
         scheme=Knot-macOS destination=generic/platform=macOS
-        # Archive's BUILT_PRODUCTS_DIR links the CLI into UninstalledProducts. The embed phase's
-        # input declaration covers the link, but Xcode's script sandbox denies ditto its target.
-        rehearsal_settings=(KNOT_MAC_APP_GROUP_local="$KNOT_RL_MAC_GROUP" ENABLE_USER_SCRIPT_SANDBOXING=NO)
+        rehearsal_settings=(KNOT_MAC_APP_GROUP_local="$KNOT_RL_MAC_GROUP")
     fi
     rehearsal_archive() {
         { "$XCODEBUILD" -project "$KNOT_PROJECT" -derivedDataPath "$KNOT_RL_DERIVED" \
@@ -350,7 +348,7 @@ collect_distribution_logs() {
             name="$(basename "$found")"
             failed=0
             if ! files="$(cd "$found" && find . -type f -print 2>/dev/null)"; then
-                printf 'release: Xcode'"'"'s distribution log %s cannot be read whole: it is left where it is\n' "$name" >&2
+                printf 'release: Xcode'"'"'s distribution log %s cannot be read whole: it is left where it is\n' "$name" | release_filter >&2
                 problem=1
                 continue
             fi
@@ -362,13 +360,13 @@ collect_distribution_logs() {
                     kept=1
                 else
                     rm -f "$copy.partial"
-                    printf 'release: %s of Xcode'"'"'s distribution log %s cannot be read and filtered\n' "$file" "$name" >&2
+                    printf 'release: %s of Xcode'"'"'s distribution log %s cannot be read and filtered\n' "$file" "$name" | release_filter >&2
                     failed=1
                 fi
             done <<<"$files"
             if ((failed)); then
                 problem=1
-                [[ $found == "$TMP"/* ]] || printf 'release: it is left at %s, unfiltered\n' "$(knot_home_path "$found")" >&2
+                [[ $found == "$TMP"/* ]] || printf 'release: it is left at %s, unfiltered\n' "$(knot_home_path "$found")" | release_filter >&2
                 continue
             fi
         fi
@@ -395,19 +393,22 @@ scrub_export_files() {
             continue
         fi
         rm -f "$file.filtering" "$file"
-        printf 'release: %s, beside %s, cannot be read and filtered: it is removed\n' "$(basename "$file")" "$label" >&2
+        printf 'release: %s, beside %s, cannot be read and filtered: it is removed\n' "$(basename "$file")" "$label" | release_filter >&2
         problem=1
     done <"$TMP/sidecars"
     return "$problem"
 }
 
 UPLOAD_REPORTED=0
+UPLOADED_FILES=()
 # The sentence on a retry, once the upload has started and its outcome is not recorded.
 # It reaches the run's release.log first, then the terminal and the failure log.
 RETRY_SENTENCE=""
 report_upload_unfinished() {
     [[ $PHASE == upload && $UPLOAD_REPORTED != 1 ]] || return 0
-    local what="The upload of build $BUILD in $filename was cut short before its outcome was recorded: it may have reached App Store Connect. It was not retried."
+    local prior=""
+    ((${#UPLOADED_FILES[@]} == 0)) || prior=" Already uploaded in this run: ${UPLOADED_FILES[*]}."
+    local what="The upload of build $BUILD in $filename was cut short before its outcome was recorded: it may have reached App Store Connect.${prior} It was not retried."
     log_line "FAIL  release-upload-interrupted: $what $RETRY_SENTENCE" || true
     UPLOAD_REPORTED=1
     knot_report "release-upload-interrupted" "$what" "$RETRY_SENTENCE" \
@@ -986,7 +987,8 @@ def check_tool_plist():
             if flavour == "dev" and i.get("CFBundleIdentifier") == a["milestone_bundle"] + ".cli":
                 fail("roles", rel(tool), "release-rehearsal-identifiers: the embedded tool carries the milestone bundle ID")
             for key, expected in (("CFBundleIdentifier", base + ".cli"), ("CFBundleShortVersionString", version),
-                                  ("CFBundleVersion", build), ("KnotFlavour", flavour), ("KnotMilestoneLevel", level)):
+                                  ("CFBundleVersion", build), ("KnotFlavour", flavour), ("KnotMilestoneLevel", level),
+                                  ("KnotAppGroup", group), ("KnotSyncAvailable", a["sync_available"])):
                 if i.get(key) != expected:
                     fail("roles", rel(tool), "%s in its embedded Info.plist (%s) does not match %s" % (key, arch, expected))
     except (ValueError, plistlib.InvalidFileException, OSError):
@@ -1264,6 +1266,23 @@ def signer_team(part):
     team = found.group(1).decode("utf-8", "replace").strip() if found else ""
     return None if team in ("", "not set") else team
 
+def signer_identifier(part):
+    """The signing identifier of a part's signature, or None."""
+    result = run([CODESIGN, "-dv", part])
+    if result.returncode != 0:
+        return None
+    found = re.search(rb"^Identifier=(.+)$", result.stderr, re.M)
+    ident = found.group(1).decode("utf-8", "replace").strip() if found else ""
+    return ident or None
+
+# Unrestricted macOS App Sandbox entitlements are not listed in Apple provisioning profiles (TN3125);
+# each is validated directly on the signed binary instead.
+MAC_UNRESTRICTED_SANDBOX = {
+    "com.apple.security.app-sandbox",
+    "com.apple.security.device.audio-input",
+    "com.apple.security.files.user-selected.read-write",
+}
+
 def signer_leaf(part):
     """The leaf certificate of a part's signature, as DER bytes, or None."""
     folder = tempfile.mkdtemp()
@@ -1355,6 +1374,12 @@ def check_signatures():
         if p.get("ProvisionsAllDevices") or (mac and "ProvisionsAllDevices" in p):
             fail("signatures", rel(part), "its provisioning profile provisions every device: an enterprise profile")
         for key, value in e.items():
+            if mac and key in MAC_UNRESTRICTED_SANDBOX:
+                if value is not True:
+                    fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, json.dumps(value)))
+                elif key in permits and not allowed(value, permits[key]):
+                    fail("signatures", rel(part), "it is signed with %s, which its provisioning profile does not allow" % key)
+                continue
             if key not in permits or not allowed(value, permits[key]):
                 fail("signatures", rel(part), "it is signed with %s%s, which its provisioning profile does not allow" % (
                     key, " " + json.dumps(value) if key in PRINTABLE else ""))
@@ -1367,9 +1392,7 @@ def check_signatures():
         if not leaf or leaf not in [c for c in p.get("DeveloperCertificates") or [] if isinstance(c, bytes)]:
             fail("signatures", rel(part), "its signing certificate is not one its provisioning profile lists")
         prefix = (p.get("ApplicationIdentifierPrefix") or [None])[0]
-        identifier = e.get("application-identifier", "")
-        if mac:
-            identifier = e.get("com.apple.application-identifier", identifier)
+        identifier = e.get("com.apple.application-identifier", "") if mac else e.get("application-identifier", "")
         if not prefix or identifier != "%s.%s" % (prefix, base + dict((n, s) for n, _, s, *_ in ROLES)[role_of[part]]):
             fail("signatures", rel(part), "its application identifier is not its profile's prefix and its bundle ID")
         teams.add(team)
@@ -1401,6 +1424,8 @@ def check_signatures():
     if mac:
         if archive_team is None or signer_team(tool) != archive_team:
             fail("signatures", rel(tool), "its signer is not the archive's team")
+        if signer_identifier(tool) != base + ".cli":
+            fail("signatures", rel(tool), "its signing identifier is not %s.cli" % base)
         if any(os.path.lexists(os.path.join(os.path.dirname(tool), name)) for name in
                ("embedded.provisionprofile", "embedded.mobileprovision")):
             fail("signatures", rel(tool), "the bare tool has a provisioning profile beside it")
@@ -1421,8 +1446,9 @@ PY
 
 # check_product <app> <archive or ""> <checks>: the checks of CHECKS_PY, then the binary scan.
 check_product() {
-    local app=$1 archive=$2 checks=$3 status=0 scan=0 line ended="" group=$WANT_GROUP
+    local app=$1 archive=$2 checks=$3 status=0 scan=0 line ended="" group=$WANT_GROUP sync_available=YES
     [[ $product != mac ]] || group=$WANT_MAC_GROUP
+    [[ $MODE != rehearsal ]] || sync_available=NO
     while IFS= read -r line; do
         if [[ $line == "checks ended "* ]]; then ended=${line#checks ended }; else say "$line"; fi
     done < <(
@@ -1430,7 +1456,7 @@ check_product() {
             container="$WANT_CONTAINER" flavour="$FLAVOUR" level="$LEVEL" build="$BUILD" version="$WANT_VERSION" \
             xcode="$PINNED_BUILD" reasons="$REASONS" nm="$NM" assetutil=/usr/bin/assetutil codesign=/usr/bin/codesign signed_archive="$APP" \
             security=/usr/bin/security checks="$checks" product="$product" tool="$(setting "KNOT_TOOL_FILE_$FAMILY")" \
-            milestone_bundle="$MILESTONE_BUNDLE" otool="${OTOOL:-}" lipo="${LIPO:-}" 2>&1
+            milestone_bundle="$MILESTONE_BUNDLE" sync_available="$sync_available" otool="${OTOOL:-}" lipo="${LIPO:-}" 2>&1
         echo "checks ended $?"
     )
     [[ $ended == 0 ]] || status=1
@@ -1607,11 +1633,18 @@ done
 
 # The file sent is the file checked: its SHA-256, found again before each call of altool.
 same_file() { # same_file <step>
-    local now
+    local now already=""
     now="$(shasum -a 256 "$ARTIFACT" 2>/dev/null | cut -d' ' -f1)" || now=""
-    [[ $now == "$DIGEST" ]] ||
+    if [[ $now != "$DIGEST" ]]; then
+        if ((${#UPLOADED_FILES[@]} > 0)); then
+            already="${UPLOADED_FILES[*]}"
+            knot_fail "release-changed" "$filename is not the file that was checked: its SHA-256 changed before $1. Already uploaded in this run: $already. Nothing more was sent to App Store Connect." \
+                "Check App Store Connect for build $BUILD of $already; with the owner's word, retry only the remaining product ($filename) with a build number App Store Connect has not taken." \
+                "unsafe" "App Store Connect already received $already; the run's folder holds the export"
+        fi
         knot_fail "release-changed" "$filename is not the file that was checked: its SHA-256 changed before $1. Nothing more was sent to App Store Connect." \
             "Make a new run: a run is never resumed." "safe" "the run's folder"
+    fi
 }
 # altool with the key, its temporary files in tmp/, its output filtered before it reaches a file.
 asc_run() {
@@ -1667,7 +1700,9 @@ for index in "${!artifacts[@]}"; do
     asc "${KNOT_UPLOAD_LIMIT:-3600}" --upload-package "$ARTIFACT" || status=$?
     show_altool
     if ((status != 0)); then
-        what="The upload of Knot $WANT_VERSION ($BUILD) in $filename failed$( ((KNOT_LIMIT_HIT == 0)) || echo ", or did not end in time"): its lines are above and in the run's release.log. It was not retried."
+        prior=""
+        ((${#UPLOADED_FILES[@]} == 0)) || prior=" Already uploaded in this run: ${UPLOADED_FILES[*]}."
+        what="The upload of Knot $WANT_VERSION ($BUILD) in $filename failed$( ((KNOT_LIMIT_HIT == 0)) || echo ", or did not end in time"): its lines are above and in the run's release.log.${prior} It was not retried."
         log_line "FAIL  release-upload: $what $RETRY_SENTENCE" || true
         UPLOAD_REPORTED=1
         # Format the failure while the output is writable. Let cat detect a closed reader
@@ -1684,5 +1719,6 @@ for index in "${!artifacts[@]}"; do
     # after it, a reader gone among the causes, changes neither the outcome nor the status.
     uploaded="uploaded: Knot $WANT_VERSION ($BUILD), $LEVEL, from ${AT:0:12} ($filename). App Store Connect processes it before TestFlight offers it."
     log_line "$uploaded" && PHASE=""
+    UPLOADED_FILES+=("$filename")
     { printf 'release: %s\n' "$uploaded" | release_filter 2>/dev/null; } && PHASE="" || true
 done
