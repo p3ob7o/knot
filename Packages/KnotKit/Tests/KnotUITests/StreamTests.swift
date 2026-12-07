@@ -247,7 +247,7 @@ import Testing
         var entered = gatedStore.entered.makeAsyncIterator()
         _ = await entered.next()
         await stream.load()
-        gatedStore.resume.finish()
+        await gatedStore.release()
         await paging.value
         #expect(stream.rows.map(\.title) == ["note 4", "note 3", "note 2", "note 1"])
         #expect(stream.hasMore)
@@ -285,14 +285,16 @@ import Testing
         await stream.load()
         try #require(stream.rows.map(\.title) == ["note 5", "note 4"])
 
-        pagingA.cancel()
         let pagingB = Task { await stream.loadMore() }
-        await Task.yield()
-        gatedStore.resume.finish()
+        #expect(await eventually("row B to wait behind row A") { stream.loadMoreWaiterCount == 1 })
+        pagingA.cancel()
+        await gatedStore.release(throwing: .cancelled)
         await pagingA.value
         await pagingB.value
+        #expect(stream.problem == nil)
         #expect(stream.rows.map(\.title) == ["note 5", "note 4", "note 3", "note 2"])
         #expect(stream.hasMore)
+        #expect(await gatedStore.pagedRequests == 2)
     }
 
     // MARK: First run
@@ -418,23 +420,39 @@ private actor GatedSettingsStore: SettingsStore {
 private actor GatedPageStore: NoteStore {
     private let notes: InMemoryNoteStore
     private let started: AsyncStream<Void>.Continuation
-    private let gate: AsyncStream<Void>
     nonisolated let entered: AsyncStream<Void>
-    nonisolated let resume: AsyncStream<Void>.Continuation
     private var held = false
+    private var continuation: CheckedContinuation<KnotError?, Never>?
+    private var pendingRelease: (released: Bool, error: KnotError?) = (false, nil)
+    private(set) var pagedRequests = 0
 
     init(notes: InMemoryNoteStore) {
         self.notes = notes
         (entered, started) = AsyncStream<Void>.makeStream()
-        (gate, resume) = AsyncStream<Void>.makeStream()
+    }
+
+    func release(throwing error: KnotError? = nil) {
+        if let continuation {
+            self.continuation = nil
+            continuation.resume(returning: error)
+        } else {
+            pendingRelease = (true, error)
+        }
     }
 
     func stream(after position: StreamPosition?, limit: Int) async throws(KnotError) -> StreamPage {
+        if position != nil { pagedRequests += 1 }
         if position != nil, !held {
             held = true
             started.yield(())
             started.finish()
-            for await _ in gate { break }
+            let error: KnotError?
+            if pendingRelease.released {
+                error = pendingRelease.error
+            } else {
+                error = await withCheckedContinuation { continuation = $0 }
+            }
+            if let error { throw error }
         }
         return try await notes.stream(after: position, limit: limit)
     }

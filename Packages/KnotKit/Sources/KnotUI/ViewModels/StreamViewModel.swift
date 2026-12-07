@@ -55,6 +55,7 @@ public final class StreamViewModel {
     private var next: StreamPosition?
     private var loadingMore = false
     private var loadMoreWaiters: [CheckedContinuation<Void, Never>] = []
+    var loadMoreWaiterCount: Int { loadMoreWaiters.count }
     private var lastLoadMoreFailed = false
     private var pendingLoadMore = false
     private var activeLoads = 0
@@ -160,6 +161,7 @@ public final class StreamViewModel {
                 rows += page.notes.filter { !known.contains($0.note.id) }.map(row)
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 lastLoadMoreFailed = true
                 problem = StoreProblem(error)
                 return
