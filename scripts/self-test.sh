@@ -37,24 +37,48 @@ fail() { printf 'FAIL  %s\n' "$1"; FAILED=1; }
 scratch="$(mktemp -d)"
 rl_mac_worker=""
 rl_ios2_worker=""
-# The folder is this script's own, from mktemp, so it removes it at the end, after ending any
-# background worker that is still alive on early exit or signal.
+rl_spawning=0
+rl_sig=""
+drain_worker_group() {
+    local worker=$1 i
+    [[ -n $worker ]] || return 0
+    if kill -0 -- "-$worker" 2>/dev/null || kill -0 "$worker" 2>/dev/null; then
+        kill -TERM -- "-$worker" 2>/dev/null || true
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            pgrep -g "$worker" >/dev/null 2>&1 || break
+            sleep 0.1
+        done
+        kill -KILL -- "-$worker" 2>/dev/null || true
+    fi
+    wait "$worker" 2>/dev/null || true
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        kill -0 -- "-$worker" 2>/dev/null || break
+        kill -KILL -- "-$worker" 2>/dev/null || true
+        sleep 0.05
+    done
+}
+# The folder is this script's own, from mktemp, so it removes it at the end, after draining any
+# background worker's dedicated process group that is still alive on early exit or signal.
 cleanup_self_test() {
     trap '' EXIT TERM INT
     local worker
     for worker in "${rl_mac_worker:-}" "${rl_ios2_worker:-}"; do
-        if [[ -n $worker ]]; then
-            knot_end_process "$worker" 2>/dev/null || true
-            wait "$worker" 2>/dev/null || true
-        fi
+        drain_worker_group "$worker"
     done
     rl_mac_worker=""
     rl_ios2_worker=""
     rm -rf "$scratch"
 }
+on_self_test_signal() {
+    if ((rl_spawning)); then
+        rl_sig=$1
+        return 0
+    fi
+    exit "$1"
+}
 trap cleanup_self_test EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
+trap 'on_self_test_signal 143' TERM
+trap 'on_self_test_signal 130' INT
 
 # 1. A slot is released when its holder is killed.
 slots="$scratch/slots"
@@ -3875,7 +3899,10 @@ rl_clean_tree() {
 # Run the Mac and combined release checks in a cloned scratch worktree in parallel with the iOS
 # release checks so self-test stays well inside hosted runner limits without dropping any check.
 cp -R "$rl/tree" "$rl/tree-mac"
+rl_spawning=1
+set -m
 (
+    set +m
     trap - EXIT TERM INT
     RL_TREE="$rl/tree-mac"
     rl_release="$RL_TREE/scripts/release.sh"
@@ -4025,11 +4052,17 @@ $rl_me4|release-package-signature"
     fi
 ) &
 rl_mac_worker=$!
+set +m
+rl_spawning=0
+[[ -z $rl_sig ]] || exit "$rl_sig"
 # Run the iOS cleanup, signal, reader, lock, and rehearsal release checks in a third isolated
 # scratch copy concurrently with the main iOS and Mac workers so self-test uses all three cores on
 # hosted runners and stays well inside the 10-minute step limit.
 cp -R "$rl/tree" "$rl/tree-ios2"
+rl_spawning=1
+set -m
 (
+    set +m
     trap - EXIT TERM INT
     RL_TREE="$rl/tree-ios2"
     rl_release="$RL_TREE/scripts/release.sh"
@@ -4169,6 +4202,9 @@ cp -R "$rl/tree" "$rl/tree-ios2"
     if rl_clean_tree; then printf 'clean\n' >"$rl/ios2-worker.clean"; else printf 'leaked\n' >"$rl/ios2-worker.clean"; fi
 ) &
 rl_ios2_worker=$!
+set +m
+rl_spawning=0
+[[ -z $rl_sig ]] || exit "$rl_sig"
 # A whole archive, by a dry run, with a tmp/ that a dead run left, and with the key's values set;
 # a dry run under tracing.
 mkdir -p "$rl/tree/.build/release/killed/tmp"
@@ -4331,6 +4367,7 @@ for broken in "$rl_e1" "$rl_e2" "$rl_e3" "$rl_e4"; do
 done
 rl_ios2_status=0
 wait "$rl_ios2_worker" || rl_ios2_status=$?
+drain_worker_group "$rl_ios2_worker"
 rl_ios2_worker=""
 if ((rl_ios2_status != 0)) || [[ ! -r $rl/ios2-worker.verdicts || ! -r $rl/ios2-worker.clean || $(cat "$rl/ios2-worker.clean") != clean ]]; then
     rl_broken="$rl_broken ios2-worker($rl_ios2_status)"
@@ -4350,6 +4387,7 @@ rl_digest="$(sed -n -E 's/.*Knot\.ipa, SHA-256 ([0-9a-f]{64}):.*/\1/p' "$rl/uplo
 rl_sent="$(sed -n -E 's/^sent ([0-9a-f]{64})$/\1/p' "$rl/upload.record" | sort -u | tr '\n' ' ')"
 rl_mac_status=0
 wait "$rl_mac_worker" || rl_mac_status=$?
+drain_worker_group "$rl_mac_worker"
 rl_mac_worker=""
 if ((rl_mac_status != 0)) || [[ ! -r $rl/mac-worker.broken || ! -r $rl/mac-worker.result ]]; then
     fail "Mac release worker failed (status $rl_mac_status)"
