@@ -83,6 +83,7 @@
                     Spacer()
                     if count > 0 {
                         Text(count, format: .number)
+                            .font(theme.type[.body])
                             .monospacedDigit()
                             .foregroundStyle(theme.colors[.textSecondary])
                     }
@@ -102,8 +103,8 @@
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(Text(title))
-            .accessibilityValue(Text(count > 0 ? count.formatted() : ""))
+            .accessibilityLabel(Text(title), isEnabled: count > 0)
+            .accessibilityValue(Text(count, format: .number), isEnabled: count > 0)
         }
 
         @ViewBuilder private func rowView(_ row: SettingsRow) -> some View {
@@ -144,23 +145,20 @@
                 }
             case .englishVariant:
                 #if os(iOS)
-                    LabeledContent {
-                        Group {
-                            if dynamicTypeSize.isAccessibilitySize {
-                                englishPicker(row.title).pickerStyle(.navigationLink)
-                            } else {
-                                englishPicker(row.title).pickerStyle(.menu)
-                            }
+                    if dynamicTypeSize.isAccessibilitySize {
+                        englishPicker(row.title)
+                            .pickerStyle(.navigationLink)
+                            .accessibilityValue(Text(SettingsViewModel.label(of: model.settings.englishVariant)))
+                    } else {
+                        LabeledContent {
+                            englishPicker(row.title)
+                                .pickerStyle(.menu)
+                                .labelsHidden()
+                                .accessibilityLabel(Text(row.title))
+                                .accessibilityValue(Text(SettingsViewModel.label(of: model.settings.englishVariant)))
+                        } label: {
+                            Text(row.title).accessibilityHidden(true)
                         }
-                        .labelsHidden()
-                        .accessibilityLabel(Text(row.title))
-                        .accessibilityValue(Text(SettingsViewModel.label(of: model.settings.englishVariant)))
-                    } label: {
-                        // At accessibility sizes the navigation picker supplies its own visible title.
-                        Text(row.title)
-                            .accessibilityHidden(true)
-                            .opacity(dynamicTypeSize.isAccessibilitySize ? 0 : 1)
-                            .frame(height: dynamicTypeSize.isAccessibilitySize ? 0 : nil)
                     }
                 #else
                     englishPicker(row.title)
@@ -202,6 +200,7 @@
 
         private var appendWindowValue: some View {
             Text(model.appendWindowText)
+                .font(theme.type[.body])
                 .foregroundStyle(theme.colors[.textSecondary])
                 .monospacedDigit()
         }
