@@ -35,7 +35,7 @@ struct SetupInstructions: View {
     private var instructions: LocalizedStringKey {
         switch row {
         case .actionButton:
-            "In Settings, open Action Button. Choose Shortcut, then select Record in Knot."
+            "Go to Settings → Action Button, choose Shortcut, then select Record in Knot."
         case .lockScreenControl:
             "Touch and hold the Lock Screen, then tap Customize. Choose a control to replace and select Knot."
         case .watchComplication:

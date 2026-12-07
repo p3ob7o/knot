@@ -11,6 +11,7 @@ public struct RecordButton: View {
     let elapsed: Duration?
     let outcome: RecordingOutcome?
     let toolbar: Bool
+    let compact: Bool
     private var legacyLabel = false
     let action: () -> Void
 
@@ -22,12 +23,14 @@ public struct RecordButton: View {
 
     public init(
         phase: RecordingPhase, elapsed: Duration?, outcome: RecordingOutcome?, toolbar: Bool = false,
+        compact: Bool = true,
         action: @escaping () -> Void
     ) {
         self.phase = phase
         self.elapsed = elapsed
         self.outcome = outcome
         self.toolbar = toolbar
+        self.compact = compact
         self.action = action
     }
 
@@ -44,6 +47,10 @@ public struct RecordButton: View {
                         Image(systemName: symbol)
                     }
                 }
+            #elseif os(macOS)
+                .buttonBorderShape(.circle)
+                .buttonSizing(.flexible)
+                .frame(width: macSize, height: macSize)
             #endif
             .disabled(phase == .starting || phase == .stopping)
             .animation(theme.motion.animation(for: .recordingPhase, reduceMotion: reduceMotion), value: phase)
@@ -55,8 +62,8 @@ public struct RecordButton: View {
         if usesRecordingTint {
             #if os(iOS)
                 if toolbar {
-                    // In a toolbar the prominent glass shrinks below the hit target, and the
-                    // bar's own glass is already behind the control.
+                    // Prominent glass in the system toolbar reduces the hit target to 36 points.
+                    // The toolbar supplies the glass, and this button keeps the full 44-point target.
                     button
                         .buttonStyle(.plain)
                         .foregroundStyle(theme.colors[.onRecord])
@@ -85,19 +92,18 @@ public struct RecordButton: View {
         button
             .buttonStyle(.glassProminent)
             .tint(theme.colors[.recording])
+            .foregroundStyle(theme.colors[.onRecord])
     }
 
     private var idleInk: Color {
         theme.colors[phase == .idle && outcome == .couldNotStart ? .textSecondary : .textPrimary]
     }
 
-    private var usesRecordingTint: Bool {
-        #if os(iOS)
-            phase.isRecording
-        #else
-            phase.isRecording || phase == .stopping
-        #endif
-    }
+    private var usesRecordingTint: Bool { phase.isRecording || phase == .stopping }
+
+    #if os(macOS)
+        private var macSize: CGFloat { compact ? theme.sizes.hitTargetMac : theme.sizes.hitTarget }
+    #endif
 
     private var button: some View {
         #if os(iOS)
@@ -106,14 +112,14 @@ public struct RecordButton: View {
         return Button(action: action) {
             Image(systemName: symbol)
                 .font(theme.type[.rowTitle])
+                .opacity(phase == .stopping ? 0.5 : 1)
                 #if os(iOS)
                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .frame(width: labelSize, height: labelSize)
                     .contentShape(.rect)
-                #else
-                    .frame(
-                        minWidth: toolbar ? theme.sizes.hitTarget : nil,
-                        minHeight: toolbar ? theme.sizes.hitTarget : nil)
+                #elseif os(macOS)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(.rect)
                 #endif
         }
     }

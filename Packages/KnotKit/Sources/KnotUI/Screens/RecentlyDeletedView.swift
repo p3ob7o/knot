@@ -20,15 +20,7 @@
                     feedbackBanner(notice)
                         .listRowSeparator(.hidden)
                 }
-                if !model.isLoaded {
-                    ProgressView {
-                        Text("Loading recently deleted items…", bundle: .module)
-                            .font(theme.type[.body])
-                            .foregroundStyle(theme.colors[.textPrimary])
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .listRowSeparator(.hidden)
-                } else if model.items.isEmpty, model.problem == nil {
+                if model.items.isEmpty, model.problem == nil {
                     ContentUnavailableView {
                         Label {
                             Text("No recently deleted notes", bundle: .module)
@@ -63,7 +55,7 @@
                 Banner(notice.announcement.text, symbol: "checkmark", dismiss: model.dismissNotice)
             case .failed:
                 Banner(
-                    notice.announcement.text, symbol: "exclamationmark.circle", role: .failed,
+                    notice.announcement.text, symbol: "exclamationmark.triangle.fill", role: .failed,
                     dismiss: model.dismissNotice)
             }
         }

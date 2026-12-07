@@ -78,6 +78,54 @@ import Testing
     #expect(shell.captureInitialFocus == .capture)
 }
 
+@Test @MainActor func streamDeletionDoesNotPopAnotherOpenNoteAndScopesRecentlyDeletedObservation() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "KnotShellDelete-\(UUID())")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let environment = AppEnvironment.makePreview(root: root)
+    let first = try #require(
+        try await environment.engine.end(
+            environment.engine.begin(
+                CaptureRequest(kind: .typed, surface: .app, placement: .newNote, text: "First note")
+            ).captureID
+        ).noteID)
+    let second = try #require(
+        try await environment.engine.end(
+            environment.engine.begin(
+                CaptureRequest(kind: .typed, surface: .app, placement: .newNote, text: "Second note")
+            ).captureID
+        ).noteID)
+    let app = AppComposition(
+        environment: environment, live: nil,
+        context: UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild))
+    let shell = Shell(app: app)
+    shell.sheet = .capture
+    #expect(shell.recentlyDeletedObservation == nil)
+
+    shell.sheet = .settings
+    #expect(shell.recentlyDeletedObservation == .settings)
+    shell.sheet = nil
+    #expect(shell.recentlyDeletedObservation == nil)
+
+    shell.path = [.note(second)]
+    await shell.performDeleteNote(first)
+    #expect(shell.deletedNote?.undoOffer == .deletedNote(first))
+    #expect(shell.path == [.note(second)])
+    #expect(shell.recentlyDeletedObservation == .undo(first))
+
+    shell.showRecentlyDeleted()
+    #expect(shell.recentlyDeletedObservation == nil)
+
+    // Reconcile even when the cached list starts empty and another device restores before the first read.
+    shell.path = []
+    #expect(shell.recentlyDeleted.items.isEmpty)
+    _ = try await environment.notes.restore(.note(first))
+    await shell.recentlyDeleted.refresh()
+    shell.reconcileDeletedNote()
+    #expect(shell.recentlyDeleted.items.isEmpty)
+    #expect(shell.deletedNote == nil)
+}
+
 private struct RefusingRecordingEngine: CaptureEngine {
     let base: any CaptureEngine
 

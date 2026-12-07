@@ -9,6 +9,7 @@ public struct PendingMarker: View {
 
     public var body: some View {
         Image(systemName: "ellipsis.circle")
+            .symbolRenderingMode(.hierarchical)
             .foregroundStyle(theme.colors[.pending])
             .accessibilityLabel(Text("Text on its way", bundle: .module))
     }
@@ -23,6 +24,7 @@ public struct FailedMarker: View {
 
     public var body: some View {
         Image(systemName: "exclamationmark.triangle.fill")
+            .symbolRenderingMode(.hierarchical)
             .foregroundStyle(theme.colors[.failed])
             .accessibilityLabel(Text("Needs you", bundle: .module))
     }
@@ -80,6 +82,7 @@ public struct SegmentStateLabel: View {
             HStack(spacing: theme.spacing.tight) {
                 if let symbol {
                     Image(systemName: symbol)
+                        .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(theme.colors[state == .needsYou ? .attention : .textSecondary])
                         .accessibilityHidden(true)
                 }

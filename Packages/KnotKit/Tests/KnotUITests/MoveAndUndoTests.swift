@@ -18,6 +18,35 @@ import Testing
         return (first.noteID, try #require(first.segmentIDs.first), try #require(second.segmentIDs.first))
     }
 
+    @Test func undoExpiresAfterSixSecondsOrOnTheNextEdit() async throws {
+        let rig = StoreRig()
+        let (note, first, second) = try await twoCaptures(rig)
+        let timer = ManualRecordingClock()
+        let model = NoteViewModel(
+            environment: rig.environment, context: rig.context(), opening: note, announcer: rig.announcer,
+            recordingClock: timer.clock)
+        await model.refresh()
+
+        model.delete(second)
+        await model.settle()
+        #expect(model.undoOffer == .deletedSegment(second))
+        #expect(await eventually("Undo to schedule its expiry") { timer.deadline != nil })
+        #expect(timer.deadline == .seconds(6))
+        timer.advance(by: .seconds(5))
+        #expect(model.undoOffer == .deletedSegment(second))
+        timer.advance(by: .seconds(1))
+        #expect(await eventually("Undo to expire") { model.undoOffer == nil })
+        #expect(model.undoOffer == nil)
+
+        _ = try await rig.notes.restore(.segment(second))
+        await model.refresh()
+        model.delete(second)
+        await model.settle()
+        #expect(model.undoOffer == .deletedSegment(second))
+        model.beginEditing(first)
+        #expect(model.undoOffer == nil)
+    }
+
     @Test("move-action-when-offered", .tags(.named))
     func moveOfferedWhenTheNoteHoldsAnotherCapture() async throws {
         // A note with one capture: the move is not offered, Delete is.

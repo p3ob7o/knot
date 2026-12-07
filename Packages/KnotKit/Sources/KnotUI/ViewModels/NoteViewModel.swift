@@ -139,6 +139,8 @@ public final class NoteViewModel {
     public private(set) var capturePath: CapturePath?
     public private(set) var problem: SurfaceProblem?
     public private(set) var undoOffer: UndoOffer?
+    /// Changes only when this surface successfully deletes a segment.
+    public private(set) var deletionFeedback = 0
     /// The open note was deleted on another device: it says so and offers to restore it.
     public private(set) var isDeletedElsewhere = false
     /// The person deleted the open note here: the surface closes, with the undo offered.
@@ -189,6 +191,8 @@ public final class NoteViewModel {
     private var frozenElapsed: Duration?
     private var recordingLive: Task<Void, Never>?
     private var recordingOutcomeExpiry: Task<Void, Never>?
+    private var undoExpiry: Task<Void, Never>?
+    private var undoInteraction = 0
     private(set) var recordingEndNotice: (reason: RecordingEndReason, saved: Bool)?
     /// The ends of the typed capture asked and not yet answered.
     private var endsAsked = 0
@@ -228,6 +232,7 @@ public final class NoteViewModel {
     }
 
     isolated deinit {
+        undoExpiry?.cancel()
         metadataTask?.cancel()
         typedWatch?.cancel()
         recordingWatch?.cancel()
@@ -421,6 +426,7 @@ public final class NoteViewModel {
     /// in order, and the latest text wins when several wait.
     public func fieldChanged(_ text: String) {
         guard fieldAcceptsTyping else { return }
+        dismissUndo()
         if draft == nil, !text.isEmpty {
             draft = TypedDraft(placement: placement, shownNote: record?.note.id)
         }
@@ -462,11 +468,11 @@ public final class NoteViewModel {
     /// clear behind any earlier work.
     public func prepareNewCapture() {
         guard recording == .idle else { return }
+        dismissUndo()
         if mode == .capture, draft == nil, fieldText.isEmpty {
             isNewNote = true
             lastRecording = nil
             recordingEndNotice = nil
-            undoOffer = nil
             clearNote()
         }
         enqueue { model in
@@ -477,7 +483,6 @@ public final class NoteViewModel {
             model.isNewNote = true
             model.lastRecording = nil
             model.recordingEndNotice = nil
-            model.undoOffer = nil
             model.clearNote()
         }
     }
@@ -486,6 +491,7 @@ public final class NoteViewModel {
     /// its own note, and the surface shows a blank note until the next capture makes it.
     public func newNote() {
         guard recording == .idle else { return }
+        dismissUndo()
         endsAsked += 1
         enqueue { model in
             let ended = await model.endTypedCapture()
@@ -494,7 +500,6 @@ public final class NoteViewModel {
             model.mode = .capture
             model.isNewNote = true
             model.isDeletedElsewhere = false
-            model.undoOffer = nil
             model.clearNote()
         }
     }
@@ -650,6 +655,7 @@ public final class NoteViewModel {
     /// A press of the record control, or of the Mac hotkey's hold.
     public func press(_ kind: PressKind) {
         guard !pressInFlight, recording != .starting, recording != .stopping else { return }
+        dismissUndo()
         pressInFlight = true
         let press = Press(kind, at: environment.clock.now())
         let before = recording
@@ -733,6 +739,7 @@ public final class NoteViewModel {
         showRecordingOutcome(nil)
         recordingEndNotice = nil
         activeRecording = state.captureID
+        dismissUndo()
         activeRecordingNoteID = state.noteID
         isHeldRecording = startedHere == .holdStart
         // A stopped microphone can leave an open capture that the record control must retry.
@@ -888,6 +895,7 @@ public final class NoteViewModel {
     /// The person began editing a segment: the edit carries the revision they read now. Each
     /// focus begins a new edit, so it replaces any base an earlier focus left.
     public func beginEditing(_ segment: SegmentID) {
+        dismissUndo()
         editBases[segment] = record?.revision(of: segment)
     }
 
@@ -899,6 +907,7 @@ public final class NoteViewModel {
 
     /// The person began editing the title: it carries the note's revision they read now.
     public func beginEditingTitle() {
+        dismissUndo()
         titleBase = record.map { ($0.note.id, $0.revision) }
     }
 
@@ -912,6 +921,7 @@ public final class NoteViewModel {
     /// meanwhile is never replaced unseen: the store refuses it, nothing is written, and
     /// `editConflicts` keeps the draft for the person to decide.
     public func editText(of segment: SegmentID, to text: String) {
+        dismissUndo()
         guard let base = editBases.removeValue(forKey: segment) ?? record?.revision(of: segment) else { return }
         enqueue { model in
             await model.replace(segment, with: text, ifRevision: base)
@@ -920,6 +930,7 @@ public final class NoteViewModel {
 
     /// Sets or clears the title on the note and revision the edit showed.
     public func setTitle(_ title: String?) {
+        dismissUndo()
         let base = titleBase ?? record.map { ($0.note.id, $0.revision) }
         titleBase = nil
         guard let base else { return }
@@ -932,6 +943,7 @@ public final class NoteViewModel {
 
     /// Commits the kept draft of `target` over what arrived.
     public func keepMyEdit(_ target: EditConflict.Target) {
+        dismissUndo()
         guard let conflict = editConflicts[target] else { return }
         enqueue { model in
             guard model.editConflicts[target] == conflict else { return }
@@ -953,6 +965,7 @@ public final class NoteViewModel {
 
     /// Drops the draft of `target`: the text that arrived stays.
     public func dropMyEdit(_ target: EditConflict.Target) {
+        dismissUndo()
         editConflicts[target] = nil
         conflictBases[target] = nil
     }
@@ -1013,21 +1026,33 @@ public final class NoteViewModel {
     }
 
     public func delete(_ segment: SegmentID) {
+        dismissUndo()
+        let interaction = undoInteraction
         enqueue { model in
             if await model.storeAction({ notes in _ = try await notes.delete(.segment(segment)) }) {
-                model.undoOffer = .deletedSegment(segment)
+                model.deletionFeedback &+= 1
+                model.offerUndo(.deletedSegment(segment), after: interaction)
             }
         }
     }
 
     public func deleteNote() {
+        dismissUndo()
+        let interaction = undoInteraction
         enqueue { model in
-            guard let id = model.record?.note.id else { return }
+            let id: NoteID
+            if case .note(let opened) = model.mode {
+                id = opened
+            } else if let shown = model.record?.note.id {
+                id = shown
+            } else {
+                return
+            }
             // Deleted here, not elsewhere: the surface closes before it reads the note again.
             let closes = model.mode == .note(id)
             if closes { model.isClosed = true }
             if await model.storeAction({ notes in _ = try await notes.delete(.note(id)) }) {
-                model.undoOffer = .deletedNote(id)
+                model.offerUndo(.deletedNote(id), after: interaction)
             } else if closes {
                 model.isClosed = false
             }
@@ -1037,14 +1062,16 @@ public final class NoteViewModel {
     /// "Move to its own note": the segment leaves this note for a new note of its own, and this
     /// note stays in front of the person. The move can be undone at once.
     public func moveToOwnNote(_ segment: SegmentID) {
+        dismissUndo()
+        let interaction = undoInteraction
         enqueue { model in
             guard let from = model.record?.note.id else { return }
             do throws(KnotError) {
                 switch try await model.environment.notes.move(segment, from: from) {
                 case .moved(let outcome):
-                    model.undoOffer = .moved(segment: segment, newNote: outcome.to.note.id)
+                    model.offerUndo(.moved(segment: segment, newNote: outcome.to.note.id), after: interaction)
                 case .notInThatNote:
-                    model.undoOffer = nil
+                    break
                 }
             } catch {
                 model.problem = .actionRefused(error.code)
@@ -1058,8 +1085,8 @@ public final class NoteViewModel {
     /// stays in its new note.
     public func undo() {
         guard let offer = undoOffer else { return }
+        dismissUndo()
         enqueue { model in
-            model.undoOffer = nil
             switch offer {
             case .deletedSegment(let id):
                 await model.storeAction { notes in _ = try await notes.restore(.segment(id)) }
@@ -1080,7 +1107,24 @@ public final class NoteViewModel {
 
     /// Lets the undo offer go.
     public func dismissUndo() {
+        undoInteraction &+= 1
+        undoExpiry?.cancel()
+        undoExpiry = nil
         undoOffer = nil
+    }
+
+    private func offerUndo(_ offer: UndoOffer, after interaction: Int) {
+        guard interaction == undoInteraction else { return }
+        undoOffer = offer
+        let clock = recordingClock
+        let deadline = clock.now() + .seconds(6)
+        undoExpiry = Task { [weak self] in
+            do {
+                try await clock.sleepUntil(deadline)
+                try Task.checkCancellation()
+                self?.dismissUndo()
+            } catch {}
+        }
     }
 
     /// Restores the open note that was deleted on another device.

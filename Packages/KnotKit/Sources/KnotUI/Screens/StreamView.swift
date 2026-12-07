@@ -1,9 +1,14 @@
 #if !os(watchOS)
+    import CoreTransferable
     import KnotCore
-    import SwiftUI
-    #if DEBUG && os(macOS)
+    #if os(iOS)
+        import UIKit
+    #elseif os(macOS)
         import AppKit
-
+    #endif
+    import SwiftUI
+    import UniformTypeIdentifiers
+    #if DEBUG && os(macOS)
         extension EnvironmentValues {
             @Entry fileprivate var gateStreamAccessibilityEnabled = false
         }
@@ -48,10 +53,13 @@
         let isRestoring: Bool
         let openSetupRow: ((SetupRow) -> Void)?
         let open: (NoteID) -> Void
+        let copyNote: ((NoteID) -> Void)?
+        let deleteNote: ((NoteID) -> Void)?
 
         public init(
             stream: StreamViewModel, search: SearchViewModel, showsInlineSearch: Bool = true,
             isRestoring: Bool = false, openSetupRow: ((SetupRow) -> Void)? = nil,
+            copyNote: ((NoteID) -> Void)? = nil, deleteNote: ((NoteID) -> Void)? = nil,
             open: @escaping (NoteID) -> Void
         ) {
             self.stream = stream
@@ -60,6 +68,8 @@
             self.isRestoring = isRestoring
             self.openSetupRow = openSetupRow
             self.open = open
+            self.copyNote = copyNote
+            self.deleteNote = deleteNote
         }
 
         public var body: some View {
@@ -114,22 +124,14 @@
                 } else if let firstRun = stream.firstRun {
                     emptyState(firstRun)
                 } else {
-                    #if os(iOS)
-                        ForEach(stream.rows) { row in
-                            rowButton(row)
-                                .task(id: row.id == stream.rows.last?.id && stream.hasMore) {
-                                    if row.id == stream.rows.last?.id, stream.hasMore {
-                                        await stream.loadMore()
-                                    }
+                    ForEach(stream.rows) { row in
+                        rowButton(row)
+                            .task(id: row.id == stream.rows.last?.id && stream.hasMore) {
+                                if row.id == stream.rows.last?.id, stream.hasMore {
+                                    await stream.loadMore()
                                 }
-                        }
-                    #else
-                        ForEach(stream.rows) { row in rowButton(row) }
-                        if stream.hasMore {
-                            ProgressView()
-                                .task { await stream.loadMore() }
-                        }
-                    #endif
+                            }
+                    }
                 }
             }
             #if os(iOS)
@@ -166,6 +168,30 @@
                 StreamRowView(row)
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                copyAction(row.id)
+                ShareLink(
+                    item: StreamNoteShare(id: row.id, stream: stream),
+                    preview: SharePreview(Text(row.title))
+                ) {
+                    Label {
+                        Text("Share note…", bundle: .module)
+                    } icon: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+                if let deleteNote {
+                    Section { deleteAction(row.id, action: deleteNote) }
+                }
+            }
+            #if os(iOS)
+                .swipeActions(edge: .trailing) {
+                    if let deleteNote {
+                        deleteAction(row.id, title: "Delete", action: deleteNote)
+                    }
+                }
+                .swipeActions(edge: .leading) { copyAction(row.id, title: "Copy") }
+            #endif
             #if DEBUG && os(macOS)
                 .background {
                     if gateStreamAccessibilityEnabled {
@@ -173,6 +199,54 @@
                     }
                 }
             #endif
+        }
+        private func copyAction(_ id: NoteID, title: LocalizedStringKey = "Copy note") -> some View {
+            Button {
+                if let copyNote {
+                    copyNote(id)
+                } else {
+                    Task {
+                        guard let text = try? await stream.shareableText(of: id) else { return }
+                        #if os(iOS)
+                            UIPasteboard.general.string = text
+                        #elseif os(macOS)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        #endif
+                    }
+                }
+            } label: {
+                Label {
+                    Text(title, bundle: .module)
+                } icon: {
+                    Image(systemName: "doc.on.doc")
+                }
+            }
+        }
+
+        private func deleteAction(
+            _ id: NoteID, title: LocalizedStringKey = "Delete note", action: @escaping (NoteID) -> Void
+        ) -> some View {
+            Button(role: .destructive) {
+                action(id)
+            } label: {
+                Label {
+                    Text(title, bundle: .module)
+                } icon: {
+                    Image(systemName: "trash")
+                }
+            }
+        }
+    }
+
+    private struct StreamNoteShare: Transferable {
+        let id: NoteID
+        let stream: StreamViewModel
+
+        static var transferRepresentation: some TransferRepresentation {
+            DataRepresentation(exportedContentType: .utf8PlainText) { item in
+                try await Data(item.stream.shareableText(of: item.id).utf8)
+            }
         }
     }
 #endif

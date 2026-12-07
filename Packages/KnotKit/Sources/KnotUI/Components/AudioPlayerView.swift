@@ -41,43 +41,26 @@ public struct AudioPlayerView: View {
 
     public var body: some View {
         let (at, of) = position
-        #if os(iOS)
-            let layout =
-                typeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.space1))
-                : AnyLayout(HStackLayout(spacing: theme.spacing.regular))
-            layout {
-                HStack(spacing: theme.spacing.regular) {
-                    playButton
-                    playbackTrack(at: at, length: of)
-                }
-                time(at: at, of: of)
-            }
-        #else
+        let layout =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.space1))
+            : AnyLayout(HStackLayout(spacing: theme.spacing.regular))
+        layout {
             HStack(spacing: theme.spacing.regular) {
                 playButton
-                #if !os(watchOS) && !os(tvOS)
-                    Slider(
-                        value: Binding(
-                            get: { seconds(at) },
-                            set: { onSeek(.milliseconds(Int64($0 * 1000))) }),
-                        in: 0...max(seconds(of), 0.001)
-                    )
-                    .accessibilityLabel(Text("Position", bundle: .module))
-                    .accessibilityValue(Text(ClockText.of(at)))
+                #if os(iOS) || os(macOS)
+                    playbackTrack(at: at, length: of)
                 #endif
-                time(at: at, of: of)
             }
-        #endif
+            time(at: at, of: of)
+        }
     }
 
     private var playButton: some View {
         Button(action: onToggle) {
             Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                #if os(iOS)
-                    .frame(minWidth: theme.sizes.hitTarget, minHeight: theme.sizes.hitTarget)
-                    .contentShape(.rect)
-                #endif
+                .frame(minWidth: controlSize, minHeight: controlSize)
+                .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isPlaying ? Text("Pause", bundle: .module) : Text("Play", bundle: .module))
@@ -92,7 +75,15 @@ public struct AudioPlayerView: View {
             .accessibilityHidden(true)
     }
 
-    #if os(iOS)
+    private var controlSize: CGFloat {
+        #if os(macOS)
+            theme.sizes.hitTargetMac
+        #else
+            theme.sizes.hitTarget
+        #endif
+    }
+
+    #if os(iOS) || os(macOS)
         private func playbackTrack(at position: Duration, length: Duration) -> some View {
             let total = seconds(length)
             let elapsed = seconds(position)
@@ -117,12 +108,19 @@ public struct AudioPlayerView: View {
                         seek(at: tap.location.x, width: geometry.size.width, total: total)
                     }
                 )
-                .gesture(
-                    HorizontalSeekPan { x in
-                        seek(at: x, width: geometry.size.width, total: total)
-                    })
+                #if os(iOS)
+                    .gesture(
+                        HorizontalSeekPan { x in
+                            seek(at: x, width: geometry.size.width, total: total)
+                        })
+                #else
+                    .gesture(
+                        DragGesture().onChanged { drag in
+                            seek(at: drag.location.x, width: geometry.size.width, total: total)
+                        })
+                #endif
             }
-            .frame(height: theme.sizes.hitTarget)
+            .frame(height: controlSize)
             .accessibilityElement(children: .ignore)
             .accessibilityIdentifier("recording.position")
             .accessibilityLabel(Text("Position", bundle: .module))
@@ -130,16 +128,30 @@ public struct AudioPlayerView: View {
                 Text(state == .empty ? ClockText.of(length) : "\(ClockText.of(position)) / \(ClockText.of(length))")
             )
             .accessibilityAdjustableAction { direction in
-                let target: Double
                 switch direction {
-                case .increment: target = elapsed + 5
-                case .decrement: target = elapsed - 5
-                @unknown default: return
+                case .increment: seek(to: elapsed + 5, total: total)
+                case .decrement: seek(to: elapsed - 5, total: total)
+                @unknown default: break
                 }
-                guard total > 0 else { return }
-                onSeek(.seconds(min(max(target, 0), total)))
             }
+            #if os(macOS)
+                .focusable()
+                .onKeyPress(.leftArrow) {
+                    seek(to: elapsed - 5, total: total)
+                    return .handled
+                }
+                .onKeyPress(.rightArrow) {
+                    seek(to: elapsed + 5, total: total)
+                    return .handled
+                }
+            #endif
         }
+
+        private func seek(to seconds: Double, total: Double) {
+            guard total > 0 else { return }
+            onSeek(.seconds(min(max(seconds, 0), total)))
+        }
+
         private func seek(at x: CGFloat, width: CGFloat, total: Double) {
             guard total > 0, width > 0 else { return }
             let fraction = min(max(x / width, 0), 1)
