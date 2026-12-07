@@ -84,15 +84,15 @@
         private func waitForFocus(on expected: Detail) async -> Bool {
             let clock = ContinuousClock()
             let deadline = clock.now + .seconds(10)
-            while focusedDetail != expected {
+            while true {
                 if Task.isCancelled || clock.now >= deadline { return false }
+                if focusedDetail == expected { return true }
                 do {
                     try await Task.sleep(for: .milliseconds(20))
                 } catch {
                     return false
                 }
             }
-            return true
         }
 
         private func seedLine(
