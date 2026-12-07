@@ -145,20 +145,23 @@
                 }
             case .englishVariant:
                 #if os(iOS)
-                    if dynamicTypeSize.isAccessibilitySize {
-                        englishPicker(row.title)
-                            .pickerStyle(.navigationLink)
-                            .accessibilityValue(Text(SettingsViewModel.label(of: model.settings.englishVariant)))
-                    } else {
-                        LabeledContent {
-                            englishPicker(row.title)
-                                .pickerStyle(.menu)
-                                .labelsHidden()
-                                .accessibilityLabel(Text(row.title))
-                                .accessibilityValue(Text(SettingsViewModel.label(of: model.settings.englishVariant)))
-                        } label: {
-                            Text(row.title).accessibilityHidden(true)
+                    LabeledContent {
+                        Group {
+                            if dynamicTypeSize.isAccessibilitySize {
+                                englishPicker(row.title).pickerStyle(.navigationLink)
+                            } else {
+                                englishPicker(row.title).pickerStyle(.menu)
+                            }
                         }
+                        .labelsHidden()
+                        .accessibilityLabel(Text(row.title))
+                        .accessibilityValue(Text(SettingsViewModel.label(of: model.settings.englishVariant)))
+                    } label: {
+                        // At accessibility sizes the navigation picker supplies its own visible title.
+                        Text(row.title)
+                            .accessibilityHidden(true)
+                            .opacity(dynamicTypeSize.isAccessibilitySize ? 0 : 1)
+                            .frame(height: dynamicTypeSize.isAccessibilitySize ? 0 : nil)
                     }
                 #else
                     englishPicker(row.title)
