@@ -47,6 +47,42 @@ import Testing
         #expect(model.undoOffer == nil)
     }
 
+    @Test func unchangedFieldCallbacksPreserveInFlightAndActiveUndoOffers() async throws {
+        let rig = StoreRig()
+        let (note, first, second) = try await twoCaptures(rig)
+        let model = rig.open(note)
+
+        // Move before refresh() populates record, and deliver a no-op empty field callback
+        // while the queued move is still in flight (as macOS TextField bindings can do on focus).
+        model.moveToOwnNote(second)
+        model.fieldChanged("")
+        await settled(model)
+        guard case .moved(let moved, _) = model.undoOffer else {
+            Issue.record("No-op empty fieldChanged dropped the in-flight move undo offer.")
+            return
+        }
+        #expect(moved == second)
+
+        // An unchanged callback after the offer appears must keep it alive too.
+        model.fieldChanged("")
+        #expect(model.undoOffer != nil)
+
+        // Real typing still dismisses the undo offer immediately.
+        model.fieldChanged("next thought")
+        #expect(model.undoOffer == nil)
+        await settled(model)
+
+        // Unchanged non-empty callbacks likewise leave a later undo offer intact.
+        model.delete(first)
+        model.fieldChanged("next thought")
+        await settled(model)
+        #expect(model.undoOffer == .deletedSegment(first))
+
+        model.fieldChanged("next thought!")
+        #expect(model.undoOffer == nil)
+        await settled(model)
+    }
+
     @Test("move-action-when-offered", .tags(.named))
     func moveOfferedWhenTheNoteHoldsAnotherCapture() async throws {
         // A note with one capture: the move is not offered, Delete is.
