@@ -21,6 +21,11 @@ targets:
         KNOT_URL_SCHEME_dev: knot-dev
         KNOT_URL_SCHEME_milestone: knot
         KNOT_URL_SCHEME: $(KNOT_URL_SCHEME_$(KNOT_FLAVOUR))
+        # Archive builds SKIP_INSTALL tools into UninstalledProducts and only symlinks them into
+        # BUILT_PRODUCTS_DIR; declare the real binary path so user-script sandboxing allows ditto.
+        KNOT_TOOL_SOURCE_DIR_NO: $(BUILT_PRODUCTS_DIR)
+        KNOT_TOOL_SOURCE_DIR_YES: $(OBJROOT)/UninstalledProducts/$(PLATFORM_NAME)
+        KNOT_TOOL_SOURCE_DIR: $(KNOT_TOOL_SOURCE_DIR_$(DEPLOYMENT_LOCATION))
     dependencies:
       - package: KnotKit
         products: [KnotApp, KnotCore, KnotExport, KnotIntents, KnotUI]
@@ -35,7 +40,7 @@ targets:
     postBuildScripts:
       - name: Embed the knot tool
         inputFiles:
-          - $(BUILT_PRODUCTS_DIR)/$(KNOT_TOOL_FILE)
+          - $(KNOT_TOOL_SOURCE_DIR)/$(KNOT_TOOL_FILE)
         outputFiles:
           - $(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/$(KNOT_TOOL_FILE)
         script: |
@@ -55,7 +60,7 @@ targets:
           destination="$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH"
           mkdir -p "$destination"
           rm -f "$destination/$KNOT_TOOL_FILE"
-          ditto "$BUILT_PRODUCTS_DIR/$KNOT_TOOL_FILE" "$destination/$KNOT_TOOL_FILE"
+          ditto "$KNOT_TOOL_SOURCE_DIR/$KNOT_TOOL_FILE" "$destination/$KNOT_TOOL_FILE"
 
   Knot-macOS-UITests:
     type: bundle.ui-testing

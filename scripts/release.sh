@@ -7,16 +7,15 @@
 #   scripts/release.sh <M1…M7> --commit <sha> --build-number <n> --upload
 #   scripts/release.sh --rehearsal <M1…M7> --build-number <n>
 #
-#   a dry run    the candidate: scripts/milestone-build.sh archives the iPhone app, with its
-#                Watch app and widgets, at the level, from the commit, with the build number
-#                given, signed for development, and makes every check it makes of a build;
+#   a dry run    scripts/milestone-build.sh archives the selected products at the level and
+#                commit named, with the build number given, signed for development;
 #                then every check below on the archive, and a list of what an upload would do.
 #                It prints the names of the variables it would read, never their values. It
 #                contacts what the milestone build contacts, and App Store Connect never.
 #   --validate   the dry run, then the export for App Store Connect with distribution signing,
 #                the checks of what would be uploaded, and App Store Connect's own validation,
 #                with no upload. On the owner's word.
-#   --upload     the validation, then the upload of the file that was checked, once. On the
+#   --upload     validation of all selected products, then one upload per checked file. On the
 #                owner's word, each time.
 #   --rehearsal  for an agent and for the gate: it archives the development flavour, signed by
 #                nothing, at the level and the build number given, from the worktree as it is,
@@ -24,7 +23,7 @@
 #                nothing and contacts nothing: it resolves no package, and refuses when the
 #                pinned checkout under .build/SourcePackages is not there.
 #
-#   --products ios        the default and, until SP-3 reports, the only product
+#   --products ios|mac|both   iOS (the default), macOS, or both
 #   --allow-provisioning-updates
 #                passed to scripts/milestone-build.sh, on the owner's word only
 #
@@ -34,10 +33,10 @@
 #
 # Known, and not defended, by that measure: the key's path held in another variable as well, or
 # of several lines or of three characters, is not masked there; altool's signature is checked
-# once, before the validation; a FAT64 header and code outside Payload/Knot.app are not read; a
+# once, before the validation; code outside the unpacked Knot.app is not read; a
 # profile's malformed values and the entitlement matcher's looser shapes are App Store Connect's
 # validation to judge; a line of the run's own release.log that names a .xcdistributionlogs folder
-# is taken as this run's; a file beside Knot.ipa named with the filter's own suffix, .filtering;
+# is taken as this run's; a file beside an exported product named with the filter's own suffix, .filtering;
 # and a copy of altool's output that fails on the way out after a signal.
 #
 # The App Store Connect key, for --validate and --upload, in three environment variables:
@@ -66,13 +65,13 @@
 # the tree has no committed CloudKit schema file, so every level from M4 on is refused until that
 # file's path is named below; the evidence of each milestone below the level, its annotated tag
 # m<n> at or before the commit, the convention the tag m1 shows; and the App Store icons' sources,
-# which may carry no alpha channel. The checks on the archive, each naming the part that fails:
-# the four parts at their paths, with their identifiers, platforms, device families and the keys
+# which may carry no alpha channel on iOS and watchOS. The checks on the archive, each naming the part that fails:
+# the product's parts at their paths, with their identifiers, platforms, device families and the keys
 # their source Info.plists declare; one version, the candidate's, above 0.2.0, the build number
 # given, one flavour and one level; the Release configuration and the build that .xcode-version
 # pins; no fakes and no debug launch argument; a privacy manifest with the reasons the lint finds
 # needed; the usage strings each part is known to need; ITSAppUsesNonExemptEncryption false; an
-# opaque 1024 by 1024 App Store icon of the set AppIcon for each device family. After the export,
+# opaque 1024 by 1024 App Store icon of the set AppIcon for each iOS and watchOS device family. After the export,
 # on the file that would be uploaded: the same, then every code object's signature verified, loose
 # libraries among them; for each part, a signing certificate its profile lists and one team, the
 # signature's, the profile's and the archive's; the application identifier, the profile's prefix
@@ -80,6 +79,9 @@
 # iCloud in production, the milestone's app group and container, no get-task-allow; and profiles
 # with no device list that allow no debugging and production push. Every inspector's status is
 # read: one that failed is a failure.
+# On macOS, the app contains the independently sandboxed bare CLI with its own embedded
+# Info.plist and no profile (SP-3). The app and GRDB each carry a privacy manifest. The Mac
+# icon can have transparency. The signed installer package is checked before unpacking it.
 #
 # Known, and not checked: that a certificate and a profile are Apple's is App Store Connect's
 # validation to say; the self-test's made-up certificates test the comparison, not the trust. The
@@ -96,7 +98,7 @@
 # folder, .build/release/<mode>-<level>-<commit>-b<n>-<UTC time>-<4 letters>/, with its log,
 # release.log, and its own tmp/, where the tools keep their temporary files. On a signal it ends
 # its children, then cleans, then leaves, a closed output among the signals. On every way out it
-# removes tmp/, filters the files Xcode leaves beside the exported Knot.ipa, and removes the
+# removes tmp/, filters the files Xcode leaves beside the exported products, and removes the
 # distribution logs it can tie to the run, under tmp/ or at the path its xcodebuild printed,
 # keeping a filtered copy in the run's folder when the export or the validation failed or was cut
 # short; a record it cannot read and filter is reported and fails the run. An interrupted
@@ -181,13 +183,12 @@ knot_report() {
 }
 [[ -z $RL_FAIL_LOG ]] || export KNOT_FAIL_LOG=$RL_FAIL_LOG
 
-usage() { sed -n '2,111p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^[^#]/{ /^#/p; }' "$0" | sed 's/^# \{0,1\}//'; }
 usage_fail() { knot_fail "release-usage" "$1" "Run scripts/release.sh --help." "safe" "nothing"; }
 
-# The committed CloudKit schema file, which appears with the production schema (docs/plan/WP-43.md,
-# Failure rules). No document names its path yet (docs/plan/open-points.md, item 1): until the
-# orchestrator names it here, every level that opens sync is refused.
-CLOUDKIT_SCHEMA_FILE=""
+# The committed CloudKit schema file, matching the production schema deployed on
+# iCloud.com.p3ob7o.knot (docs/plan/WP-43.md, Failure rules).
+CLOUDKIT_SCHEMA_FILE="CloudKit/schema.ckdb"
 
 LOG=""
 say() {
@@ -213,22 +214,29 @@ refuse_xcconfig_override() {
 
 # The rehearsal's archive runs in a second process that holds a build slot. It finds its settings
 # in the environment: KNOT_RL_DERIVED, KNOT_RL_ARCHIVE, KNOT_RL_LEVEL, KNOT_RL_BUILD and
-# KNOT_RL_LOG. The development flavour, signed by nothing: no build of release.sh carries the
+# KNOT_RL_LOG, KNOT_RL_PRODUCT and KNOT_RL_MAC_GROUP. The development flavour, signed by nothing: no build of release.sh carries the
 # milestone's identifiers (AGENTS.md). Xcode resolves no package: it takes the pinned checkout
 # that the caller found in .build/SourcePackages, and updates nothing from its remote.
 if [[ ${1:-} == --in-archive ]]; then
     refuse_xcconfig_override
     knot_select_xcode
     XCODEBUILD="$DEVELOPER_DIR/usr/bin/xcodebuild"
+    scheme=Knot-iOS destination=generic/platform=iOS
+    rehearsal_settings=()
+    if [[ $KNOT_RL_PRODUCT == mac ]]; then
+        scheme=Knot-macOS destination=generic/platform=macOS
+        rehearsal_settings=(KNOT_MAC_APP_GROUP_local="$KNOT_RL_MAC_GROUP")
+    fi
     rehearsal_archive() {
         { "$XCODEBUILD" -project "$KNOT_PROJECT" -derivedDataPath "$KNOT_RL_DERIVED" \
             -clonedSourcePackagesDirPath "$KNOT_SOURCE_PACKAGES" -disableAutomaticPackageResolution -skipPackageUpdates \
-            -configuration Release -scheme Knot-iOS -destination generic/platform=iOS \
+            -configuration Release -scheme "$scheme" -destination "$destination" \
+            ${rehearsal_settings[@]+"${rehearsal_settings[@]}"} \
             KNOT_FLAVOUR=dev KNOT_MILESTONE_LEVEL="$KNOT_RL_LEVEL" KNOT_SIGNING=local \
             KNOT_BUILD_NUMBER="$KNOT_RL_BUILD" DEVELOPMENT_TEAM= CODE_SIGNING_ALLOWED=NO \
             COMPILER_INDEX_STORE_ENABLE=NO archive -archivePath "$KNOT_RL_ARCHIVE" 2>&1 | knot_filter_team >>"$KNOT_RL_LOG"; } 2>/dev/null # limit: rehearsal_archive
     }
-    knot_run_limited "The rehearsal's archive of Knot-iOS" "$KNOT_BUILD_LIMIT" rehearsal_archive
+    knot_run_limited "The rehearsal's archive of $scheme" "$KNOT_BUILD_LIMIT" rehearsal_archive
     exit $?
 fi
 
@@ -272,10 +280,10 @@ if [[ $MODE == rehearsal ]]; then
 else
     [[ -n $COMMIT ]] || usage_fail "Name the commit the candidate is made from: --commit <sha>."
 fi
-if [[ $PRODUCTS != ios ]]; then
-    knot_fail "release-mac-sp3" "The Mac app is not released yet: its upload rests on SP-3, whose check in a profile-validated build is still open. Its export, as an installer package, follows SP-3's report in a later pull request." \
-        "Release the iPhone app, with its Watch app and widgets: --products ios, the default." "safe" "nothing"
-fi
+case $PRODUCTS in
+    ios | mac) products=("$PRODUCTS") ;;
+    both) products=(ios mac) ;;
+esac
 LEVEL_NUMBER=${LEVEL#M}
 refuse_xcconfig_override
 # A validation and an upload take their tools from the pinned Xcode, found where .xcode-version
@@ -309,7 +317,7 @@ done
 
 # ------------------------------------------------------------------ signals and the way out
 
-RUN="" TMP="" EXPORT="" EXPORT_MARK="" PHASE="" KEEP_DIAGNOSIS=0 DERIVED=""
+RUN="" TMP="" EXPORT="" EXPORT_MARK="" PHASE="" KEEP_DIAGNOSIS=0 DERIVED="" REHEARSAL_MAC_ACTIVE=0
 
 # Ends every child of this shell, and theirs (knot_end_process).
 end_children() {
@@ -330,7 +338,7 @@ collect_distribution_logs() {
     [[ -n $EXPORT_MARK && -e $EXPORT_MARK ]] || return 0
     local found name file files copy problem=0 failed kept=0
     {
-        find "$TMP/xcode" -maxdepth 1 -name '*.xcdistributionlogs' -print 2>/dev/null || true
+        find "$TMP/xcode" -maxdepth 2 -name '*.xcdistributionlogs' -print 2>/dev/null || true
         sed -n -E 's/.*Created bundle at path "([^"]+\.xcdistributionlogs)".*/\1/p' "$LOG" 2>/dev/null || true
     } | sort -u >"$TMP/distribution-logs" || true
     while IFS= read -r found; do
@@ -338,66 +346,103 @@ collect_distribution_logs() {
         if ((KEEP_DIAGNOSIS)); then
             name="$(basename "$found")"
             failed=0
-            if ! files="$(cd "$found" && find . -type f -print 2>/dev/null)"; then
-                printf 'release: Xcode'"'"'s distribution log %s cannot be read whole: it is left where it is\n' "$name" >&2
+            if ! files="$(cd "$found" 2>/dev/null && find . -type f -print 2>/dev/null)"; then
+                [[ $found != "$RUN"/* || $found == "$TMP"/* ]] || UNFILTERED_KEPT=1
+                printf 'release: Xcode'"'"'s distribution log %s cannot be read whole: it is left where it is\n' "$name" | release_filter >&2
                 problem=1
                 continue
             fi
             while IFS= read -r file; do
                 [[ -n $file ]] || continue
                 copy="$RUN/distribution-logs/$name/$file"
-                mkdir -p "$(dirname "$copy")"
-                if [[ -r $found/$file ]] && release_filter <"$found/$file" >"$copy.partial" 2>/dev/null && mv "$copy.partial" "$copy"; then
+                if {
+                    mkdir -p "$(dirname "$copy")" &&
+                        [[ -r $found/$file ]] &&
+                        release_filter <"$found/$file" >"$copy.partial" &&
+                        mv "$copy.partial" "$copy"
+                } 2>/dev/null; then
                     kept=1
                 else
-                    rm -f "$copy.partial"
-                    printf 'release: %s of Xcode'"'"'s distribution log %s cannot be read and filtered\n' "$file" "$name" >&2
+                    rm -f "$copy.partial" 2>/dev/null || true
+                    printf 'release: %s of Xcode'"'"'s distribution log %s cannot be read and filtered\n' "$file" "$name" | release_filter >&2
                     failed=1
                 fi
             done <<<"$files"
             if ((failed)); then
                 problem=1
-                [[ $found == "$TMP"/* ]] || printf 'release: it is left at %s, unfiltered\n' "$(knot_home_path "$found")" >&2
+                [[ $found != "$RUN"/* || $found == "$TMP"/* ]] || UNFILTERED_KEPT=1
+                [[ $found == "$TMP"/* ]] || printf 'release: it is left at %s, unfiltered\n' "$(knot_home_path "$found")" | release_filter >&2
                 continue
             fi
         fi
-        rm -rf "$found"
+        if ! rm -rf "$found" 2>/dev/null || [[ -e $found ]]; then
+            problem=1
+            if [[ $found == "$TMP"/* ]]; then
+                printf 'release: Xcode'"'"'s distribution log %s could not be removed\n' "$(basename "$found")" | release_filter >&2
+            else
+                [[ $found != "$RUN"/* ]] || UNFILTERED_KEPT=1
+                printf 'release: Xcode'"'"'s distribution log %s could not be removed from %s\n' "$(basename "$found")" "$(knot_home_path "$found")" | release_filter >&2
+            fi
+        fi
     done <"$TMP/distribution-logs"
     ((kept == 0)) || printf 'release: what Xcode wrote of the export, filtered: .build/release/%s/distribution-logs/\n' "$(basename "$RUN")" >&2
     return "$problem"
 }
 
-# The files Xcode leaves beside the exported Knot.ipa, such as DistributionSummary.plist, name
+# The files Xcode leaves beside the exported products, such as DistributionSummary.plist, name
 # the team: each is filtered, through a copy that replaces it. One that cannot be read or
 # filtered is removed and reported, and the function returns 1.
+UNFILTERED_KEPT=0
 scrub_export_files() {
-    [[ -n $EXPORT && -d $EXPORT ]] || return 0
-    local file problem=0
-    if ! find "$EXPORT" -type f ! -path "$EXPORT/Knot.ipa" ! -name '*.filtering' -print0 >"$TMP/sidecars" 2>/dev/null; then
-        printf 'release: the files beside Knot.ipa cannot be listed whole\n' >&2
-        return 1
+    [[ -n $EXPORT && -d $RUN/export ]] || return 0
+    local file problem=0 label="Knot.ipa"
+    [[ $PRODUCTS == ios ]] || label="the exported deliverables"
+    if ! find "$RUN/export" -type f ! -path "$RUN/export/Knot.ipa" ! -path "$RUN/export/Knot.pkg" \
+        ! -path "$RUN/export/ios/Knot.ipa" ! -path "$RUN/export/mac/Knot.pkg" ! -name '*.filtering' -print0 >"$TMP/sidecars" 2>/dev/null; then
+        UNFILTERED_KEPT=1
+        problem=1
+        printf 'release: the files beside %s cannot be listed whole: unfiltered files may remain on disk\n' "$label" >&2
     fi
     while IFS= read -r -d '' file; do
-        if [[ -r $file ]] && release_filter <"$file" >"$file.filtering" 2>/dev/null && mv "$file.filtering" "$file"; then
+        if { [[ -r $file ]] && release_filter <"$file" >"$file.filtering" && mv "$file.filtering" "$file"; } 2>/dev/null; then
             continue
         fi
-        rm -f "$file.filtering" "$file"
-        printf 'release: %s, beside Knot.ipa, cannot be read and filtered: it is removed\n' "$(basename "$file")" >&2
+        rm -f "$file.filtering" "$file" 2>/dev/null || true
+        if [[ ! -e $file && ! -L $file ]]; then
+            printf 'release: %s, beside %s, cannot be read and filtered: it is removed\n' "$(basename "$file")" "$label" | release_filter >&2
+        else
+            UNFILTERED_KEPT=1
+            printf 'release: %s, beside %s, cannot be read and filtered and could not be removed: it remains on disk\n' "$(basename "$file")" "$label" | release_filter >&2
+        fi
         problem=1
     done <"$TMP/sidecars"
     return "$problem"
 }
 
 UPLOAD_REPORTED=0
+UPLOADED_FILES=()
 # The sentence on a retry, once the upload has started and its outcome is not recorded.
 # It reaches the run's release.log first, then the terminal and the failure log.
 RETRY_SENTENCE=""
 report_upload_unfinished() {
-    [[ $PHASE == upload && $UPLOAD_REPORTED != 1 ]] || return 0
-    local what="The upload of build $BUILD was cut short before its outcome was recorded: it may have reached App Store Connect. It was not retried."
-    log_line "FAIL  release-upload-interrupted: $what $RETRY_SENTENCE" || true
+    [[ ( $PHASE == upload || $PHASE == between-uploads ) && $UPLOAD_REPORTED != 1 ]] || return 0
+    local prior="" what="" retry="$RETRY_SENTENCE"
+    if [[ $PHASE == between-uploads ]]; then
+        local already="${UPLOADED_FILES[*]}"
+        local remaining="${artifacts[${#UPLOADED_FILES[@]}]##*/}"
+        what="The run was cut short before uploading build $BUILD in $remaining. Already uploaded in this run: $already. Nothing more was sent to App Store Connect."
+        retry="Check App Store Connect for build $BUILD of $already; with the owner's word, retry only the remaining product ($remaining) with a build number App Store Connect has not taken."
+        log_line "FAIL  release-upload-interrupted: $what $retry" || true
+        UPLOAD_REPORTED=1
+        knot_report "release-upload-interrupted" "$what" "$retry" \
+            "unsafe" "App Store Connect already received $already; the run's folder holds the export" || true
+        return 0
+    fi
+    ((${#UPLOADED_FILES[@]} == 0)) || prior=" Already uploaded in this run: ${UPLOADED_FILES[*]}."
+    what="The upload of build $BUILD in $filename was cut short before its outcome was recorded: it may have reached App Store Connect.${prior} It was not retried."
+    log_line "FAIL  release-upload-interrupted: $what $retry" || true
     UPLOAD_REPORTED=1
-    knot_report "release-upload-interrupted" "$what" "$RETRY_SENTENCE" \
+    knot_report "release-upload-interrupted" "$what" "$retry" \
         "unsafe" "the upload may have reached App Store Connect; the run's folder holds the export" || true
 }
 
@@ -408,14 +453,27 @@ finish() {
     report_upload_unfinished
     collect_distribution_logs || record=1
     scrub_export_files || record=1
+    if ((REHEARSAL_MAC_ACTIVE)); then knot_unregister_apps "$RUN" >/dev/null 2>&1 || true; fi
     if [[ -n $DERIVED && -d $DERIVED ]]; then
         knot_unregister_apps "$DERIVED" >/dev/null 2>&1 || true
-        rm -rf "$DERIVED"
+        rm -rf "$DERIVED" 2>/dev/null || true
     fi
-    [[ -z $TMP ]] || rm -rf "$TMP"
+    if [[ -n $TMP ]]; then
+        rm -rf "$TMP" 2>/dev/null || true
+        if [[ -e $TMP ]]; then
+            record=1
+            UNFILTERED_KEPT=1
+            printf 'release: temporary folder %s could not be removed: unfiltered files may remain on disk\n' "$(basename "$TMP")" | release_filter >&2
+        fi
+    fi
     if ((record)); then
-        knot_report "release-record" "A record of the export could not be read and filtered: each is named above." \
-            "Read what is named. Nothing unfiltered is kept in the run's folder." "safe" "the run's folder" || true
+        if ((UNFILTERED_KEPT)); then
+            knot_report "release-record" "A record of the export could not be read and filtered, and unfiltered files may remain in the run's folder: each is named above." \
+                "Read what is named and remove any remaining unfiltered file from the run's folder." "safe" "the run's folder" || true
+        else
+            knot_report "release-record" "A record of the export could not be read and filtered: each is named above." \
+                "Read what is named. Nothing unfiltered is kept in the run's folder." "safe" "the run's folder" || true
+        fi
         ((status != 0)) || status=1
     fi
     exit "$status"
@@ -432,7 +490,7 @@ on_signal() {
             cp "$TMP/altool.out" "$RUN/$PHASE.log" 2>/dev/null || true ;;
     esac
     case $PHASE in
-        upload) report_upload_unfinished ;;
+        upload | between-uploads) report_upload_unfinished ;;
         validate)
             knot_report "release-validation-interrupted" "App Store Connect's validation was cut short by a signal. Nothing was uploaded. What altool said is in the run's validate.log." \
                 "Make a new run: a run is never resumed." "safe" "the run's folder" || true ;;
@@ -473,6 +531,11 @@ XCODEBUILD="$DEVELOPER_DIR/usr/bin/xcodebuild"
 ALTOOL="$DEVELOPER_DIR/usr/bin/altool"
 NM="$(xcrun --find nm 2>/dev/null)" || knot_fail "release-tool" "The pinned Xcode gives no nm." "Run the Xcode once to finish its installation." "safe" "nothing"
 
+if [[ $PRODUCTS != ios ]]; then
+    OTOOL="$(xcrun --find otool)" && LIPO="$(xcrun --find lipo)" ||
+        knot_fail "release-tool" "The pinned Xcode gives no otool or lipo." "Finish installing the pinned Xcode." "safe" "nothing"
+fi
+
 if [[ $MODE == rehearsal ]]; then
     COMMIT_NAMED=""
     AT="$(git -C "$KNOT_ROOT" rev-parse HEAD)"
@@ -486,9 +549,9 @@ fi
 # Reads a file of the tree: of the commit named, or, for a rehearsal, of the worktree as it is.
 # A symbolic link is followed inside the tree. With png it prints, for each PNG file of a folder,
 # its path, its colour type and whether it holds a tRNS chunk, tab-separated. Any failure to read
-# exits non-zero.
+# exits non-zero. With mac-png, ImageIO reads every PNG and checks the App Store icon size.
 read -r -d '' TREE_PY <<'PY' || true
-import os, posixpath, struct, subprocess, sys
+import os, posixpath, re, struct, subprocess, sys, tempfile
 root, commit, command, path = sys.argv[1:5]
 
 def git(*args):
@@ -530,6 +593,25 @@ if command == "cat":
     if data is None:
         sys.exit(1)
     sys.stdout.buffer.write(data)
+elif command == "mac-png":
+    large = path + "/icon_512x512@2x.png"
+    paths = [p for p in listing(path) if p.endswith(".png")]
+    if large not in paths:
+        sys.exit("icons: %s is missing" % large)
+    for p in paths:
+        with tempfile.NamedTemporaryFile(suffix=".png") as f:
+            data = read(p)
+            if not data or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                sys.exit("icons: %s is not a PNG" % p)
+            f.write(data)
+            f.flush()
+            result = subprocess.run(["/usr/bin/sips", "-g", "format", "-g", "pixelWidth", "-g", "pixelHeight", f.name],
+                                    capture_output=True, text=True)
+            fields = dict(re.findall(r"^\s+(\w+): (.+)$", result.stdout, re.M))
+            if result.returncode or fields.get("format") != "png":
+                sys.exit("icons: %s is not a readable PNG" % p)
+            if p == large and (fields.get("pixelWidth"), fields.get("pixelHeight")) != ("1024", "1024"):
+                sys.exit("icons: %s is not 1024 by 1024" % p)
 elif command == "png":
     for p in listing(path):
         if not p.endswith(".png"):
@@ -568,7 +650,18 @@ MILESTONE_BUNDLE="$(setting KNOT_BUNDLE_ID_milestone)"
     knot_fail "release-identifiers" "Apps/Config/Identifiers.xcconfig at ${AT:0:12} does not give the $FAMILY family's bundle ID, app group and iCloud container, and the version." \
         "Read the file: KNOT_BUNDLE_ID_$FAMILY, KNOT_APP_GROUP_$FAMILY, KNOT_CLOUD_CONTAINER_$FAMILY and KNOT_MARKETING_VERSION." "safe" "nothing"
 
-say "$MODE of $LEVEL, build number $BUILD, at ${AT:0:12}$( [[ $MODE == rehearsal ]] && echo ", the worktree as it is"), $(knot_xcode_label) at $(knot_home_path "${DEVELOPER_DIR%/Contents/Developer}")"
+if [[ $PRODUCTS != ios ]]; then
+    WANT_MAC_GROUP="$(setting "KNOT_MAC_APP_GROUP_$FAMILY")"
+    if [[ $MODE == rehearsal ]]; then
+        WANT_MAC_GROUP=${WANT_MAC_GROUP#'$(TeamIdentifierPrefix)'}
+    elif [[ $WANT_MAC_GROUP == '$(KNOT_APP_GROUP_milestone)' ]]; then
+        WANT_MAC_GROUP=$WANT_GROUP
+    fi
+    [[ $WANT_MAC_GROUP =~ ^[A-Za-z0-9.-]+$ ]] ||
+        knot_fail "release-identifiers" "The Mac app group for $FAMILY cannot be resolved." "Read Apps/Config/Identifiers.xcconfig." "safe" "nothing"
+fi
+
+say "$MODE of $LEVEL for $PRODUCTS, build number $BUILD, at ${AT:0:12}$( [[ $MODE == rehearsal ]] && echo ", the worktree as it is"), $(knot_xcode_label) at $(knot_home_path "${DEVELOPER_DIR%/Contents/Developer}")"
 
 # The level. Sync opens at the level that KnotCore's Feature.opensAt gives it, read from the
 # tree; a level at or above it needs the committed CloudKit schema file, since a TestFlight build
@@ -616,31 +709,40 @@ fi
 
 # The App Store icons' sources: a PNG of an iPhone's or a Watch's icon set may carry no alpha
 # channel, which App Store Connect refuses; the compiled catalogue no longer shows the source's.
-icons_ok=1
-for set in Apps/iOS/Assets.xcassets/AppIcon.appiconset Apps/watchOS/Assets.xcassets/AppIcon.appiconset; do
-    if ! pngs="$(tree png "$set" 2>/dev/null)"; then
-        refuse "icons: the PNG files of $set cannot be read"
-        icons_ok=0
-        continue
-    fi
-    found=0
-    while IFS=$'\t' read -r png ctype trns; do
-        [[ -n $png ]] || continue
-        found=1
-        if [[ $ctype == "not a PNG" ]]; then
-            refuse "icons: $png is not a PNG"
+if [[ $PRODUCTS != mac ]]; then
+    icons_ok=1
+    for set in Apps/iOS/Assets.xcassets/AppIcon.appiconset Apps/watchOS/Assets.xcassets/AppIcon.appiconset; do
+        if ! pngs="$(tree png "$set" 2>/dev/null)"; then
+            refuse "icons: the PNG files of $set cannot be read"
             icons_ok=0
-        elif [[ $ctype == 4 || $ctype == 6 || $trns == 1 ]]; then
-            refuse "icons: $png carries an alpha channel, which App Store Connect refuses in an App Store icon"
+            continue
+        fi
+        found=0
+        while IFS=$'\t' read -r png ctype trns; do
+            [[ -n $png ]] || continue
+            found=1
+            if [[ $ctype == "not a PNG" ]]; then
+                refuse "icons: $png is not a PNG"
+                icons_ok=0
+            elif [[ $ctype == 4 || $ctype == 6 || $trns == 1 ]]; then
+                refuse "icons: $png carries an alpha channel, which App Store Connect refuses in an App Store icon"
+                icons_ok=0
+            fi
+        done <<<"$pngs"
+        if ((found == 0)); then
+            refuse "icons: $set holds no PNG"
             icons_ok=0
         fi
-    done <<<"$pngs"
-    if ((found == 0)); then
-        refuse "icons: $set holds no PNG"
-        icons_ok=0
+    done
+    ((icons_ok == 0)) || say "ok    icons: the iPhone's and the Watch's icon sources carry no alpha channel"
+fi
+if [[ $PRODUCTS != ios ]]; then
+    if mac_icons="$(tree mac-png Apps/macOS/Assets.xcassets/AppIcon.appiconset 2>&1)"; then
+        say "ok    icons: the Mac icon sources are PNGs and include the 1024 by 1024 icon"
+    else
+        refuse "$mac_icons"
     fi
-done
-((icons_ok == 0)) || say "ok    icons: the iPhone's and the Watch's icon sources carry no alpha channel"
+fi
 
 # The key: three variables, read for their forms and nothing else, and never printed. The dry run
 # reads them only to say which are set.
@@ -723,27 +825,37 @@ for pin in json.load(open(sys.argv[1])).get("pins", []):
     # The project is generated afresh, and the team's configuration is left as it is linked.
     rm -rf "$KNOT_PROJECT"
     (cd "$KNOT_ROOT" && "$KNOT_XCODEGEN_PATH" generate --spec project.yml --quiet)
-    ARCHIVE="$RUN/Knot-ios.xcarchive"
-    derived="$RUN/DerivedData"
-    DERIVED=$derived
-    say "archiving Knot-iOS, Release, the development flavour, $LEVEL, build number $BUILD, signed by nothing, in fresh derived data"
-    status=0
-    waited env KNOT_RL_DERIVED="$derived" KNOT_RL_ARCHIVE="$ARCHIVE" KNOT_RL_LEVEL="$LEVEL" KNOT_RL_BUILD="$BUILD" \
-        KNOT_RL_LOG="$RUN/archive.log" "$KNOT_SCRIPTS/build-slot.sh" run --label "release rehearsal" -- "$KNOT_SCRIPTS/release.sh" --in-archive ||
-        status=$?
-    knot_unregister_apps "$RUN" || say "$(knot_unregister_report "$RUN")"
-    rm -rf "$derived"
-    if ((status != 0)); then
-        grep -E 'error:|BUILD FAILED|ARCHIVE FAILED|did not end within' "$RUN/archive.log" 2>/dev/null | tail -n 10 | sed 's/^/    /' | logged --show || true
-        knot_fail "release-rehearsal-archive" "The rehearsal's archive failed. Its log is .build/release/$(basename "$RUN")/archive.log." \
-            "Read the log." "safe" "the run's folder"
-    fi
+    for product in "${products[@]}"; do
+        ARCHIVE="$RUN/Knot-$product.xcarchive"
+        derived="$RUN/DerivedData"
+        DERIVED=$derived
+        say "archiving $product, Release, the development flavour, $LEVEL, build number $BUILD, signed by nothing, in fresh derived data"
+        [[ $product != mac ]] || REHEARSAL_MAC_ACTIVE=1
+        status=0
+        waited env KNOT_RL_DERIVED="$derived" KNOT_RL_ARCHIVE="$ARCHIVE" KNOT_RL_LEVEL="$LEVEL" KNOT_RL_BUILD="$BUILD" \
+            KNOT_RL_PRODUCT="$product" KNOT_RL_MAC_GROUP="${WANT_MAC_GROUP:-}" KNOT_RL_LOG="$RUN/archive.log" "$KNOT_SCRIPTS/build-slot.sh" run --label "release rehearsal" -- "$KNOT_SCRIPTS/release.sh" --in-archive ||
+            status=$?
+        if ! knot_unregister_apps "$RUN"; then
+            say "$(knot_unregister_report "$RUN")"
+            if [[ $product == mac ]] && knot_registered_under "$RUN"; then
+                knot_fail "release-unregister" "The Mac rehearsal could not clear its LaunchServices registrations." \
+                    "Read the registration failure above." "safe" "the run's folder"
+            fi
+        fi
+        REHEARSAL_MAC_ACTIVE=0
+        rm -rf "$derived"
+        if ((status != 0)); then
+            grep -E 'error:|BUILD FAILED|ARCHIVE FAILED|did not end within' "$RUN/archive.log" 2>/dev/null | tail -n 10 | sed 's/^/    /' | logged --show || true
+            knot_fail "release-rehearsal-archive" "The rehearsal's archive failed. Its log is .build/release/$(basename "$RUN")/archive.log." \
+                "Read the log." "safe" "the run's folder"
+        fi
+    done
 else
-    say "the candidate: scripts/milestone-build.sh $LEVEL --commit ${AT:0:12} --products ios --archive, build number $BUILD"
+    say "the candidate: scripts/milestone-build.sh $LEVEL --commit ${AT:0:12} --products $PRODUCTS --archive, build number $BUILD"
     options=()
     ((PROVISIONING == 0)) || options+=(--allow-provisioning-updates)
     candidate() {
-        "$KNOT_SCRIPTS/milestone-build.sh" "$LEVEL" --commit "$AT" --products ios --archive "$RUN/candidate" \
+        "$KNOT_SCRIPTS/milestone-build.sh" "$LEVEL" --commit "$AT" --products "$PRODUCTS" --archive "$RUN/candidate" \
             --build-number "$BUILD" ${options[@]+"${options[@]}"} 2>&1 | logged --show
     }
     status=0
@@ -752,11 +864,7 @@ else
         knot_fail "release-candidate" "The milestone build of the candidate failed, as it said above." \
             "Read its lines, above and in .build/release/$(basename "$RUN")/release.log; once its build had started, the build's own log is in .build/release/$(basename "$RUN")/candidate/." "safe" "the run's folder"
     fi
-    ARCHIVE="$RUN/candidate/Knot-ios.xcarchive"
 fi
-APP="$ARCHIVE/Products/Applications/Knot.app"
-[[ -d $APP ]] || knot_fail "release-no-archive" "The archive holds no app at $(basename "$ARCHIVE")/Products/Applications/Knot.app." \
-    "Read the archive's log in the run's folder." "safe" "the run's folder"
 
 # ------------------------------------------------------------------ the checks on a product
 
@@ -804,6 +912,8 @@ base, group, container = a["bundle"], a["group"], a["container"]
 flavour, level, build, version, xcode = a["flavour"], a["level"], a["build"], a["version"], a["xcode"]
 reasons = json.loads(a["reasons"])
 NM, ASSETUTIL, CODESIGN, SECURITY = a["nm"], a["assetutil"], a["codesign"], a["security"]
+mac = a["product"] == "mac"
+tool = os.path.join(app, "Contents", "MacOS", a["tool"])
 root = os.path.dirname(app)
 failures = 0
 # The four parts of the upload: role, path inside the app, bundle ID suffix, platform, the tree's
@@ -815,6 +925,8 @@ ROLES = [
     ("watch-widget", "Watch/Knot.app/PlugIns/Widgets-watchOS.appex", ".watchkitapp.widgets", "watchos",
      "Apps/Extensions/Widgets-watchOS/PrivacyInfo.xcprivacy", []),
 ]
+if mac:
+    ROLES = [("app", "", "", "macosx", "Apps/macOS/PrivacyInfo.xcprivacy", ["NSMicrophoneUsageDescription"])]
 # A help that can miss: the Objective-C classes whose use asks for a protected resource, and the
 # usage strings any one of which the part's Info.plist must then hold.
 USAGE = [
@@ -842,7 +954,10 @@ REQUIRED_KEYS = {"app": ["KnotAppGroup", "KnotCloudContainer"], "widget": ["Knot
                  "watch-widget": ["KnotAppGroup"]}
 FAMILIES = {"app": [1, 2], "widget": [1, 2], "watch": [4], "watch-widget": [4]}
 ICON_SET = "AppIcon"
-MACHO = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xcf"}
+MACHO = {
+    bytes.fromhex(magic) for magic in
+    ("feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca")
+}
 # Entitlement values that may be printed: none holds the team's ID.
 PRINTABLE = {"aps-environment", "com.apple.developer.icloud-container-environment",
              "com.apple.developer.icloud-container-identifiers", "com.apple.security.application-groups",
@@ -893,6 +1008,35 @@ parts.sort()
 roles = {name: os.path.join(app, path) if path else app for name, path, *_ in ROLES}
 role_of = {path: name for name, path in roles.items()}
 
+def check_tool_plist():
+    try:
+        if not os.path.isfile(tool) or os.path.islink(tool):
+            raise ValueError
+        architectures = run([a["lipo"], "-archs", tool])
+        archs = architectures.stdout.decode("ascii").split()
+        if architectures.returncode or not archs:
+            raise ValueError
+        for arch in archs:
+            result = run([a["otool"], "-arch", arch, "-P", tool])
+            if result.returncode:
+                raise ValueError
+            header = b"(__TEXT,__info_plist) section\n"
+            _, found, data = result.stdout.partition(header)
+            if not found:
+                raise ValueError
+            i = plistlib.loads(data.rstrip(b"\0\r\n"))
+            if not isinstance(i, dict):
+                raise ValueError
+            if flavour == "dev" and i.get("CFBundleIdentifier") == a["milestone_bundle"] + ".cli":
+                fail("roles", rel(tool), "release-rehearsal-identifiers: the embedded tool carries the milestone bundle ID")
+            for key, expected in (("CFBundleIdentifier", base + ".cli"), ("CFBundleShortVersionString", version),
+                                  ("CFBundleVersion", build), ("KnotFlavour", flavour), ("KnotMilestoneLevel", level),
+                                  ("KnotAppGroup", group), ("KnotSyncAvailable", a["sync_available"])):
+                if i.get(key) != expected:
+                    fail("roles", rel(tool), "%s in its embedded Info.plist (%s) does not match %s" % (key, arch, expected))
+    except (ValueError, plistlib.InvalidFileException, OSError):
+        fail("roles", rel(tool), "the bare Mach-O tool or its embedded __TEXT,__info_plist cannot be read")
+
 def check_roles():
     before = failures
     if unreadable:
@@ -925,14 +1069,23 @@ def check_roles():
         for key in REQUIRED_KEYS[name]:
             if key not in i:
                 fail("roles", rel(part), "no %s, which its source Info.plist declares" % key)
-        if i.get("UIDeviceFamily") != FAMILIES[name]:
+        if mac:
+            for key in ("LSApplicationCategoryType", "CFBundleDisplayName"):
+                if not (isinstance(i.get(key), str) and i[key].strip()):
+                    fail("roles", rel(part), "no %s" % key)
+        elif i.get("UIDeviceFamily") != FAMILIES[name]:
             fail("roles", rel(part), "device families %s, not %s" % (i.get("UIDeviceFamily"), FAMILIES[name]))
     for part in parts:
         if part not in role_of:
-            fail("roles", rel(part), "a part the release does not know: the upload holds the app, its widgets, the Watch app and its widgets alone")
+            fail("roles", rel(part), "a part the release does not know: unexpected app or extension bundle")
+    if mac:
+        check_tool_plist()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version) or tuple(int(n) for n in version.split(".")) <= (0, 2, 0):
         fail("roles", rel(app), "the candidate's version %s is not three numbers above 0.2.0, the retired app's" % version)
-    if failures == before:
+    if failures == before and mac:
+        ok("roles", "the Mac app and bare tool at their paths, of %s, %s (%s), flavour %s, level %s" %
+           (base, version, build, flavour, level))
+    elif failures == before:
         ok("roles", "the app, its widgets, the Watch app and its widgets, at their paths, of %s, %s (%s), flavour %s, level %s; the extensions that name no level: %s" % (
             base, version, build, flavour, level,
             ", ".join(rel(p) for p in parts if "KnotMilestoneLevel" not in (info(p) or {})) or "none"))
@@ -970,7 +1123,7 @@ def check_privacy():
     before = failures
     for name, _, _, _, manifest_path, _ in ROLES:
         part = roles[name]
-        path = os.path.join(part, "PrivacyInfo.xcprivacy")
+        path = os.path.join(part, "Contents/Resources" if mac else "", "PrivacyInfo.xcprivacy")
         manifest = plist_of(path) if os.path.isfile(path) else None
         if not isinstance(manifest, dict):
             fail("privacy", rel(part), "no privacy manifest, PrivacyInfo.xcprivacy, that reads as a plist")
@@ -984,7 +1137,13 @@ def check_privacy():
         for category in reasons.get(manifest_path, []):
             if category not in declared:
                 fail("privacy", rel(part), "its privacy manifest gives no reason for %s, which the lint finds in the reach of %s" % (category, manifest_path))
-    if failures == before:
+    if mac:
+        grdb = os.path.join(app, "Contents/Resources/GRDB_GRDB.bundle/Contents/Resources/PrivacyInfo.xcprivacy")
+        if not isinstance(plist_of(grdb), dict):
+            fail("privacy", rel(grdb), "no GRDB privacy manifest that reads as a plist")
+    if failures == before and mac:
+        ok("privacy", "the Mac app declares no tracking or collected data and all required reasons, and GRDB has its manifest")
+    elif failures == before:
         ok("privacy", "a privacy manifest in each of its 4 parts, declaring no tracking, no collected data, and a reason for every required-reason API the lint finds in its reach")
 
 def macho_files():
@@ -1024,6 +1183,11 @@ def check_usage():
             fail("usage", rel(part), "no Mach-O file of it could be read")
         i = info(part) or {}
         for what, classes, keys in USAGE:
+            # AVCaptureDevice also handles the Mac settings' audio authorization.
+            # An audio-only media type import does not by itself indicate camera use.
+            if (mac and what == "the camera" and "_AVMediaTypeAudio" in symbols[part]
+                    and "_AVMediaTypeVideo" not in symbols[part]):
+                classes = ["AVCaptureSession"]
             uses = [c for c in classes if "_OBJC_CLASS_$_" + c in symbols[part]]
             if not uses:
                 continue
@@ -1047,7 +1211,37 @@ def check_encryption():
     if failures == before:
         ok("encryption", "ITSAppUsesNonExemptEncryption false in each of its %d apps" % len(apps))
 
+def check_mac_icon():
+    i = info(app) or {}
+    name, file = i.get("CFBundleIconName"), i.get("CFBundleIconFile")
+    if name != ICON_SET and file not in (ICON_SET, ICON_SET + ".icns"):
+        fail("icons", rel(app), "its Info.plist names no AppIcon set or file")
+        return
+    resources = os.path.join(app, "Contents", "Resources")
+    icns = os.path.join(resources, ICON_SET + ".icns")
+    car = os.path.join(resources, "Assets.car")
+    if file in (ICON_SET, ICON_SET + ".icns") and os.path.isfile(icns):
+        result = run(["/usr/bin/sips", "-g", "format", icns])
+        if result.returncode == 0 and b"format: icns" in result.stdout:
+            ok("icons", "the Mac AppIcon.icns is readable")
+            return
+    if name == ICON_SET and os.path.isfile(car):
+        result = run([ASSETUTIL, "--info", car])
+        try:
+            if result.returncode == 0 and any(
+                isinstance(r, dict) and r.get("Name") == ICON_SET and r.get("AssetType") == "Icon Image"
+                and r.get("PixelWidth") == r.get("PixelHeight") == 1024 for r in json.loads(result.stdout)
+            ):
+                ok("icons", "the Mac Assets.car contains the 1024 by 1024 AppIcon")
+                return
+        except (ValueError, TypeError):
+            pass
+    fail("icons", rel(app), "no readable Mac AppIcon in Assets.car or AppIcon.icns")
+
 def check_icons():
+    if mac:
+        check_mac_icon()
+        return
     before = failures
     checked = []
     for name in ("app", "watch"):
@@ -1115,6 +1309,23 @@ def signer_team(part):
     team = found.group(1).decode("utf-8", "replace").strip() if found else ""
     return None if team in ("", "not set") else team
 
+def signer_identifier(part):
+    """The signing identifier of a part's signature, or None."""
+    result = run([CODESIGN, "-dv", part])
+    if result.returncode != 0:
+        return None
+    found = re.search(rb"^Identifier=(.+)$", result.stderr, re.M)
+    ident = found.group(1).decode("utf-8", "replace").strip() if found else ""
+    return ident or None
+
+# Unrestricted macOS App Sandbox entitlements are not listed in Apple provisioning profiles (TN3125);
+# each is validated directly on the signed binary instead.
+MAC_UNRESTRICTED_SANDBOX = {
+    "com.apple.security.app-sandbox",
+    "com.apple.security.device.audio-input",
+    "com.apple.security.files.user-selected.read-write",
+}
+
 def signer_leaf(part):
     """The leaf certificate of a part's signature, as DER bytes, or None."""
     folder = tempfile.mkdtemp()
@@ -1128,12 +1339,42 @@ def signer_leaf(part):
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
+def signed_entitlements(part):
+    result = run([CODESIGN, "-d", "--entitlements", "-", "--xml", part])
+    try:
+        if result.returncode == 0:
+            e = plistlib.loads(result.stdout)
+            if isinstance(e, dict) and e:
+                return e
+    except Exception:
+        pass
+    fail("signatures", rel(part), "its entitlements cannot be read from its signature, or are empty")
+    return None
+
+def check_mac_sandbox(part, entitlements):
+    if entitlements.get("com.apple.security.app-sandbox") is not True:
+        fail("signatures", rel(part), "no enabled app sandbox entitlement")
+    if part == app:
+        if entitlements.get("com.apple.security.device.audio-input") is not True:
+            fail("signatures", rel(part), "no microphone sandbox entitlement, com.apple.security.device.audio-input")
+        if entitlements.get("com.apple.security.files.user-selected.read-write") is not True:
+            fail("signatures", rel(part), "no user-selected-files sandbox entitlement, com.apple.security.files.user-selected.read-write")
+    if entitlements.get("com.apple.security.application-groups") != [group]:
+        fail("signatures", rel(part), "its app group is not %s alone" % group)
+    if any(key in entitlements for key in ("get-task-allow", "com.apple.security.get-task-allow")):
+        fail("signatures", rel(part), "its signature carries get-task-allow")
+
 def check_signatures():
     before = failures
     signed = []
     try:
         for folder, dirs, _ in os.walk(app, onerror=walk_error):
-            signed += [os.path.join(folder, d) for d in dirs if d.endswith((".app", ".appex", ".framework", ".xpc"))]
+            for name in dirs:
+                part = os.path.join(folder, name)
+                if name.endswith((".app", ".appex", ".framework", ".xpc")) or (
+                    mac and name.endswith(".bundle") and (info(part) or {}).get("CFBundleExecutable")
+                ):
+                    signed.append(part)
     except OSError as error:
         fail("signatures", rel(app), "the product cannot be read whole: %s" % error)
     signed = sorted(signed, key=lambda p: -p.count("/")) + [app]
@@ -1159,17 +1400,12 @@ def check_signatures():
         fail("signatures", "the archive", "its signature names no team that can be read")
     teams = set()
     for part in roles.values():
-        result = run([CODESIGN, "-d", "--entitlements", "-", "--xml", part])
-        try:
-            if result.returncode != 0 or not result.stdout.strip():
-                raise ValueError
-            e = plistlib.loads(result.stdout)
-            if not isinstance(e, dict) or not e:
-                raise ValueError
-        except Exception:
-            fail("signatures", rel(part), "its entitlements cannot be read from its signature, or are empty")
+        e = signed_entitlements(part)
+        if e is None:
             continue
-        profile = os.path.join(part, "embedded.mobileprovision")
+        if mac:
+            check_mac_sandbox(part, e)
+        profile = os.path.join(part, "Contents/embedded.provisionprofile" if mac else "embedded.mobileprovision")
         result = run([SECURITY, "cms", "-D", "-i", profile]) if os.path.isfile(profile) else None
         try:
             if result is None or result.returncode != 0:
@@ -1183,9 +1419,15 @@ def check_signatures():
             continue
         if "ProvisionedDevices" in p:
             fail("signatures", rel(part), "its provisioning profile has a device list: a development or ad hoc profile, not App Store Connect's")
-        if p.get("ProvisionsAllDevices"):
+        if p.get("ProvisionsAllDevices") or (mac and "ProvisionsAllDevices" in p):
             fail("signatures", rel(part), "its provisioning profile provisions every device: an enterprise profile")
         for key, value in e.items():
+            if mac and key in MAC_UNRESTRICTED_SANDBOX:
+                if value is not True:
+                    fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, json.dumps(value)))
+                elif key in permits and not allowed(value, permits[key]):
+                    fail("signatures", rel(part), "it is signed with %s, which its provisioning profile does not allow" % key)
+                continue
             if key not in permits or not allowed(value, permits[key]):
                 fail("signatures", rel(part), "it is signed with %s%s, which its provisioning profile does not allow" % (
                     key, " " + json.dumps(value) if key in PRINTABLE else ""))
@@ -1198,18 +1440,20 @@ def check_signatures():
         if not leaf or leaf not in [c for c in p.get("DeveloperCertificates") or [] if isinstance(c, bytes)]:
             fail("signatures", rel(part), "its signing certificate is not one its provisioning profile lists")
         prefix = (p.get("ApplicationIdentifierPrefix") or [None])[0]
-        identifier = e.get("application-identifier", "")
+        identifier = e.get("com.apple.application-identifier", "") if mac else e.get("application-identifier", "")
         if not prefix or identifier != "%s.%s" % (prefix, base + dict((n, s) for n, _, s, *_ in ROLES)[role_of[part]]):
             fail("signatures", rel(part), "its application identifier is not its profile's prefix and its bundle ID")
         teams.add(team)
-        if permits.get("get-task-allow") is True:
+        if permits.get("get-task-allow") is True or (mac and permits.get("com.apple.security.get-task-allow") is True):
             fail("signatures", rel(part), "its provisioning profile allows debugging, get-task-allow")
         profile_push = permits.get("aps-environment", permits.get("com.apple.developer.aps-environment"))
         if profile_push is not None and profile_push != "production":
             fail("signatures", rel(part), "its provisioning profile's push environment is %s, not production" % profile_push)
-        if e.get("get-task-allow") is True:
+        if not mac and e.get("get-task-allow") is True:
             fail("signatures", rel(part), "get-task-allow: a development signature, which App Store Connect refuses")
         push = e.get("aps-environment", e.get("com.apple.developer.aps-environment"))
+        if mac:
+            push = e.get("com.apple.developer.aps-environment")
         if part == app and push is None:
             fail("signatures", rel(part), "no push entitlement, aps-environment, which CloudKit's notifications need")
         if push is not None and push != "production":
@@ -1223,11 +1467,29 @@ def check_signatures():
             environment = e.get("com.apple.developer.icloud-container-environment")
             if environment != "Production":
                 fail("signatures", rel(part), "iCloud container environment %s, not Production" % (environment or "not set"))
-        if e.get("com.apple.security.application-groups") != [group]:
+        if part == app:
+            services = e.get("com.apple.developer.icloud-services")
+            if services != ["CloudKit"]:
+                fail("signatures", rel(part), "iCloud services %s, not CloudKit alone" % (
+                    ", ".join(str(v) for v in services) if isinstance(services, list) and services else "none"))
+        if not mac and e.get("com.apple.security.application-groups") != [group]:
             fail("signatures", rel(part), "app groups %s, not %s alone" % (", ".join(e.get("com.apple.security.application-groups") or []) or "none", group))
+    if mac:
+        if archive_team is None or signer_team(tool) != archive_team:
+            fail("signatures", rel(tool), "its signer is not the archive's team")
+        if signer_identifier(tool) != base + ".cli":
+            fail("signatures", rel(tool), "its signing identifier is not %s.cli" % base)
+        if any(os.path.lexists(os.path.join(os.path.dirname(tool), name)) for name in
+               ("embedded.provisionprofile", "embedded.mobileprovision")):
+            fail("signatures", rel(tool), "the bare tool has a provisioning profile beside it")
+        e = signed_entitlements(tool)
+        if e is not None:
+            check_mac_sandbox(tool, e)
     if len(teams) > 1:
         fail("signatures", rel(app), "its parts are signed for more than one team")
-    if failures == before:
+    if failures == before and mac:
+        ok("signatures", "verified %d code objects; the Mac app and CLI share the archive's team, sandbox and app group; the app's profile permits its certificate and entitlements" % len(signed))
+    elif failures == before:
         ok("signatures", "every signature of its %d code objects verified; each part signed by the archive's team with a certificate its profile lists; each signed entitlement allowed by its part's profile; push and iCloud in production, %s and %s, no get-task-allow, profiles with no device list that allow no debugging" % (len(signed), group, container))
 
 for check in a["checks"].split(","):
@@ -1237,14 +1499,17 @@ PY
 
 # check_product <app> <archive or ""> <checks>: the checks of CHECKS_PY, then the binary scan.
 check_product() {
-    local app=$1 archive=$2 checks=$3 status=0 scan=0 line ended=""
+    local app=$1 archive=$2 checks=$3 status=0 scan=0 line ended="" group=$WANT_GROUP sync_available=YES
+    [[ $product != mac ]] || group=$WANT_MAC_GROUP
+    [[ $MODE != rehearsal ]] || sync_available=NO
     while IFS= read -r line; do
         if [[ $line == "checks ended "* ]]; then ended=${line#checks ended }; else say "$line"; fi
     done < <(
-        TMPDIR="$TMP" python3 -I -c "$CHECKS_PY" app="$app" archive="$archive" bundle="$WANT_BUNDLE" group="$WANT_GROUP" \
+        TMPDIR="$TMP" python3 -I -c "$CHECKS_PY" app="$app" archive="$archive" bundle="$WANT_BUNDLE" group="$group" \
             container="$WANT_CONTAINER" flavour="$FLAVOUR" level="$LEVEL" build="$BUILD" version="$WANT_VERSION" \
             xcode="$PINNED_BUILD" reasons="$REASONS" nm="$NM" assetutil=/usr/bin/assetutil codesign=/usr/bin/codesign signed_archive="$APP" \
-            security=/usr/bin/security checks="$checks" 2>&1
+            security=/usr/bin/security checks="$checks" product="$product" tool="$(setting "KNOT_TOOL_FILE_$FAMILY")" \
+            milestone_bundle="$MILESTONE_BUNDLE" sync_available="$sync_available" otool="${OTOOL:-}" lipo="${LIPO:-}" 2>&1
         echo "checks ended $?"
     )
     [[ $ended == 0 ]] || status=1
@@ -1257,51 +1522,66 @@ check_product() {
     return "$status"
 }
 
-say "the checks on the archive, $(basename "$ARCHIVE"):"
-if [[ $MODE == rehearsal ]]; then
-    # No part of the rehearsal's archive may carry one of the milestone's bundle IDs.
-    if ! rehearsal_parts="$(knot_parts_of "$APP")"; then
-        knot_fail "release-rehearsal-identifiers" "The rehearsal's archive cannot be read whole." "Read the archive." "safe" "the run's folder"
+archive_of() {
+    local folder="$RUN/candidate"
+    [[ $MODE != rehearsal ]] || folder="$RUN"
+    ARCHIVE="$folder/Knot-$product.xcarchive"
+    APP="$ARCHIVE/Products/Applications/Knot.app"
+    [[ -d $APP ]] || knot_fail "release-no-archive" "The archive holds no app at $(basename "$ARCHIVE")/Products/Applications/Knot.app." \
+        "Read the archive's log in the run's folder." "safe" "the run's folder"
+}
+for product in "${products[@]}"; do
+    archive_of
+    say "the checks on the archive, $(basename "$ARCHIVE"):"
+    if [[ $MODE == rehearsal ]]; then
+        # No part of the rehearsal's archive may carry one of the milestone's bundle IDs.
+        if ! rehearsal_parts="$(knot_parts_of "$APP")"; then
+            knot_fail "release-rehearsal-identifiers" "The rehearsal's archive cannot be read whole." "Read the archive." "safe" "the run's folder"
+        fi
+        while IFS= read -r part; do
+            case $part in *.app | *.appex) ;; *) continue ;; esac
+            bundle="$(knot_plist "$(knot_info_of "$(dirname "$APP")/$part")" CFBundleIdentifier)"
+            case $bundle in
+                "$MILESTONE_BUNDLE" | "$MILESTONE_BUNDLE.widgets" | "$MILESTONE_BUNDLE.watchkitapp" | "$MILESTONE_BUNDLE.watchkitapp.widgets" | "$MILESTONE_BUNDLE.cli")
+                    knot_fail "release-rehearsal-identifiers" "The rehearsal's archive carries $bundle, one of the milestone's bundle IDs, in $part: no build but scripts/milestone-build.sh may." \
+                        "Read how the rehearsal's archive was made; do not run the product." "safe" "the run's folder, which holds the archive" ;;
+            esac
+        done <<<"$rehearsal_parts"
     fi
-    while IFS= read -r part; do
-        case $part in *.app | *.appex) ;; *) continue ;; esac
-        bundle="$(knot_plist "$(knot_info_of "$(dirname "$APP")/$part")" CFBundleIdentifier)"
-        case $bundle in
-            "$MILESTONE_BUNDLE" | "$MILESTONE_BUNDLE.widgets" | "$MILESTONE_BUNDLE.watchkitapp" | "$MILESTONE_BUNDLE.watchkitapp.widgets" | "$MILESTONE_BUNDLE.cli")
-                knot_fail "release-rehearsal-identifiers" "The rehearsal's archive carries $bundle, one of the milestone's bundle IDs, in $part: no build but scripts/milestone-build.sh may." \
-                    "Read how the rehearsal's archive was made; do not run the product." "safe" "the run's folder, which holds the archive" ;;
-        esac
-    done <<<"$rehearsal_parts"
-fi
-if ! check_product "$APP" "$ARCHIVE" roles,configuration,privacy,usage,encryption,icons; then
-    knot_fail "release-archive-check" "The archive failed a check, each named above with its part." \
-        "Fix what each FAIL line names, in a pull request, and make a new candidate: a run is never resumed." "safe" "the run's folder, which holds the archive"
-fi
+    if ! check_product "$APP" "$ARCHIVE" roles,configuration,privacy,usage,encryption,icons; then
+        knot_fail "release-archive-check" "The archive failed a check, each named above with its part." \
+            "Fix what each FAIL line names, in a pull request, and make a new candidate: a run is never resumed." "safe" "the run's folder, which holds the archive"
+    fi
+done
 
 INTERNAL=true
 ((LEVEL_NUMBER < 7)) || INTERNAL=false
 if [[ $MODE == rehearsal ]]; then
-    say "rehearsal passed: every check that reads no signature passed on the archive of the development flavour, at .build/release/$(basename "$RUN")/$(basename "$ARCHIVE")"
+    say "rehearsal passed: every check that reads no signature passed on the archive of the development flavour, for $PRODUCTS at .build/release/$(basename "$RUN")/"
     exit 0
 fi
 
 # ------------------------------------------------------------------ what an upload does
 
-say "what an upload would do, one step after another:"
-say "  1. export the archive for App Store Connect: xcodebuild -exportArchive, method app-store-connect, destination export, automatic signing with the team the archive was made with, for distribution; iCloudContainerEnvironment Production, manageAppVersionAndBuildNumber NO, uploadSymbols YES, testFlightInternalTestingOnly $( [[ $INTERNAL == true ]] && echo "YES, below M7" || echo NO); with -allowProvisioningUpdates and the key"
-say "  2. check the exported Knot.ipa, what would be uploaded: every check above, then every signature verified and every signed entitlement allowed by its profile, push and iCloud in production, the app group and the container, no get-task-allow, one team, profiles with no device list; its SHA-256 taken"
-say "  3. App Store Connect's validation: altool --validate-app Knot.ipa, with the key, once the SHA-256 is found again"
-say "  4. the upload: altool --upload-package Knot.ipa, with the key, once the SHA-256 is found again, once and never retried"
+case $PRODUCTS in
+    ios) deliverables=Knot.ipa ;;
+    mac) deliverables=Knot.pkg ;;
+    both) deliverables="Knot.ipa (ios) and Knot.pkg (mac)" ;;
+esac
+say "what an upload of $deliverables would do, one step after another:"
+say "  1. export each selected archive for App Store Connect: xcodebuild -exportArchive, method app-store-connect, destination export, automatic signing with the team the archive was made with, for distribution; iCloudContainerEnvironment Production, manageAppVersionAndBuildNumber NO, uploadSymbols YES, testFlightInternalTestingOnly $( [[ $INTERNAL == true ]] && echo "YES, below M7" || echo NO); with -allowProvisioningUpdates and the key"
+say "  2. check $deliverables, including the installer signature on any .pkg: every check above, then every signature verified and every signed entitlement allowed by its profile, push and iCloud in production, the app group and the container, no get-task-allow, one team, profiles with no device list; its SHA-256 taken"
+say "  3. App Store Connect's validation: altool --validate-app for each file, with the key, once its SHA-256 is found again"
+say "  4. the upload: altool --upload-package for each file after all validations pass, with the key, once its SHA-256 is found again, once per file and never retried"
 say "the variables it reads, by name: $(key_line)"
 if [[ $MODE == dry-run ]]; then
-    say "dry run passed: the candidate is checked, at .build/release/$(basename "$RUN")/candidate/$(basename "$ARCHIVE"). Nothing is exported, validated or uploaded."
+    say "dry run passed: the $PRODUCTS candidate is checked, at .build/release/$(basename "$RUN")/candidate/. Nothing is exported, validated or uploaded."
     exit 0
 fi
 
 # ------------------------------------------------------------------ the export, with distribution signing
 
-EXPORT="$RUN/export"
-mkdir -m 700 "$TMP/xcode"
+mkdir -m 700 "$TMP/xcode" "$RUN/export"
 options_plist="$TMP/ExportOptions.plist"
 cat >"$options_plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -1318,52 +1598,116 @@ cat >"$options_plist" <<PLIST
 </dict>
 </plist>
 PLIST
-say "exporting for App Store Connect, with distribution signing"
 EXPORT_MARK="$TMP/export-started"
 : >"$EXPORT_MARK"
 export_archive() {
-    { TMPDIR="$TMP/xcode/" "$XCODEBUILD" -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" \
+    { TMPDIR="$export_tmp/" "$XCODEBUILD" -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" \
         -exportOptionsPlist "$options_plist" -allowProvisioningUpdates \
         -authenticationKeyPath "$RL_KEY_PATH" -authenticationKeyID "$RL_KEY_ID" \
         -authenticationKeyIssuerID "$RL_ISSUER" 2>&1 | logged; } 2>/dev/null # limit: export_archive
 }
 apple_signed "$XCODEBUILD" || knot_fail "release-tool-signature" "The xcodebuild of the pinned Xcode does not verify as signed by Apple: it does not get the key." \
     "Reinstall the pinned Xcode, then make a new run." "safe" "the run's folder"
-PHASE=export
-status=0
-knot_run_limited "The export for App Store Connect" "$KNOT_BUILD_LIMIT" export_archive || status=$?
-PHASE=""
-IPA="$EXPORT/Knot.ipa"
-if ((status != 0)) || [[ ! -f $IPA ]]; then
-    KEEP_DIAGNOSIS=1
-    grep -E 'error:|EXPORT FAILED|did not end within' "$LOG" | tail -n 10 | sed 's/^/    /' || true
-    knot_fail "release-export" "The export for App Store Connect failed$( [[ -f $IPA ]] || echo ", and left no Knot.ipa"). Its lines are in .build/release/$(basename "$RUN")/release.log; what Xcode wrote of it, filtered, in distribution-logs/ beside it, when Xcode wrote any." \
-        "Read them. A signing error that names a certificate, a profile or the account needs the owner." "safe" \
-        "Xcode may have made a distribution certificate or an App Store profile in the owner's account; the run's folder"
-fi
-scrub_export_files || knot_fail "release-export-record" "A file Xcode left beside Knot.ipa could not be read and filtered: it is removed, named above. Nothing was sent to App Store Connect." \
-    "Read what is named, and make a new run." "safe" "the run's folder, which holds the export"
-DIGEST="$(shasum -a 256 "$IPA" | cut -d' ' -f1)" || knot_fail "release-export" "Knot.ipa cannot be read." "Read the run's folder." "safe" "the run's folder"
-unpacked="$TMP/unpacked"
-mkdir -p "$unpacked"
-ditto -x -k "$IPA" "$unpacked" || knot_fail "release-export" "Knot.ipa cannot be unpacked." "Read the log." "safe" "the run's folder"
-EXPORTED="$unpacked/Payload/Knot.app"
-[[ -d $EXPORTED ]] || knot_fail "release-export" "Knot.ipa holds no Payload/Knot.app." "Read the log." "safe" "the run's folder"
-say "the checks on what would be uploaded, Knot.ipa, SHA-256 $DIGEST:"
-if ! check_product "$EXPORTED" "" roles,configuration,privacy,usage,encryption,icons,signatures; then
-    knot_fail "release-export-check" "What would be uploaded failed a check, each named above with its part. Nothing was sent to App Store Connect." \
-        "Fix what each FAIL line names, and make a new candidate: a run is never resumed." "safe" "the run's folder, which holds the export"
-fi
+# Index both arrays by the selected product order. Keep the existing export path for single
+# product runs, and give both products separate export directories when requested together.
+artifacts=()
+digests=()
+for product in "${products[@]}"; do
+    archive_of
+    EXPORT="$RUN/export"
+    export_tmp="$TMP/xcode"
+    if [[ $PRODUCTS == both ]]; then
+        EXPORT="$EXPORT/$product"
+        export_tmp="$export_tmp/$product"
+        mkdir -p -m 700 "$export_tmp"
+    fi
+    filename=Knot.ipa
+    [[ $product != mac ]] || filename=Knot.pkg
+    ARTIFACT="$EXPORT/$filename"
+    say "exporting $product for App Store Connect, with distribution signing"
+    PHASE=export
+    status=0
+    knot_run_limited "The export for App Store Connect" "$KNOT_BUILD_LIMIT" export_archive || status=$?
+    PHASE=""
+    if ((status != 0)) || [[ ! -f $ARTIFACT || -L $ARTIFACT ]]; then
+        KEEP_DIAGNOSIS=1
+        grep -E 'error:|EXPORT FAILED|did not end within' "$LOG" | tail -n 10 | sed 's/^/    /' || true
+        knot_fail "release-export" "The export for App Store Connect failed$( [[ -f $ARTIFACT ]] || echo ", and left no $filename"). Its lines are in .build/release/$(basename "$RUN")/release.log; what Xcode wrote of it, filtered, in distribution-logs/ beside it, when Xcode wrote any." \
+            "Read them. A signing error that names a certificate, a profile or the account needs the owner." "safe" \
+            "Xcode may have made a distribution certificate or an App Store profile in the owner's account; the run's folder"
+    fi
+    if ! scrub_export_files; then
+        if ((UNFILTERED_KEPT)); then
+            knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered, and unfiltered files may remain on disk, named above. Nothing was sent to App Store Connect." \
+                "Remove any remaining unfiltered file named above, then make a new run." "safe" "the run's folder, which holds the export"
+        fi
+        knot_fail "release-export-record" "A file Xcode left beside $filename could not be read and filtered: it is removed, named above. Nothing was sent to App Store Connect." \
+            "Read what is named, and make a new run." "safe" "the run's folder, which holds the export"
+    fi
+    DIGEST="$(shasum -a 256 "$ARTIFACT" | cut -d' ' -f1)" || knot_fail "release-export" "$filename cannot be read." "Read the run's folder." "safe" "the run's folder"
+    unpacked="$TMP/unpacked"
+    rm -rf "$unpacked"
+    if [[ $product == mac ]]; then
+        # The system tool validates the flat installer before its payload is read. Do not retain
+        # the certificate listing, which names the distribution identity.
+        if ! /usr/sbin/pkgutil --check-signature "$ARTIFACT" >/dev/null 2>&1; then
+            knot_fail "release-package-signature" "Knot.pkg failed pkgutil --check-signature." \
+                "Read the package's signature locally and make a new candidate." "safe" "the run's folder"
+        fi
+        say "ok    package signature: Knot.pkg passed pkgutil --check-signature"
+        /usr/sbin/pkgutil --expand-full "$ARTIFACT" "$unpacked" > /dev/null 2>&1 ||
+            knot_fail "release-export" "Knot.pkg cannot be expanded." "Read the package locally." "safe" "the run's folder"
+        EXPORTED="$(python3 -I -c '
+import os, sys
+def fail(error):
+    raise error
+apps = []
+for folder, dirs, _ in os.walk(sys.argv[1], onerror=fail):
+    if "Payload" in folder.split(os.sep) and "Knot.app" in dirs:
+        path = os.path.join(folder, "Knot.app")
+        if not os.path.islink(path):
+            apps.append(path)
+        dirs.remove("Knot.app")
+if len(apps) != 1:
+    sys.exit(1)
+print(apps[0])
+' "$unpacked")" || knot_fail "release-export" "Knot.pkg does not hold exactly one Knot.app in its payload." \
+            "Read the package locally." "safe" "the run's folder"
+    else
+        mkdir -p "$unpacked"
+        ditto -x -k "$ARTIFACT" "$unpacked" || knot_fail "release-export" "Knot.ipa cannot be unpacked." "Read the log." "safe" "the run's folder"
+        EXPORTED="$unpacked/Payload/Knot.app"
+        [[ -d $EXPORTED ]] || knot_fail "release-export" "Knot.ipa holds no Payload/Knot.app." "Read the log." "safe" "the run's folder"
+    fi
+    say "the checks on what would be uploaded, $filename, SHA-256 $DIGEST:"
+    if ! check_product "$EXPORTED" "" roles,configuration,privacy,usage,encryption,icons,signatures; then
+        knot_fail "release-export-check" "What would be uploaded failed a check, each named above with its part. Nothing was sent to App Store Connect." \
+            "Fix what each FAIL line names, and make a new candidate: a run is never resumed." "safe" "the run's folder, which holds the export"
+    fi
+    artifacts+=("$ARTIFACT")
+    digests+=("$DIGEST")
+done
 
 # ------------------------------------------------------------------ App Store Connect
 
 # The file sent is the file checked: its SHA-256, found again before each call of altool.
+hash_artifact() { shasum -a 256 "$ARTIFACT" >"$TMP/digest.out" 2>/dev/null; }
 same_file() { # same_file <step>
-    local now
-    now="$(shasum -a 256 "$IPA" 2>/dev/null | cut -d' ' -f1)" || now=""
-    [[ $now == "$DIGEST" ]] ||
-        knot_fail "release-changed" "Knot.ipa is not the file that was checked: its SHA-256 changed before $1. Nothing more was sent to App Store Connect." \
+    local now="" already=""
+    rm -f "$TMP/digest.out"
+    waited hash_artifact || true
+    now="$(cut -d' ' -f1 "$TMP/digest.out" 2>/dev/null)" || now=""
+    if [[ $now != "$DIGEST" ]]; then
+        if ((${#UPLOADED_FILES[@]} > 0)); then
+            UPLOAD_REPORTED=1
+            already="${UPLOADED_FILES[*]}"
+            knot_fail "release-changed" "$filename is not the file that was checked: its SHA-256 changed before $1. Already uploaded in this run: $already. Nothing more was sent to App Store Connect." \
+                "Check App Store Connect for build $BUILD of $already; with the owner's word, retry only the remaining product ($filename) with a build number App Store Connect has not taken." \
+                "unsafe" "App Store Connect already received $already; the run's folder holds the export"
+        fi
+        knot_fail "release-changed" "$filename is not the file that was checked: its SHA-256 changed before $1. Nothing more was sent to App Store Connect." \
             "Make a new run: a run is never resumed." "safe" "the run's folder"
+    fi
 }
 # altool with the key, its temporary files in tmp/, its output filtered before it reaches a file.
 asc_run() {
@@ -1384,41 +1728,63 @@ show_altool() {
 }
 apple_signed "$ALTOOL" || knot_fail "release-tool-signature" "The altool of the pinned Xcode does not verify as signed by Apple: it does not get the key." \
     "Reinstall the pinned Xcode, then make a new run." "safe" "the run's folder, which holds the export"
-same_file "the validation"
-say "App Store Connect's validation of Knot.ipa"
-PHASE=validate
-status=0
-asc "${KNOT_VALIDATE_LIMIT:-1800}" --validate-app "$IPA" || status=$?
-PHASE=""
-show_altool
-if ((status != 0)); then
-    KEEP_DIAGNOSIS=1
-    cp "$TMP/altool.out" "$RUN/validation.log" 2>/dev/null || true
-    knot_fail "release-validation" "App Store Connect's validation refused Knot.ipa$( ((KNOT_LIMIT_HIT)) && echo ", or did not answer in time"): its lines, filtered, are above and in .build/release/$(basename "$RUN")/validation.log. Nothing was uploaded." \
-        "Fix what it names, in a pull request, and make a new candidate." "safe" "the run's folder, which holds the export"
-fi
-say "App Store Connect validated Knot.ipa"
+for index in "${!artifacts[@]}"; do
+    ARTIFACT=${artifacts[index]} DIGEST=${digests[index]}
+    filename=${ARTIFACT##*/}
+    same_file "the validation"
+    say "App Store Connect's validation of $filename"
+    PHASE=validate
+    status=0
+    asc "${KNOT_VALIDATE_LIMIT:-1800}" --validate-app "$ARTIFACT" || status=$?
+    PHASE=""
+    show_altool
+    if ((status != 0)); then
+        KEEP_DIAGNOSIS=1
+        cp "$TMP/altool.out" "$RUN/validation.log" 2>/dev/null || true
+        knot_fail "release-validation" "App Store Connect's validation refused $filename$( ((KNOT_LIMIT_HIT)) && echo ", or did not answer in time"): its lines, filtered, are above and in .build/release/$(basename "$RUN")/validation.log. Nothing was uploaded." \
+            "Fix what it names, in a pull request, and make a new candidate." "safe" "the run's folder, which holds the export"
+    fi
+    say "App Store Connect validated $filename"
+done
 if [[ $MODE == validate ]]; then
-    say "validation passed: Knot.ipa, at .build/release/$(basename "$RUN")/export/, is checked and validated. Nothing is uploaded."
+    say "validation passed: $deliverables, at .build/release/$(basename "$RUN")/export/, is checked and validated. Nothing is uploaded."
     exit 0
 fi
 
-same_file "the upload"
-say "uploading Knot.ipa to App Store Connect, once"
-RETRY_SENTENCE="Check App Store Connect, the app's TestFlight builds, for build $BUILD, before any retry: the upload may have reached it. A retry needs the owner's word, and a build number App Store Connect has not taken."
-PHASE=upload
-status=0
-asc "${KNOT_UPLOAD_LIMIT:-3600}" --upload-package "$IPA" || status=$?
-show_altool
-if ((status != 0)); then
-    what="The upload of Knot $WANT_VERSION ($BUILD) failed$( ((KNOT_LIMIT_HIT == 0)) || echo ", or did not end in time"): its lines are above and in the run's release.log. It was not retried."
-    log_line "FAIL  release-upload: $what $RETRY_SENTENCE" || true
-    UPLOAD_REPORTED=1
-    knot_fail "release-upload" "$what" "$RETRY_SENTENCE" \
-        "unsafe" "the upload may have reached App Store Connect; the run's folder holds the export"
-fi
-# The outcome, in the log first. Once the log holds it the upload succeeded: a print that fails
-# after it, a reader gone among the causes, changes neither the outcome nor the status.
-uploaded="uploaded: Knot $WANT_VERSION ($BUILD), $LEVEL, from ${AT:0:12}. App Store Connect processes it before TestFlight offers it."
-log_line "$uploaded" && PHASE=""
-{ printf 'release: %s\n' "$uploaded" | release_filter 2>/dev/null; } && PHASE="" || true
+for index in "${!artifacts[@]}"; do
+    ARTIFACT=${artifacts[index]} DIGEST=${digests[index]}
+    filename=${ARTIFACT##*/}
+    if ((${#UPLOADED_FILES[@]} > 0)); then PHASE=between-uploads; fi
+    same_file "the upload"
+    say "uploading $filename to App Store Connect, once"
+    UPLOAD_REPORTED=0
+    RETRY_SENTENCE="Check App Store Connect, the app's TestFlight builds, for build $BUILD, before any retry: the upload may have reached it. A retry needs the owner's word, and a build number App Store Connect has not taken."
+    PHASE=upload
+    status=0
+    asc "${KNOT_UPLOAD_LIMIT:-3600}" --upload-package "$ARTIFACT" || status=$?
+    show_altool
+    if ((status != 0)); then
+        prior=""
+        ((${#UPLOADED_FILES[@]} == 0)) || prior=" Already uploaded in this run: ${UPLOADED_FILES[*]}."
+        what="The upload of Knot $WANT_VERSION ($BUILD) in $filename failed$( ((KNOT_LIMIT_HIT == 0)) || echo ", or did not end in time"): its lines are above and in the run's release.log.${prior} It was not retried."
+        log_line "FAIL  release-upload: $what $RETRY_SENTENCE" || true
+        UPLOAD_REPORTED=1
+        # Format the failure while the output is writable. Let cat detect a closed reader
+        # and invoke cleanup after its redirection is gone, outside the failure formatter.
+        knot_report "release-upload" "$what" "$RETRY_SENTENCE" \
+            "unsafe" "the upload may have reached App Store Connect; the run's folder holds the export" \
+            2>"$TMP/upload-failure" || true
+        report_status=0
+        cat "$TMP/upload-failure" >&2 || report_status=$?
+        ((report_status != 141)) || on_signal 141
+        exit 1
+    fi
+    # The outcome, in the log first. Once the log holds it the upload succeeded: a print that fails
+    # after it, a reader gone among the causes, changes neither the outcome nor the status.
+    uploaded="uploaded: Knot $WANT_VERSION ($BUILD), $LEVEL, from ${AT:0:12} ($filename). App Store Connect processes it before TestFlight offers it."
+    UPLOADED_FILES+=("$filename")
+    next_phase=""
+    if ((index + 1 < ${#artifacts[@]})); then next_phase=between-uploads; fi
+    log_line "$uploaded" && PHASE=$next_phase || true
+    { printf 'release: %s\n' "$uploaded" | release_filter 2>/dev/null; } && PHASE=$next_phase || true
+done

@@ -1,0 +1,108 @@
+DEFINE SCHEMA
+
+    RECORD TYPE Asset (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE,
+        byteCount       INT64,
+        file            ASSET,
+        kind            STRING,
+        segmentID       STRING,
+        sha256          STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Note (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE,
+        closedAt        TIMESTAMP,
+        createdAt       TIMESTAMP,
+        deletedAt       TIMESTAMP,
+        title           ENCRYPTED STRING,
+        titleEditedAt   TIMESTAMP,
+        titleOrigin     STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Segment (
+        "___createTime"          TIMESTAMP,
+        "___createdBy"           REFERENCE,
+        "___etag"                STRING,
+        "___modTime"             TIMESTAMP,
+        "___modifiedBy"          REFERENCE,
+        "___recordID"            REFERENCE,
+        assetID                  STRING,
+        assetUpload              STRING,
+        cleanupOSBuild           STRING,
+        conflictOf               STRING,
+        deletedAt                TIMESTAMP,
+        duration                 STRING,
+        endedAt                  TIMESTAMP,
+        kind                     STRING,
+        note                     REFERENCE,
+        noteGeneration           INT64,
+        origin                   STRING,
+        ownerGeneration          INT64,
+        piece                    INT64,
+        pieceOf                  STRING,
+        processingOwner          STRING,
+        rawTranscript            ENCRYPTED STRING,
+        recognitionEngineVersion STRING,
+        recognitionLanguage      STRING,
+        recognitionOSBuild       STRING,
+        recordingEnding          STRING,
+        startedAt                TIMESTAMP,
+        state                    STRING,
+        text                     ENCRYPTED STRING,
+        textOrigin               STRING,
+        transcriptionEngine      STRING,
+        transcriptionLocale      STRING,
+        transcriptionOSBuild     STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Setting (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE,
+        value           STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Users (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE,
+        roles           LIST<INT64>,
+        GRANT WRITE TO "_creator",
+        GRANT READ TO "_world"
+    );
+
+    RECORD TYPE ZoneIdentity (
+        "___createTime" TIMESTAMP,
+        "___createdBy"  REFERENCE,
+        "___etag"       STRING,
+        "___modTime"    TIMESTAMP,
+        "___modifiedBy" REFERENCE,
+        "___recordID"   REFERENCE,
+        identity        STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
