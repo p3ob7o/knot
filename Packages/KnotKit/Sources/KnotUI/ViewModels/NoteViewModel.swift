@@ -426,7 +426,7 @@ public final class NoteViewModel {
     /// in order, and the latest text wins when several wait.
     public func fieldChanged(_ text: String) {
         guard fieldAcceptsTyping else { return }
-        dismissUndo()
+        if text != fieldText { dismissUndo() }
         if draft == nil, !text.isEmpty {
             draft = TypedDraft(placement: placement, shownNote: record?.note.id)
         }
@@ -1065,7 +1065,14 @@ public final class NoteViewModel {
         dismissUndo()
         let interaction = undoInteraction
         enqueue { model in
-            guard let from = model.record?.note.id else { return }
+            let from: NoteID
+            if case .note(let opened) = model.mode {
+                from = opened
+            } else if let shown = model.record?.note.id {
+                from = shown
+            } else {
+                return
+            }
             do throws(KnotError) {
                 switch try await model.environment.notes.move(segment, from: from) {
                 case .moved(let outcome):

@@ -322,11 +322,13 @@ final class GatedTranscriber: Transcriber {
 /// The real engine, whose text saves and ends can be made to fail.
 final class FlakyEngine: CaptureEngine {
     private let base: any CaptureEngine
-    private let failing = Mutex((updates: false, ends: false))
+    private let failing = Mutex((updates: false, nextUpdates: 0, ends: false))
 
     init(_ base: any CaptureEngine) { self.base = base }
 
     func failUpdates(_ on: Bool) { failing.withLock { $0.updates = on } }
+
+    func failNextUpdates(_ count: Int) { failing.withLock { $0.nextUpdates = count } }
 
     func failEnds(_ on: Bool) { failing.withLock { $0.ends = on } }
 
@@ -335,7 +337,15 @@ final class FlakyEngine: CaptureEngine {
     }
 
     func update(_ capture: CaptureID, with content: CaptureUpdate) async throws(KnotError) -> CaptureState {
-        if failing.withLock({ $0.updates }) { throw KnotError.writeFailed }
+        let shouldFail = failing.withLock { state -> Bool in
+            if state.updates { return true }
+            if state.nextUpdates > 0 {
+                state.nextUpdates -= 1
+                return true
+            }
+            return false
+        }
+        if shouldFail { throw KnotError.writeFailed }
         return try await base.update(capture, with: content)
     }
 
