@@ -62,6 +62,53 @@ import Testing
         #expect(decoded.continuesNote(at: .distantFuture))
     }
 
+    @Test func earlyAcknowledgementsWaitForSuccessfulActivation() {
+        let harness = LinkHarness()
+        let first = LinkMessage.acknowledgement(harness.ids.make())
+        let second = LinkMessage.acknowledgement(harness.ids.make())
+        var pending = PendingLinkMessages()
+
+        let queued = [
+            pending.enqueueIfInactive(first, session: .inactive),
+            pending.enqueueIfInactive(second, session: .inactive),
+            pending.enqueueIfInactive(first, session: .inactive),
+        ]
+        #expect(queued == [true, true, true])
+        #expect(pending.drainIfActive(.inactive).isEmpty)
+        #expect(pending.drainIfActive(.ready) == [first, second])
+        #expect(pending.drainIfActive(.ready).isEmpty)
+        let queuedWhileActive = pending.enqueueIfInactive(first, session: .ready)
+        #expect(!queuedWhileActive)
+        let queuedWhileSwitching = pending.enqueueIfInactive(first, session: .inactive)
+        #expect(queuedWhileSwitching)
+        #expect(pending.drainIfActive(.ready) == [first])
+    }
+
+    @Test(arguments: [true, false])
+    func phoneCanBeginActivationSynchronouslyAndAwaitItLater(_ automatic: Bool) async {
+        let harness = LinkHarness()
+        harness.system.activatesByItself = automatic
+        let transport = harness.system.launch(.phone)
+        let phone = KnotLinkLive.wire(locations: harness.locations, layer: PosixFileLayer(), transport: transport) {
+            _ in
+        }
+
+        phone.beginActivation()
+        #expect(transport.beginActivationCalls == 1)
+        #expect(transport.state == (automatic ? .ready : .inactive))
+        if !automatic { harness.system.completeActivation(.phone) }
+
+        harness.system.holdsEvents = true
+        harness.system.setState(.ready, of: .phone)
+        harness.system.holdsEvents = false
+        phone.beginActivation()
+        await phone.activate()
+        #expect(transport.state == .ready)
+        #expect(transport.beginActivationCalls == 2)
+        #expect(harness.system.held(for: .phone) == [.stateChanged(.ready)])
+        #expect(transport.eventsYielded == 0)
+    }
+
     @Test(arguments: [true, false])
     func acknowledgementSettlesRegardlessOfSenderCompletionOrder(_ ackFirst: Bool) async throws {
         let harness = LinkHarness()
@@ -136,13 +183,88 @@ import Testing
         #expect(relaunched.receive(ReceivedFile(url: url, manifest: bytes)) == .kept(manifest.captureID))
         #expect(try layer.read(payload) == damaged)
         #expect(try layer.read(savedManifest) == bytes)
-        #expect(!layer.exists(url))
+        #expect(layer.exists(url))
 
         let counters = harness.locations.sharedRoot.appending(path: "WatchMismatchCounts", directoryHint: .isDirectory)
         #expect(try layer.contents(of: counters).isEmpty)
         try intact.write(to: url)
         #expect(relaunched.receive(ReceivedFile(url: url, manifest: bytes)) == .verified(manifest.captureID))
         #expect(try layer.read(payload) == intact)
+    }
+
+    @Test(arguments: [true, false])
+    func copiesReadOnlyTransfersIntoTheInbox(_ keepDamagedFirst: Bool) throws {
+        let harness = LinkHarness()
+        let layer = PosixFileLayer()
+        let intact = Data([1, 2, 3])
+        let damaged = Data([0, 2, 3])
+        var (manifest, _) = try harness.convertedRecording(bytes: intact)
+        manifest.payloadSHA256 = sha256(intact)
+        manifest.payloadByteCount = Int64(intact.count)
+        let encoded = try manifest.encoded()
+
+        let manager = FileManager.default
+        let source = harness.root.appending(path: "Received", directoryHint: .isDirectory)
+        try manager.createDirectory(at: source, withIntermediateDirectories: false)
+        let intactURL = source.appending(path: "intact.m4a")
+        let damagedURL = source.appending(path: "damaged.m4a")
+        try intact.write(to: intactURL)
+        try damaged.write(to: damagedURL)
+        try manager.setAttributes([.posixPermissions: 0o444], ofItemAtPath: intactURL.path)
+        try manager.setAttributes([.posixPermissions: 0o444], ofItemAtPath: damagedURL.path)
+        try manager.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source.path) }
+
+        let capture = manifest.captureID
+        let payload = harness.locations.inboxPayload(capture, kind: .voice)
+        let savedManifest = harness.locations.inboxManifest(capture)
+        let log = KeptLog()
+        let receiver = WatchInboxReceiver(locations: harness.locations, layer: layer, log: KnotLog(.link, sink: log))
+        let damagedFile = ReceivedFile(url: damagedURL, manifest: encoded)
+        if keepDamagedFirst {
+            #expect(receiver.receive(damagedFile) == .rejected)
+            #expect(receiver.receive(damagedFile) == .rejected)
+            #expect(receiver.receive(damagedFile) == .kept(capture))
+            #expect(try layer.read(payload) == damaged)
+            #expect(try layer.read(savedManifest) == encoded)
+            #expect(log.lines("watch_inbox_kept").map(\.fields) == [[.capture(capture)]])
+        }
+
+        #expect(receiver.receive(ReceivedFile(url: intactURL, manifest: encoded)) == .verified(capture))
+        #expect(receiver.receive(damagedFile) == .rejected)
+        #expect(try layer.read(payload) == intact)
+        #expect(try layer.read(savedManifest) == encoded)
+        for (url, bytes) in [(intactURL, intact), (damagedURL, damaged)] {
+            #expect(try layer.read(url) == bytes)
+            #expect(try manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int == 0o444)
+        }
+        #expect(try manager.attributesOfItem(atPath: source.path)[.posixPermissions] as? Int == 0o555)
+        #expect(log.lines("watch_inbox_verified").map(\.fields) == [[.capture(capture)]])
+        #expect(log.lines("watch_inbox_damaged_retry_rejected").map(\.fields) == [[.capture(capture)]])
+    }
+
+    @Test func theVerifiedPayloadAndManifestSurviveAPowerCut() throws {
+        let harness = LinkHarness()
+        let layer = PowerCutFileLayer()
+        let container = URL(fileURLWithPath: "/watch-receipt", isDirectory: true)
+        try DurableFile(layer: layer, root: container).makeFolder(container)
+        let locations = StoreLocations.testing(root: container)
+        let data = Data([1, 2, 3])
+        var (manifest, _) = try harness.convertedRecording(bytes: data)
+        manifest.payloadSHA256 = sha256(data)
+        manifest.payloadByteCount = Int64(data.count)
+        let encoded = try manifest.encoded()
+        let source = URL(fileURLWithPath: "/watch-transport", isDirectory: true)
+        let url = source.appending(path: "capture.m4a")
+        try DurableFile(layer: layer, root: source).place(data, at: url)
+        layer.denyOpening(source)
+
+        let receiver = WatchInboxReceiver(locations: locations, layer: layer)
+        try #require(receiver.receive(ReceivedFile(url: url, manifest: encoded)) == .verified(manifest.captureID))
+        layer.cutPower()
+        #expect(try layer.read(url) == data)
+        #expect(try layer.read(locations.inboxPayload(manifest.captureID, kind: .voice)) == data)
+        #expect(try layer.read(locations.inboxManifest(manifest.captureID)) == encoded)
     }
 
     private struct ForecastSettings: SettingsStore {

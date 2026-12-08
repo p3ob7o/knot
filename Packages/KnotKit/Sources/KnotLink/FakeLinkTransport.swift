@@ -181,11 +181,13 @@
 
         func activate(_ launch: FakeLinkTransport) {
             let id = ObjectIdentifier(launch)
-            let (waiters, session, current) = state.withLock { state in
-                state.activated.insert(id)
+            let activation = state.withLock {
+                state -> ([CheckedContinuation<LinkSessionState, Never>], LinkSessionState, Bool)? in
+                guard state.activated.insert(id).inserted else { return nil }
                 let waiters = state.activationWaiters.removeValue(forKey: id) ?? []
                 return (waiters, state.sessions[launch.side] ?? .inactive, state.launches[launch.side] === launch)
             }
+            guard let (waiters, session, current) = activation else { return }
             for waiter in waiters { waiter.resume(returning: session) }
             // What finished while the app was not running arrives straight after activation.
             if current, !holdsEvents { releaseHeld(launch.side) }
@@ -336,6 +338,7 @@
         private let continuation: AsyncStream<LinkEvent>.Continuation
         private let ended = Mutex(false)
         private let yielded = Mutex(0)
+        private let activationRequests = Mutex(0)
 
         init(system: FakeLinkSystem, side: FakeLinkSystem.Side) {
             self.system = system
@@ -359,6 +362,13 @@
 
         /// True once a later launch of the same side replaced this one.
         public var hasEnded: Bool { ended.withLock { $0 } }
+
+        var beginActivationCalls: Int { activationRequests.withLock { $0 } }
+
+        public func beginActivation() {
+            activationRequests.withLock { $0 += 1 }
+            if !hasEnded, system.activatesByItself { system.activate(self) }
+        }
 
         public func activate() async -> LinkSessionState {
             await system.waitForActivation(self)

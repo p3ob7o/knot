@@ -14,6 +14,9 @@ import KnotCore
 /// error for a file that never reached the iPhone app. Only an acknowledgement says that a
 /// capture arrived.
 public protocol LinkTransport: Sendable {
+    /// Starts session activation synchronously so launch callbacks can register for delivery.
+    func beginActivation()
+
     /// Activates the session. Resolves when the session's activation callback has run, not
     /// when its state first reads activated, which it can do before the callback.
     func activate() async -> LinkSessionState
@@ -43,7 +46,7 @@ public protocol LinkTransport: Sendable {
     func cancelFile(captureID: CaptureID, attempt: LinkAttempt)
 
     /// The iPhone's receiver. It runs before the system deletes the received file, so it must
-    /// move the file durably and return; the transport then sends the message it returns,
+    /// copy the file durably and return. The transport then sends the message it returns,
     /// the acknowledgement, if any.
     func setFileReceiver(_ receive: @escaping @Sendable (ReceivedFile) -> LinkMessage?)
 
@@ -52,6 +55,10 @@ public protocol LinkTransport: Sendable {
 
     /// Replaces the context the other side reads. The latest one wins.
     func updateContext(_ context: LinkContext) throws(KnotError)
+}
+
+extension LinkTransport {
+    public func beginActivation() {}
 }
 
 /// The session's state.
@@ -219,9 +226,16 @@ public struct ReceivedFile: Hashable, Sendable {
     /// The manifest the Watch attached, as its bytes, so that the receiver decodes it and a
     /// manifest of a newer format is kept rather than refused here.
     public var manifest: Data
+    // For diagnostics when the manifest cannot be decoded. Inbox paths use the manifest's ID.
+    let metadataCaptureID: CaptureID?
 
     public init(url: URL, manifest: Data) {
+        self.init(url: url, manifest: manifest, metadataCaptureID: nil)
+    }
+
+    init(url: URL, manifest: Data, metadataCaptureID: CaptureID?) {
         self.url = url
         self.manifest = manifest
+        self.metadataCaptureID = metadataCaptureID
     }
 }

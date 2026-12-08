@@ -41,7 +41,10 @@ public final class PhoneWatchLink: Sendable {
         ingestTask.cancel()
     }
 
-    /// Starts delivery. Call at launch, even when the store is still opening.
+    /// Starts activation during the application delegate's launch callback.
+    public func beginActivation() { transport.beginActivation() }
+
+    /// Waits for activation, starting it if needed. The store can still be opening.
     public func activate() async {
         _ = await transport.activate()
     }

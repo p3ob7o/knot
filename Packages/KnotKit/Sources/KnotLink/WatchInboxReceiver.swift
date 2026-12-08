@@ -1,8 +1,9 @@
+import CryptoKit
 import Foundation
 import KnotCore
 import Synchronization
 
-/// Takes ownership of a delivered file while the session's temporary URL still exists.
+/// Copies a delivered file into the durable inbox before the session removes its temporary file.
 final class WatchInboxReceiver: Sendable {
     enum Receipt: Equatable, Sendable {
         case verified(CaptureID)
@@ -14,11 +15,12 @@ final class WatchInboxReceiver: Sendable {
     private let layer: any FileLayer
     private let files: DurableFile
     private let receiptLock = Mutex(())
-    private let log = KnotLog(.link)
+    private let log: KnotLog
 
-    init(locations: StoreLocations, layer: any FileLayer) {
+    init(locations: StoreLocations, layer: any FileLayer, log: KnotLog = KnotLog(.link)) {
         self.locations = locations
         self.layer = layer
+        self.log = log
         files = DurableFile(layer: layer, root: locations.sharedRoot)
     }
 
@@ -32,22 +34,39 @@ final class WatchInboxReceiver: Sendable {
             manifest = try CaptureManifest.decode(file.manifest)
         } catch {
             if error.code == KnotError.inboxItemNewerVersion.code, let capture = error.context.captureID {
-                return preserve(file, capture: capture, verified: false)
+                do {
+                    return preserve(
+                        try layer.read(file.url), manifest: file.manifest, capture: capture, verified: false)
+                } catch {
+                    log.failure(error.about(capture: capture), "watch_inbox_read_failed")
+                    return .rejected
+                }
+            }
+            if let capture = error.context.captureID ?? file.metadataCaptureID {
+                log.capture(capture, "watch_inbox_manifest_decode_failed", level: .error)
+            } else {
+                log.log(.error, "watch_inbox_manifest_decode_failed")
             }
             return .rejected
         }
         let capture = manifest.captureID
         guard manifest.kind == .voice, manifest.origin.surface == .watch, manifest.endedAt != nil,
             let expected = manifest.payloadSHA256
-        else { return .rejected }
+        else {
+            log.capture(capture, "watch_inbox_invalid_manifest", level: .error)
+            return .rejected
+        }
         let counter = locations.sharedRoot.appending(path: "WatchMismatchCounts", directoryHint: .isDirectory)
             .appending(path: capture.description, directoryHint: .notDirectory)
         do throws(KnotError) {
-            let digest = try WatchOutbox.digest(of: file.url, capture: capture)
-            if digest.sha256 == expected {
-                guard manifest.payloadByteCount == nil || manifest.payloadByteCount == digest.byteCount
-                else { return .rejected }
-                let receipt = preserve(file, capture: capture, verified: true)
+            let data = try layer.read(file.url)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            if digest == expected {
+                if let byteCount = manifest.payloadByteCount, byteCount != Int64(data.count) {
+                    log.capture(capture, "watch_inbox_byte_count_mismatch", level: .error)
+                    return .rejected
+                }
+                let receipt = preserve(data, manifest: file.manifest, capture: capture, verified: true)
                 if case .verified = receipt { clearCounter(counter, capture: capture) }
                 return receipt
             }
@@ -55,6 +74,7 @@ final class WatchInboxReceiver: Sendable {
                 layer.entryKind(locations.inboxManifest(capture)) != nil
             {
                 clearCounter(counter, capture: capture)
+                log.capture(capture, "watch_inbox_damaged_retry_rejected")
                 return .rejected
             }
             let previous: UInt8
@@ -71,7 +91,7 @@ final class WatchInboxReceiver: Sendable {
             try files.place(Data([count]), at: counter)
             log.capture(capture, "watch_inbox_checksum_mismatch", .number("count", Int(count)))
             guard count == 3 else { return .rejected }
-            let receipt = preserve(file, capture: capture, verified: false)
+            let receipt = preserve(data, manifest: file.manifest, capture: capture, verified: false)
             if case .kept = receipt { clearCounter(counter, capture: capture) }
             return receipt
         } catch {
@@ -88,25 +108,21 @@ final class WatchInboxReceiver: Sendable {
         }
     }
 
-    private func preserve(_ file: ReceivedFile, capture: CaptureID, verified: Bool) -> Receipt {
+    private func preserve(_ data: Data, manifest: Data, capture: CaptureID, verified: Bool) -> Receipt {
         let payload = locations.inboxPayload(capture, kind: .voice)
-        let manifest = locations.inboxManifest(capture)
-        do throws(any Error) {
+        let destination = locations.inboxManifest(capture)
+        do {
             // Keep the first damaged copy, and never replace good bytes with a damaged retry.
-            if !verified, layer.entryKind(payload) != nil, layer.entryKind(manifest) != nil { return .rejected }
-            #if os(iOS)
-                // A rename keeps the source's protection class. Set Class C before the
-                // atomic move publishes the file for ingest, and let the move sync it.
-                try FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-                    ofItemAtPath: file.url.path)
-            #endif
-            try files.move(file.url, to: payload)
-            try files.place(file.manifest, at: manifest)
+            if !verified, layer.entryKind(payload) != nil, layer.entryKind(destination) != nil {
+                log.capture(capture, "watch_inbox_damaged_retry_rejected")
+                return .rejected
+            }
+            try files.place(data, at: payload)
+            try files.place(manifest, at: destination)
+            log.capture(capture, verified ? "watch_inbox_verified" : "watch_inbox_kept")
             return verified ? .verified(capture) : .kept(capture)
         } catch {
-            let failure = error as? KnotError ?? .writeFailed
-            log.failure(failure.about(capture: capture), "watch_inbox_place_failed")
+            log.failure(error.about(capture: capture), "watch_inbox_place_failed")
             return .rejected
         }
     }
