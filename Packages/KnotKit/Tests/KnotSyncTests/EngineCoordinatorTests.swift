@@ -33,24 +33,100 @@ struct EngineCoordinatorTests {
         #expect(!stopped.scope.contains(attachments))
     }
 
-    @Test func scheduledFetchCoalescesWithPreparedReceiverAndWakesOnZoneLoss() async throws {
+    @Test(arguments: [false, true])
+    func scheduledFetchCoalescesWithPreparedReceiverAndWakesOnZoneLoss(inventory: Bool) async throws {
         let wakes = Mutex<[SyncWakeCause]>([])
         let states = Mutex<[Data]>([])
-        let coordinator = EngineCoordinator(
-            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 },
-            wake: { cause in wakes.withLock { $0.append(cause) } }, accountChanged: { _, _ in })
+        let received = Mutex<[WireAddress]>([])
+        let coordinator = makeCoordinator { cause in wakes.withLock { $0.append(cause) } }
+        let wire = WireRecord.identity(UUID())
         try await coordinator.startFetch(
-            inventory: false, checkpoint: { value in states.withLock { $0.append(value) } }, receive: { _ in })
+            inventory: inventory, checkpoint: { value in states.withLock { $0.append(value) } },
+            receive: { event in
+                if case .batch(let records, _) = event { received.withLock { $0 += records.map(\.record.address) } }
+            })
         await coordinator.beganFetch(scheduled: true)
+        await coordinator.receivedRecords([(try wire.cloudRecord(), .distantPast)], deleted: [])
+        await coordinator.finishedZone(WireZone.stream.cloudID, failure: nil)
         await coordinator.reportedZoneLoss(.purged, zone: WireZone.stream.cloudID)
         await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
         try await coordinator.endFetch(operationError: nil)
+        #expect(received.withLock { $0 } == [wire.address])
         await coordinator.receivedState(Data([1]))
         #expect(states.withLock { $0 } == [Data([1])])
         #expect(wakes.withLock { $0 } == [.scheduledZoneLoss])
         await coordinator.invalidate()
         await coordinator.receivedState(Data([2]))
         #expect(states.withLock { $0 } == [Data([1])])
+    }
+
+    @Test(arguments: [false, true])
+    func scheduledFetchCompletionDoesNotFinishAManualFetch(scheduledFinishesBeforeManualBegins: Bool) async throws {
+        let wakes = Mutex<[SyncWakeCause]>([])
+        let received = Mutex<[WireAddress]>([])
+        let coordinator = makeCoordinator { cause in wakes.withLock { $0.append(cause) } }
+        let wires = try (0..<2).map { _ in
+            try WireRecord(.note(Note(id: NoteID(uuid: UUID()), createdAt: .distantPast)))
+        }
+        await coordinator.beganFetch(scheduled: true)
+        try await coordinator.startFetch(inventory: false) { event in
+            if case .batch(let records, _) = event { received.withLock { $0 += records.map(\.record.address) } }
+        }
+        if !scheduledFinishesBeforeManualBegins { await coordinator.beganFetch(scheduled: false) }
+        await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+        if scheduledFinishesBeforeManualBegins { await coordinator.beganFetch(scheduled: false) }
+        let records = try wires.map { (try $0.cloudRecord(), Date.distantPast) }
+        await coordinator.receivedRecords(records, deleted: [])
+        await coordinator.finishedZone(WireZone.stream.cloudID, failure: nil)
+        #expect(received.withLock { $0 } == wires.map(\.address))
+        #expect(wakes.withLock { $0 }.isEmpty)
+        #expect(!(await coordinator.needsReplay()))
+
+        if scheduledFinishesBeforeManualBegins {
+            // A scheduled completion recorded before the manual start cannot satisfy this fetch.
+            await expectSyncError(.syncFinal) { try await coordinator.endFetch(operationError: nil) }
+        } else {
+            await coordinator.finishedFetch(scheduled: false, streamHasChanges: false)
+            try await coordinator.endFetch(operationError: nil)
+            #expect(!(await coordinator.needsReplay()))
+        }
+    }
+
+    @Test func coalescedInventoryRequiresStreamCompletion() async throws {
+        let coordinator = makeCoordinator()
+        try await coordinator.startFetch(inventory: true) { _ in }
+        await coordinator.beganFetch(scheduled: true)
+        await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+        await expectSyncError(.syncFinal) { try await coordinator.endFetch(operationError: nil) }
+    }
+
+    @Test func zoneLossWakesWhileAnyScheduledFetchIsActive() async throws {
+        let wakes = Mutex<[SyncWakeCause]>([])
+        let coordinator = makeCoordinator { cause in wakes.withLock { $0.append(cause) } }
+        let stream = WireZone.stream.cloudID
+        await coordinator.beganFetch(scheduled: true)
+        await coordinator.beganFetch(scheduled: true)
+        try await coordinator.startFetch(inventory: false) { _ in }
+        await coordinator.beganFetch(scheduled: false)
+        await coordinator.finishedFetch(scheduled: false, streamHasChanges: false)
+        await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+        await coordinator.reportedZoneLoss(.purged, zone: stream)
+        await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+        await coordinator.reportedZoneLoss(.purged, zone: stream)
+        #expect(wakes.withLock { $0 } == [.scheduledZoneLoss])
+    }
+
+    @Test func recordsAfterManualFetchCompletionRequireReplay() async throws {
+        let wakes = Mutex<[SyncWakeCause]>([])
+        let coordinator = makeCoordinator { cause in wakes.withLock { $0.append(cause) } }
+        try await coordinator.startFetch(inventory: false) { _ in Issue.record("Received records after completion") }
+        await coordinator.beganFetch(scheduled: false)
+        await coordinator.finishedFetch(scheduled: false, streamHasChanges: false)
+        let record = try WireRecord.identity(UUID()).cloudRecord()
+        await coordinator.receivedRecords([(record, .distantPast)], deleted: [])
+        #expect(await coordinator.needsReplay())
+        #expect(wakes.withLock { $0 } == [.recordsWithoutReceiver])
+        await expectSyncError(.syncTransient) { try await coordinator.endFetch(operationError: nil) }
     }
 
     @Test func unconsumedScheduledChangesRequireReplayBeforePersistingState() async throws {
@@ -190,6 +266,46 @@ struct EngineCoordinatorTests {
         await coordinator.finishedSend(scheduled: false)
         await expectSyncError(.cancelled) { _ = try await coordinator.endSend(operationError: nil) }
         #expect(accounts.withLock { $0 } == [.accountChanged])
+    }
+
+    @Test(arguments: [false, true])
+    func scheduledSendPreservesManualAcknowledgements(scheduledFinishesBeforeManualBegins: Bool) async throws {
+        let coordinator = makeCoordinator()
+        let wires = try (0..<2).map { _ in
+            try WireRecord(.note(Note(id: NoteID(uuid: UUID()), createdAt: .distantPast)))
+        }
+        let first = wires[0].address
+        let second = wires[1].address
+        let serverDate = Date(timeIntervalSinceReferenceDate: 55)
+        try await coordinator.startSend(wires.map(WireChange.save))
+        if scheduledFinishesBeforeManualBegins {
+            await coordinator.beganSend(scheduled: true)
+            #expect(await coordinator.nextBatch(scope: .all, scheduled: true) == nil)
+            await coordinator.finishedSend(scheduled: true)
+        }
+        await coordinator.beganSend(scheduled: false)
+        let batch = try #require(await coordinator.nextBatch(scope: .all, scheduled: false))
+        #expect(batch.recordsToSave.map(\.recordID) == wires.map(\.address.cloudID))
+        if !scheduledFinishesBeforeManualBegins {
+            await coordinator.beganSend(scheduled: true)
+            #expect(await coordinator.nextBatch(scope: .all, scheduled: true) == nil)
+        }
+        await coordinator.receivedSendResults([first.cloudID: .saved(systemFields: Data([1]), serverDate: serverDate)])
+        if !scheduledFinishesBeforeManualBegins { await coordinator.finishedSend(scheduled: true) }
+        await coordinator.receivedSendResults([second.cloudID: .saved(systemFields: Data([2]), serverDate: serverDate)])
+        await coordinator.finishedSend(scheduled: false)
+        await coordinator.receivedSendResults([second.cloudID: .rejected(.syncFinal)])
+
+        let results = try await coordinator.endSend(operationError: nil)
+        #expect(Set(results.keys) == [first, second])
+        for (address, fields) in [(first, Data([1])), (second, Data([2]))] {
+            guard case .saved(let savedFields, let savedDate) = results[address] else {
+                Issue.record("Missing saved result for an offered record")
+                continue
+            }
+            #expect(savedFields == fields)
+            #expect(savedDate == serverDate)
+        }
     }
 
     @Test(arguments: [CKError.Code.limitExceeded, .zoneBusy])
@@ -358,9 +474,9 @@ struct EngineCoordinatorTests {
         #expect(!detachedFlag)
     }
 
-    private func makeCoordinator() -> EngineCoordinator {
+    private func makeCoordinator(wake: @escaping @Sendable (SyncWakeCause) -> Void = { _ in }) -> EngineCoordinator {
         EngineCoordinator(
-            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: { _ in },
+            epoch: UUID(), expectedAccount: "synthetic-account", pendingCount: { 0 }, wake: wake,
             accountChanged: { _, _ in })
     }
 }

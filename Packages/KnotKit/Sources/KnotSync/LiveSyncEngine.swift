@@ -106,13 +106,27 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
             }
         }
         changeWatch = Task { [weak self] in
-            for await cursor in storeChanges { await self?.wake(.storeChange(counter: cursor.counter)) }
+            for await cursor in storeChanges { await self?.storeChanged(counter: cursor.counter) }
         }
         accountWatch = Task { [weak self] in
             for await _ in NotificationCenter.default.notifications(named: .CKAccountChanged) {
                 await self?.wake(.accountNotification)
             }
         }
+    }
+
+    static func shouldWakeForStoreChange(_ diagnostics: SyncDiagnostics) -> Bool {
+        diagnostics.pending > diagnostics.recordTooLarge
+    }
+
+    private func storeChanged(counter: Int64) async {
+        guard let run else { return }
+        // Diagnostics count pending rows before a zone is bound. A read failure still wakes sync.
+        if let diagnostics = try? await run.repository.diagnostics(), !Self.shouldWakeForStoreChange(diagnostics) {
+            return
+        }
+        guard self.run?.id == run.id else { return }
+        wake(.storeChange(counter: counter))
     }
 
     static func syncedSettingsChanged(_ previous: Settings, _ current: Settings) -> Bool {

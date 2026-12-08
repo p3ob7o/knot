@@ -39,10 +39,68 @@ import Testing
         let b = try sim.replica(1)
         let receipt = try await a.capture("Synthetic remote note")
         try await a.sync()
+        let beforeFetch = try await b.notes.cursor()
+        await b.transport.afterNextFetchBatch { () throws(KnotError) in
+            let diagnostics = try await b.store.sync.diagnostics()
+            #expect(diagnostics.pending == 0)
+            #expect(!LiveSyncEngine.shouldWakeForStoreChange(diagnostics))
+        }
         try await b.sync()
+        #expect(try await b.notes.cursor().counter > beforeFetch.counter)
         #expect(try await b.notes.note(receipt.noteID)?.isShown == true)
         #expect(await b.transport.operations() == [.fetch(inventory: true)])
         #expect(try await b.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func aDraftCheckpointWakesSyncOnlyOnceFinalizedEvenBeforeZoneBinding() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let repository = replica.store.sync
+        let draft = NewCapture(
+            id: replica.ids.make(), kind: .typed,
+            origin: CaptureOrigin(source: .device(replica.store.database.deviceID), surface: .app),
+            launchID: replica.ids.make(), placement: .newNote, startedAt: replica.clock.now(),
+            body: .text("Synthetic draft"), revision: 1)
+        let receipt = try await replica.notes.record(draft)
+        let segment = try #require(receipt.segmentIDs.first)
+        let beforeCheckpoint = try await replica.notes.cursor()
+        let text = "Synthetic draft checkpoint"
+        _ = try await replica.notes.checkpoint(CaptureCheckpoint(captureID: draft.id, text: text, revision: 2))
+        #expect(try await replica.notes.segment(segment)?.segment.state == .typed(.draft))
+        #expect(try await replica.notes.cursor().counter > beforeCheckpoint.counter)
+        let draftDiagnostics = try await repository.diagnostics()
+        #expect(draftDiagnostics.pending == 0)
+        #expect(!LiveSyncEngine.shouldWakeForStoreChange(draftDiagnostics))
+
+        _ = try await replica.notes.end(
+            CaptureEnd(captureID: draft.id, endedAt: replica.clock.now(), outcome: .stored(.text(text)), revision: 3))
+        #expect(try await repository.sendableWorkCount() == 0)
+        let finalizedDiagnostics = try await repository.diagnostics()
+        #expect(finalizedDiagnostics.pending > 0)
+        #expect(LiveSyncEngine.shouldWakeForStoreChange(finalizedDiagnostics))
+    }
+
+    @Test func isolatedOversizeAloneDoesNotWakeSync() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let receipt = try await replica.capture("Synthetic record that the transport rejects as oversized")
+        let segment = try #require(receipt.segmentIDs.first)
+        await replica.transport.rejectOversized(WireAddress(.segment, segment.description))
+        try await replica.sync()
+
+        let repository = replica.store.sync
+        let isolated = try await repository.diagnostics()
+        #expect(isolated.pending == 1)
+        #expect(isolated.recordTooLarge == isolated.pending)
+        #expect(!LiveSyncEngine.shouldWakeForStoreChange(isolated))
+
+        _ = try await replica.capture("Synthetic sendable record")
+        let mixed = try await repository.diagnostics()
+        #expect(mixed.recordTooLarge == isolated.recordTooLarge)
+        #expect(mixed.pending > mixed.recordTooLarge)
+        #expect(LiveSyncEngine.shouldWakeForStoreChange(mixed))
     }
 
     /// segment-record-arrives-before-its-note

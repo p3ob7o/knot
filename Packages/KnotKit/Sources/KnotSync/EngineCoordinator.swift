@@ -14,6 +14,7 @@ actor EngineCoordinator {
         let inventory: Bool
         var streamFinished = false
         var finished = false
+        var coalescedScheduledFinished = false
         var failure: KnotError?
     }
 
@@ -34,7 +35,8 @@ actor EngineCoordinator {
     private var fetch: Fetch?
     private var send: Send?
     private var zoneLoss: ZoneLoss?
-    private var scheduledFetch = false
+    private var scheduledFetchCount = 0
+    private var manualFetchActive = false
     private var replayRequired = false
     private var checkpoint: (@Sendable (Data) async throws(KnotError) -> Void)?
     private var stateFailure: KnotError?
@@ -57,6 +59,9 @@ actor EngineCoordinator {
         checkpoint = nil
         fetch = nil
         send = nil
+        manualFetchActive = false
+        scheduledFetchCount = 0
+        manualSend = false
     }
 
     func ensureValid() throws(KnotError) {
@@ -74,7 +79,7 @@ actor EngineCoordinator {
         // A fresh engine may replay a historical loss. The next sentinel read
         // decides whether this applies to the current Stream.
         zoneLoss = loss
-        if scheduledFetch { wake(.scheduledZoneLoss) }
+        if scheduledFetchCount > 0 { wake(.scheduledZoneLoss) }
     }
 
     func reportedLoss() -> ZoneLoss? { zoneLoss }
@@ -89,6 +94,7 @@ actor EngineCoordinator {
     ) throws(KnotError) {
         try ensureValid()
         self.checkpoint = checkpoint
+        manualFetchActive = false
         fetch = Fetch(receive: receive, inventory: inventory)
     }
 
@@ -101,7 +107,15 @@ actor EngineCoordinator {
         return options
     }
 
-    func beganFetch(scheduled: Bool) { scheduledFetch = scheduled }
+    func beganFetch(scheduled: Bool) {
+        guard valid else { return }
+        if scheduled {
+            scheduledFetchCount += 1
+        } else if fetch != nil {
+            manualFetchActive = true
+            fetch?.coalescedScheduledFinished = false
+        }
+    }
 
     func receivedRecords(_ records: [(record: CKRecord, serverDate: Date?)], deleted: [WireAddress]) async {
         guard valid else { return }
@@ -154,22 +168,31 @@ actor EngineCoordinator {
 
     func finishedFetch(scheduled: Bool, streamHasChanges: Bool) {
         guard valid else { return }
-        scheduledFetch = false
-        if fetch != nil { fetch?.finished = true }
-        if scheduled && (replayRequired || streamHasChanges) { wake(.scheduledFetchReplay) }
+        if scheduled {
+            if scheduledFetchCount > 0 { scheduledFetchCount -= 1 }
+            // CloudKit may satisfy the manual request with a scheduled fetch.
+            // Keep the receiver open in case CloudKit starts a manual fetch next.
+            if !manualFetchActive { fetch?.coalescedScheduledFinished = true }
+            if replayRequired || streamHasChanges { wake(.scheduledFetchReplay) }
+        } else {
+            manualFetchActive = false
+            fetch?.finished = true
+        }
     }
 
     func endFetch(operationError: KnotError?) throws(KnotError) {
         var complete = false
         defer {
             fetch = nil
+            manualFetchActive = false
             if !complete { replayRequired = true }
         }
         try ensureValid()
         if replayRequired { throw .syncTransient }
         if let operationError, operationError.code == KnotError.syncUnknownItem.code { throw operationError }
         if let failure = fetch?.failure ?? operationError { throw failure }
-        guard let fetch, fetch.finished, !fetch.inventory || fetch.streamFinished else { throw .syncFinal }
+        guard let fetch, fetch.finished || fetch.coalescedScheduledFinished, !fetch.inventory || fetch.streamFinished
+        else { throw .syncFinal }
         complete = true
     }
 
@@ -206,7 +229,10 @@ actor EngineCoordinator {
         }
     }
 
-    func beganSend(scheduled: Bool) { manualSend = !scheduled }
+    func beganSend(scheduled: Bool) {
+        guard valid else { return }
+        if !scheduled { manualSend = true }
+    }
 
     func receivedSendResults(_ results: [CKRecord.ID: WireSendResult]) {
         guard valid, manualSend, let addresses = send?.offered else { return }
@@ -217,6 +243,7 @@ actor EngineCoordinator {
 
     func finishedSend(scheduled: Bool) {
         guard valid, !scheduled else { return }
+        manualSend = false
         send?.finished = true
     }
 
