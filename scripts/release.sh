@@ -62,8 +62,8 @@
 # XCODE_XCCONFIG_FILE is set, since its settings override the command line's.
 #
 # Before anything is built it reads the tree: the level, which is refused when it opens sync and
-# the tree has no committed CloudKit schema file, so every level from M4 on is refused until that
-# file's path is named below; the evidence of each milestone below the level, its annotated tag
+# the tree does not hold the committed CloudKit schema file (CloudKit/schema.ckdb); the evidence
+# of each milestone below the level, its annotated tag
 # m<n> at or before the commit, the convention the tag m1 shows; and the App Store icons' sources,
 # which may carry no alpha channel on iOS and watchOS. The checks on the archive, each naming the part that fails:
 # the product's parts at their paths, with their identifiers, platforms, device families and the keys
