@@ -3,25 +3,50 @@ import Synchronization
 
 /// One model uses this clock in a test. Advancing it wakes the model's current expiry task.
 final class ManualRecordingClock: Sendable {
-    private let time = Mutex(Duration.zero)
-    private let requestedDeadline = Mutex<Duration?>(nil)
-    private let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private struct State {
+        var time: Duration = .zero
+        var requestedDeadline: Duration?
+        var nextID: UInt64 = 0
+        var waiters: [UInt64: AsyncStream<Void>.Continuation] = [:]
+    }
 
-    var deadline: Duration? { requestedDeadline.withLock { $0 } }
+    private let state = Mutex(State())
+
+    var deadline: Duration? { state.withLock { $0.requestedDeadline } }
 
     func advance(by duration: Duration) {
-        time.withLock { $0 += duration }
-        changes.continuation.yield(())
+        let continuations = state.withLock { state -> [AsyncStream<Void>.Continuation] in
+            state.time += duration
+            return Array(state.waiters.values)
+        }
+        for continuation in continuations {
+            continuation.yield(())
+        }
     }
 
     var clock: RecordingClock {
         RecordingClock(
-            now: { self.time.withLock { $0 } },
+            now: { self.state.withLock { $0.time } },
             sleepUntil: { deadline in
-                self.requestedDeadline.withLock { $0 = deadline }
-                if self.time.withLock({ $0 >= deadline }) { return }
-                for await _ in self.changes.stream {
-                    if self.time.withLock({ $0 >= deadline }) { return }
+                let registration: (id: UInt64, stream: AsyncStream<Void>)? = self.state.withLock { state in
+                    state.requestedDeadline = deadline
+                    if state.time >= deadline { return nil }
+                    let id = state.nextID
+                    state.nextID &+= 1
+                    let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+                    state.waiters[id] = continuation
+                    return (id, stream)
+                }
+                guard let (id, stream) = registration else {
+                    try Task.checkCancellation()
+                    return
+                }
+                defer {
+                    let continuation = self.state.withLock { $0.waiters.removeValue(forKey: id) }
+                    continuation?.finish()
+                }
+                for await _ in stream {
+                    if self.state.withLock({ $0.time >= deadline }) { return }
                 }
                 try Task.checkCancellation()
             })

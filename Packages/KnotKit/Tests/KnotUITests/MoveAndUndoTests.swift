@@ -48,9 +48,23 @@ import Testing
     }
 
     @Test func unchangedFieldCallbacksPreserveInFlightAndActiveUndoOffers() async throws {
-        let rig = StoreRig()
-        let (note, first, second) = try await twoCaptures(rig)
-        let model = rig.open(note)
+        let rig = await PreviewRig.make()
+        defer { rig.remove() }
+        let firstCapture = try await rig.environment.engine.begin(
+            CaptureRequest(kind: .typed, surface: .app, text: "about the roof"))
+        _ = try await rig.environment.engine.end(firstCapture.captureID)
+        let secondCapture = try await rig.environment.engine.begin(
+            CaptureRequest(kind: .typed, surface: .app, text: "buy stamps"))
+        _ = try await rig.environment.engine.end(secondCapture.captureID)
+        let note = try #require(firstCapture.noteID)
+        #expect(secondCapture.noteID == note)
+        let first = SegmentID(firstCapture.captureID)
+        let second = SegmentID(secondCapture.captureID)
+
+        let timer = ManualRecordingClock()
+        let model = NoteViewModel(
+            environment: rig.environment, context: rig.context, opening: note, announcer: rig.announcer,
+            recordingClock: timer.clock)
 
         // Move before refresh() populates record, and deliver a no-op empty field callback
         // while the queued move is still in flight (as macOS TextField bindings can do on focus).
@@ -76,6 +90,8 @@ import Testing
         model.delete(first)
         model.fieldChanged("next thought")
         await settled(model)
+        #expect(model.undoOffer == .deletedSegment(first))
+        model.fieldChanged("next thought")
         #expect(model.undoOffer == .deletedSegment(first))
 
         model.fieldChanged("next thought!")
