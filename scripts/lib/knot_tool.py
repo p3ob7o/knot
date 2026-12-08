@@ -2561,12 +2561,16 @@ def _read_index_schema(relpath):
     if listed.returncode != 0:
         return None, f"staged {relpath}: git ls-files failed"
     entries = []
+    prefix = relpath + "/"
     for entry in listed.stdout.split(b"\0"):
         if not entry:
             continue
         meta, _, path_bytes = entry.partition(b"\t")
-        if path_bytes.decode("utf-8", errors="surrogateescape") == relpath:
+        entry_path = path_bytes.decode("utf-8", errors="surrogateescape")
+        if entry_path == relpath:
             entries.append(meta.decode("ascii", errors="replace").split())
+        elif entry_path.startswith(prefix):
+            return None, f"staged {relpath}: staged schema path is a directory (contains {entry_path})"
     if not entries:
         return None, None
     if len(entries) != 1 or len(entries[0]) < 3 or entries[0][2] != "0":
@@ -2690,10 +2694,14 @@ def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
         if work_text is None:
             print(
                 f"cloudkit-schema: HEAD:{relpath} is valid ({type_count} record types, {field_count} fields); "
-                f"removal from index and working tree is allowed because {base} has no schema"
+                f"removal from index and working tree is allowed because the merge base with {base} "
+                f"({merge_base[:9]}) has no schema"
             )
         else:
-            print(f"cloudkit-schema: {relpath} is valid (new since {base}: {type_count} record types, {field_count} fields)")
+            print(
+                f"cloudkit-schema: {relpath} is valid (new since the merge base with {base} "
+                f"({merge_base[:9]}): {type_count} record types, {field_count} fields)"
+            )
     else:
         print(f"cloudkit-schema: {relpath} is additive over {base} ({type_count} record types, {field_count} fields)")
     return 0

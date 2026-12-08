@@ -850,11 +850,11 @@ with open(fresh_schema, "w", encoding="utf-8") as f:
     f.write("DEFINE SCHEMA\n")
 expect("first-ever-untracked", False, "not tracked in the git index", cwd=fresh_repo)
 subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
-expect("first-ever-header-only-staged", True, "is valid (new since main: 0 record types, 0 fields)", cwd=fresh_repo)
+expect("first-ever-header-only-staged", True, "0 record types, 0 fields)", cwd=fresh_repo)
 with open(fresh_schema, "w", encoding="utf-8") as f:
     f.write(base)
 subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
-expect("first-ever-staged", True, "is valid (new since main", cwd=fresh_repo)
+expect("first-ever-staged", True, "is valid (new since the merge base with main", cwd=fresh_repo)
 subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "-b", "branch-schema"], check=True)
 subprocess.run(["git", "-C", fresh_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "add schema"], check=True)
 subprocess.run(["git", "-C", fresh_repo, "rm", "--quiet", "CloudKit/schema.ckdb"], check=True)
@@ -867,10 +867,27 @@ expect(
 expect(
     "branch-only-git-rm-reports-removal",
     True,
-    "removal from index and working tree is allowed because main has no schema",
+    "removal from index and working tree is allowed because the merge base with main",
+    cwd=fresh_repo,
+)
+# 7b. Staged directory at CloudKit/schema.ckdb (with working copy removed) must fail.
+os.makedirs(fresh_schema, exist_ok=True)
+child_file = os.path.join(fresh_schema, "child")
+with open(child_file, "w", encoding="utf-8") as f:
+    f.write("nested\n")
+subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb/child"], check=True)
+os.unlink(child_file)
+os.rmdir(fresh_schema)
+expect(
+    "staged-directory-at-schema-path",
+    False,
+    "staged schema path is a directory",
     cwd=fresh_repo,
 )
 subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "--force", "main"], check=True)
+fresh_ck_dir = os.path.join(fresh_repo, "CloudKit")
+if os.path.isdir(fresh_ck_dir):
+    os.rmdir(fresh_ck_dir)
 
 # 8. Committed symlink parent directory in HEAD must fail even when index and working tree restore a regular file.
 subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "-b", "symlink-parent"], check=True)
