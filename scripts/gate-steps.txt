@@ -17,7 +17,7 @@
 doctor	required	WP-01	The machine: no cloud-synced folder, the disk floor, the pinned Xcode and XcodeGen, the simulator runtimes, and the on-device models.
 plan	required	WP-01	scripts/check-plan.sh.
 links	required	WP-01	Every relative link in a Markdown file resolves.
-cloudkit-schema	required	WP-01	CloudKit/schema.ckdb parses cleanly and every change from the base is additive (no dropped record types, fields, indexes, grants, or security roles, and no changed field types or encryption).
+cloudkit-schema	required	WP-01	CloudKit/schema.ckdb parses cleanly and every change from the base is additive (no dropped record types, fields, indexes, grants, or roles, and no changed field types or encryption).
 fixtures	required	WP-04	Fixtures/tools/generate.sh --check: the committed fixtures match a fresh run, and the generated audio has its format and length.
 format	required	WP-01	swift format lint --strict with .swift-format.
 pins	required	WP-01	GRDB's version and revision for SwiftPM and for Xcode, and no other dependency.

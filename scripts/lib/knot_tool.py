@@ -2100,15 +2100,29 @@ def cmd_fixtures_audio(fixtures, write_stamp=False):
 
 
 CLOUDKIT_SCHEMA_PATH = "CloudKit/schema.ckdb"
-CKDB_SCALAR_TYPES = frozenset({
-    "ASSET", "BYTES", "DOUBLE", "INT64", "LOCATION", "REFERENCE", "STRING", "TIMESTAMP",
+CKDB_ENCRYPTABLE_TYPES = frozenset({
+    "BYTES", "DOUBLE", "INT64", "LOCATION", "STRING", "TIMESTAMP",
 })
+CKDB_SCALAR_TYPES = CKDB_ENCRYPTABLE_TYPES | frozenset({"ASSET", "REFERENCE"})
 CKDB_INDEXES = frozenset({"QUERYABLE", "SEARCHABLE", "SORTABLE"})
 CKDB_GRANTS = frozenset({"READ", "WRITE", "CREATE"})
+CKDB_RESERVED_WORDS = frozenset({
+    "GRANT", "PREFERRED", "QUERYABLE", "SORTABLE", "SEARCHABLE",
+})
+CKDB_UNQUOTED_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+CKDB_QUOTED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class CkdbParseError(Exception):
     pass
+
+
+def _is_ascii_ident_start(ch):
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_"
+
+
+def _is_ascii_ident_part(ch):
+    return _is_ascii_ident_start(ch) or ("0" <= ch <= "9")
 
 
 def _tokenize_ckdb(text, label):
@@ -2125,7 +2139,7 @@ def _tokenize_ckdb(text, label):
             line += 1
             i += 1
             continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+        if (ch == "/" and i + 1 < n and text[i + 1] == "/") or (ch == "-" and i + 1 < n and text[i + 1] == "-"):
             i += 2
             while i < n and text[i] != "\n":
                 i += 1
@@ -2148,33 +2162,22 @@ def _tokenize_ckdb(text, label):
         if ch == '"':
             start_line = line
             i += 1
-            chars = []
-            while i < n:
-                c = text[i]
-                if c == '"':
-                    i += 1
-                    break
-                if c == "\\":
-                    i += 1
-                    if i >= n or text[i] not in ('"', "\\"):
-                        raise CkdbParseError(f"{label}:{start_line}: unsupported escape in quoted identifier")
-                    chars.append(text[i])
-                    i += 1
-                    continue
-                if c in ("\n", "\r"):
+            start = i
+            while i < n and text[i] != '"':
+                if text[i] in ("\n", "\r"):
                     raise CkdbParseError(f"{label}:{start_line}: unterminated quoted identifier")
-                chars.append(c)
                 i += 1
-            else:
+            if i >= n:
                 raise CkdbParseError(f"{label}:{start_line}: unterminated quoted identifier")
-            value = "".join(chars)
-            if not value:
-                raise CkdbParseError(f"{label}:{start_line}: empty quoted identifier")
+            value = text[start:i]
+            i += 1
+            if not CKDB_QUOTED_NAME_RE.match(value):
+                raise CkdbParseError(f"{label}:{start_line}: invalid quoted identifier {value!r}")
             tokens.append(("STRING", value, start_line))
             continue
-        if ch.isalpha() or ch == "_":
+        if _is_ascii_ident_start(ch):
             start = i
-            while i < n and (text[i].isalnum() or text[i] == "_"):
+            while i < n and _is_ascii_ident_part(text[i]):
                 i += 1
             tokens.append(("IDENT", text[start:i], line))
             continue
@@ -2217,15 +2220,54 @@ def parse_ckdb(text, label="schema.ckdb"):
 
     def expect_name(what):
         tok = advance()
-        if tok[0] not in ("IDENT", "STRING"):
+        if tok[0] == "STRING":
+            return tok[1], tok[2]
+        if tok[0] != "IDENT":
             raise CkdbParseError(f"{label}:{tok[2]}: expected {what}, got {tok[1]!r}")
+        if tok[1].upper() in CKDB_RESERVED_WORDS:
+            raise CkdbParseError(
+                f"{label}:{tok[2]}: reserved word {tok[1]!r} must be quoted to be used as {what}")
+        if not CKDB_UNQUOTED_NAME_RE.match(tok[1]):
+            raise CkdbParseError(
+                f"{label}:{tok[2]}: identifier {tok[1]!r} starting with '_' must be quoted")
         return tok[1], tok[2]
+
+    def parse_primitive_type(context):
+        encrypted = False
+        nxt = peek()
+        if nxt is not None and nxt[0] == "IDENT" and nxt[1].upper() == "ENCRYPTED":
+            advance()
+            encrypted = True
+        type_tok = advance()
+        if type_tok[0] != "IDENT":
+            raise CkdbParseError(
+                f"{label}:{type_tok[2]}: expected field type for {context}, got {type_tok[1]!r}")
+        kind = type_tok[1].upper()
+        if encrypted:
+            if kind not in CKDB_ENCRYPTABLE_TYPES:
+                raise CkdbParseError(
+                    f"{label}:{type_tok[2]}: type {type_tok[1]!r} cannot be ENCRYPTED on {context}")
+            return True, kind
+        if kind == "NUMBER":
+            p = peek()
+            if p is not None and p[0] == "IDENT" and p[1].upper() == "PREFERRED":
+                expect_keyword("PREFERRED")
+                expect_keyword("AS")
+                pref_tok = advance()
+                if pref_tok[0] != "IDENT" or pref_tok[1].upper() not in ("INT64", "DOUBLE"):
+                    raise CkdbParseError(
+                        f"{label}:{pref_tok[2]}: expected INT64 or DOUBLE after PREFERRED AS on {context}, got {pref_tok[1]!r}")
+                return False, f"NUMBER PREFERRED AS {pref_tok[1].upper()}"
+            return False, "NUMBER"
+        if kind in CKDB_SCALAR_TYPES:
+            return False, kind
+        raise CkdbParseError(f"{label}:{type_tok[2]}: unknown field type {type_tok[1]!r} for {context}")
 
     expect_keyword("DEFINE")
     expect_keyword("SCHEMA")
 
     record_types = {}
-    security_roles = set()
+    roles = set()
 
     while pos < total:
         tok = peek()
@@ -2238,104 +2280,98 @@ def parse_ckdb(text, label="schema.ckdb"):
             expect_punct("(")
             fields = {}
             grants = set()
-            while True:
-                entry = peek()
-                if entry is None:
-                    raise CkdbParseError(f"{label}:{type_line}: unterminated RECORD TYPE {type_name}")
-                if entry[0] == "IDENT" and entry[1].upper() == "GRANT":
-                    expect_keyword("GRANT")
-                    perms = []
-                    while True:
-                        perm_tok = advance()
-                        if perm_tok[0] != "IDENT" or perm_tok[1].upper() not in CKDB_GRANTS:
-                            raise CkdbParseError(
-                                f"{label}:{perm_tok[2]}: expected GRANT permission, got {perm_tok[1]!r}")
-                        perms.append(perm_tok[1].upper())
-                        nxt = peek()
-                        if nxt is not None and nxt[0] == "PUNCT" and nxt[1] == ",":
-                            advance()
-                            continue
-                        break
-                    expect_keyword("TO")
-                    role_name, _ = expect_name("grant target role")
-                    for perm in perms:
-                        grants.add((role_name, perm))
-                else:
-                    field_name, field_line = expect_name("field name")
-                    if field_name in fields:
-                        raise CkdbParseError(
-                            f"{label}:{field_line}: duplicate field {type_name}.{field_name}")
-                    encrypted = False
-                    nxt = peek()
-                    if nxt is not None and nxt[0] == "IDENT" and nxt[1].upper() == "ENCRYPTED":
-                        advance()
-                        encrypted = True
-                    type_tok = advance()
-                    if type_tok[0] != "IDENT":
-                        raise CkdbParseError(
-                            f"{label}:{type_tok[2]}: expected field type for {type_name}.{field_name}, got {type_tok[1]!r}")
-                    kind = type_tok[1].upper()
-                    if kind == "LIST":
-                        expect_punct("<")
-                        elem_tok = advance()
-                        if elem_tok[0] != "IDENT" or elem_tok[1].upper() not in CKDB_SCALAR_TYPES:
-                            raise CkdbParseError(
-                                f"{label}:{elem_tok[2]}: unknown LIST element type {elem_tok[1]!r} for {type_name}.{field_name}")
-                        expect_punct(">")
-                        field_type = f"LIST<{elem_tok[1].upper()}>"
-                    elif kind in CKDB_SCALAR_TYPES:
-                        field_type = kind
-                    else:
-                        raise CkdbParseError(
-                            f"{label}:{type_tok[2]}: unknown field type {type_tok[1]!r} for {type_name}.{field_name}")
-                    indexes = set()
-                    while True:
-                        idx_tok = peek()
-                        if idx_tok is None or idx_tok[0] == "PUNCT":
+            if peek() is not None and peek()[0] == "PUNCT" and peek()[1] == ")":
+                advance()
+            else:
+                while True:
+                    entry = peek()
+                    if entry is None:
+                        raise CkdbParseError(f"{label}:{type_line}: unterminated RECORD TYPE {type_name}")
+                    if entry[0] == "IDENT" and entry[1].upper() == "GRANT":
+                        expect_keyword("GRANT")
+                        perms = []
+                        while True:
+                            perm_tok = advance()
+                            if perm_tok[0] != "IDENT" or perm_tok[1].upper() not in CKDB_GRANTS:
+                                raise CkdbParseError(
+                                    f"{label}:{perm_tok[2]}: expected GRANT permission, got {perm_tok[1]!r}")
+                            perms.append(perm_tok[1].upper())
+                            nxt = peek()
+                            if nxt is not None and nxt[0] == "PUNCT" and nxt[1] == ",":
+                                advance()
+                                continue
                             break
-                        if idx_tok[0] != "IDENT" or idx_tok[1].upper() not in CKDB_INDEXES:
+                        expect_keyword("TO")
+                        role_name, _ = expect_name("grant target role")
+                        for perm in perms:
+                            grants.add((role_name, perm))
+                    else:
+                        field_name, field_line = expect_name("field name")
+                        if field_name in fields:
                             raise CkdbParseError(
-                                f"{label}:{idx_tok[2]}: unexpected field modifier {idx_tok[1]!r} on {type_name}.{field_name}")
-                        idx = advance()[1].upper()
-                        if idx in indexes:
-                            raise CkdbParseError(
-                                f"{label}:{idx_tok[2]}: duplicate index {idx} on {type_name}.{field_name}")
-                        indexes.add(idx)
-                    fields[field_name] = {
-                        "encrypted": encrypted,
-                        "type": field_type,
-                        "indexes": frozenset(indexes),
-                    }
-                sep = advance()
-                if sep[0] == "PUNCT" and sep[1] == ",":
-                    continue
-                if sep[0] == "PUNCT" and sep[1] == ")":
-                    break
-                raise CkdbParseError(f"{label}:{sep[2]}: expected ',' or ')' in RECORD TYPE {type_name}, got {sep[1]!r}")
+                                f"{label}:{field_line}: duplicate field {type_name}.{field_name}")
+                        context = f"{type_name}.{field_name}"
+                        first_type = peek()
+                        if first_type is not None and first_type[0] == "IDENT" and first_type[1].upper() == "LIST":
+                            advance()
+                            expect_punct("<")
+                            encrypted, elem_type = parse_primitive_type(context)
+                            expect_punct(">")
+                            field_type = f"LIST<{elem_type}>"
+                        else:
+                            encrypted, field_type = parse_primitive_type(context)
+                        indexes = set()
+                        while True:
+                            idx_tok = peek()
+                            if idx_tok is None or idx_tok[0] == "PUNCT":
+                                break
+                            if idx_tok[0] != "IDENT" or idx_tok[1].upper() not in CKDB_INDEXES:
+                                raise CkdbParseError(
+                                    f"{label}:{idx_tok[2]}: unexpected field modifier {idx_tok[1]!r} on {context}")
+                            idx = advance()[1].upper()
+                            if encrypted:
+                                raise CkdbParseError(
+                                    f"{label}:{idx_tok[2]}: encrypted field {context} cannot have index {idx}")
+                            if idx in indexes:
+                                raise CkdbParseError(
+                                    f"{label}:{idx_tok[2]}: duplicate index {idx} on {context}")
+                            indexes.add(idx)
+                        fields[field_name] = {
+                            "encrypted": encrypted,
+                            "type": field_type,
+                            "indexes": frozenset(indexes),
+                        }
+                    sep = advance()
+                    if sep[0] == "PUNCT" and sep[1] == ",":
+                        continue
+                    if sep[0] == "PUNCT" and sep[1] == ")":
+                        break
+                    raise CkdbParseError(
+                        f"{label}:{sep[2]}: expected ',' or ')' in RECORD TYPE {type_name}, got {sep[1]!r}")
             expect_punct(";")
             record_types[type_name] = {"fields": fields, "grants": frozenset(grants)}
-        elif tok[0] == "IDENT" and tok[1].upper() == "SECURITY":
-            expect_keyword("SECURITY")
+        elif tok[0] == "IDENT" and tok[1].upper() == "CREATE":
+            expect_keyword("CREATE")
             expect_keyword("ROLE")
-            role_name, role_line = expect_name("security role name")
-            if role_name in security_roles:
-                raise CkdbParseError(f"{label}:{role_line}: duplicate SECURITY ROLE {role_name}")
+            role_name, role_line = expect_name("role name")
+            if role_name in roles:
+                raise CkdbParseError(f"{label}:{role_line}: duplicate CREATE ROLE {role_name}")
             expect_punct(";")
-            security_roles.add(role_name)
+            roles.add(role_name)
         else:
             raise CkdbParseError(f"{label}:{tok[2]}: unexpected top-level token {tok[1]!r}")
 
-    if not record_types:
-        raise CkdbParseError(f"{label}: schema declares no RECORD TYPE")
-    return {"record_types": record_types, "security_roles": frozenset(security_roles)}
+    if not record_types and not roles:
+        raise CkdbParseError(f"{label}: schema declares no RECORD TYPE or ROLE")
+    return {"record_types": record_types, "roles": frozenset(roles)}
 
 
 def compare_ckdb_additive(base_schema, head_schema):
     """Returns a list of non-additive changes between two parsed CloudKit schemas."""
     problems = []
-    for role in sorted(base_schema["security_roles"]):
-        if role not in head_schema["security_roles"]:
-            problems.append(f'SECURITY ROLE "{role}" was removed')
+    for role in sorted(base_schema["roles"]):
+        if role not in head_schema["roles"]:
+            problems.append(f'CREATE ROLE {role} was removed')
     for type_name in sorted(base_schema["record_types"]):
         if type_name not in head_schema["record_types"]:
             problems.append(f"RECORD TYPE {type_name} was removed")
@@ -2432,9 +2468,43 @@ def _read_git_schema(commit, relpath):
         return None, f"{commit}:{relpath}: invalid UTF-8 ({exc})"
 
 
+def _read_index_schema(relpath):
+    listed = subprocess.run(
+        ["git", "ls-files", "--stage", "-z", "--", relpath],
+        capture_output=True,
+    )
+    if listed.returncode != 0:
+        return None, f"staged {relpath}: git ls-files failed"
+    entries = []
+    for entry in listed.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, path_bytes = entry.partition(b"\t")
+        if path_bytes.decode("utf-8", errors="surrogateescape") == relpath:
+            entries.append(meta.decode("ascii", errors="replace").split())
+    if not entries:
+        return None, None
+    if len(entries) != 1 or len(entries[0]) < 3 or entries[0][2] != "0":
+        return None, f"staged {relpath}: unresolved merge conflict in git index"
+    mode, obj_hash = entries[0][0], entries[0][1]
+    if mode not in ("100644", "100755"):
+        return None, f"staged {relpath}: staged schema is not a regular file (mode {mode})"
+    blob = subprocess.run(
+        ["git", "cat-file", "blob", obj_hash],
+        capture_output=True,
+    )
+    if blob.returncode != 0:
+        return None, f"staged {relpath}: could not read staged blob from git"
+    try:
+        return blob.stdout.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"staged {relpath}: invalid UTF-8 ({exc})"
+
+
 def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
-    """Checks that CloudKit/schema.ckdb parses cleanly and any change from the merge base
-    with <base> is strictly additive (docs/plan/WP-43.md, Failure rules; PLAN.md §7)."""
+    """Checks that CloudKit/schema.ckdb parses cleanly in both the git index and working tree,
+    and that every change from the merge base with <base> is strictly additive
+    (docs/plan/WP-43.md, Failure rules; PLAN.md §7)."""
     relpath = _normalize_repo_relpath(schema_path)
     if relpath is None:
         print(f"cloudkit-schema: FAIL invalid schema path {schema_path!r}")
@@ -2460,54 +2530,64 @@ def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
         print(f"cloudkit-schema: FAIL {base_err}")
         return 1
 
-    head_text, head_err = _read_regular_tree_file(relpath)
-    if head_err is not None:
-        print(f"cloudkit-schema: FAIL {head_err}")
+    index_text, index_err = _read_index_schema(relpath)
+    if index_err is not None:
+        print(f"cloudkit-schema: FAIL {index_err}")
         return 1
 
-    if base_text is None and head_text is None:
+    work_text, work_err = _read_regular_tree_file(relpath)
+    if work_err is not None:
+        print(f"cloudkit-schema: FAIL {work_err}")
+        return 1
+
+    if base_text is None and index_text is None and work_text is None:
         print(f"cloudkit-schema: no committed schema at {relpath}")
         return 0
-    if base_text is not None and head_text is None:
-        print(f"cloudkit-schema: FAIL {relpath} was removed; removing the committed CloudKit schema is not additive")
+    if base_text is not None and index_text is None:
+        print(f"cloudkit-schema: FAIL {relpath} was removed from the git index; removing the committed CloudKit schema is not additive")
         return 1
+    if work_text is not None and index_text is None:
+        print(f"cloudkit-schema: FAIL {relpath} is not tracked in the git index")
+        return 1
+    if work_text is None:
+        print(f"cloudkit-schema: FAIL {relpath} was removed from the working tree; removing the committed CloudKit schema is not additive")
+        return 1
+
+    base_schema = None
     if base_text is not None:
-        tracked = subprocess.run(
-            ["git", "ls-files", "-z", "--", relpath],
-            capture_output=True,
-        )
-        if tracked.returncode != 0 or relpath.encode("utf-8") not in tracked.stdout.split(b"\0"):
-            print(f"cloudkit-schema: FAIL {relpath} is no longer tracked by git; removing the committed CloudKit schema is not additive")
+        try:
+            base_schema = parse_ckdb(base_text, f"{base}:{relpath}")
+        except CkdbParseError as exc:
+            print(f"cloudkit-schema: FAIL {exc}")
             return 1
 
-    try:
-        head_schema = parse_ckdb(head_text, relpath)
-    except CkdbParseError as exc:
-        print(f"cloudkit-schema: FAIL {exc}")
-        return 1
+    candidates = [(relpath, work_text)]
+    if index_text != work_text:
+        candidates.insert(0, (f"staged {relpath}", index_text))
 
-    field_count = sum(len(rt["fields"]) for rt in head_schema["record_types"].values())
-    type_count = len(head_schema["record_types"])
+    last_schema = None
+    for label, text in candidates:
+        try:
+            schema = parse_ckdb(text, label)
+        except CkdbParseError as exc:
+            print(f"cloudkit-schema: FAIL {exc}")
+            return 1
+        if base_schema is not None:
+            problems = compare_ckdb_additive(base_schema, schema)
+            if problems:
+                for problem in problems:
+                    print(f"cloudkit-schema: FAIL {label}: {problem}")
+                print(f"cloudkit-schema: {label} has {len(problems)} non-additive change(s) from {base} "
+                      f"(Production CloudKit schema changes must be additive)")
+                return 1
+        last_schema = schema
 
-    if base_text is None:
+    field_count = sum(len(rt["fields"]) for rt in last_schema["record_types"].values())
+    type_count = len(last_schema["record_types"])
+    if base_schema is None:
         print(f"cloudkit-schema: {relpath} is valid (new since {base}: {type_count} record types, {field_count} fields)")
-        return 0
-
-    try:
-        base_schema = parse_ckdb(base_text, f"{base}:{relpath}")
-    except CkdbParseError as exc:
-        print(f"cloudkit-schema: FAIL {exc}")
-        return 1
-
-    problems = compare_ckdb_additive(base_schema, head_schema)
-    if problems:
-        for problem in problems:
-            print(f"cloudkit-schema: FAIL {problem}")
-        print(f"cloudkit-schema: {relpath} has {len(problems)} non-additive change(s) from {base} "
-              f"(Production CloudKit schema changes must be additive)")
-        return 1
-
-    print(f"cloudkit-schema: {relpath} is additive over {base} ({type_count} record types, {field_count} fields)")
+    else:
+        print(f"cloudkit-schema: {relpath} is additive over {base} ({type_count} record types, {field_count} fields)")
     return 0
 
 
