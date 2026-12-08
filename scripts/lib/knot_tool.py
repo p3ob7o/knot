@@ -15,6 +15,7 @@ nothing outside the standard library, so the /usr/bin/python3 that ships with ma
     python3 scripts/lib/knot_tool.py lint [--files <path>]… [--as <folder>/] [--manifest <privacy manifest>]
     python3 scripts/lib/knot_tool.py team-id --team-config <path>
     python3 scripts/lib/knot_tool.py links
+    python3 scripts/lib/knot_tool.py cloudkit-schema [--base <ref>] [--schema <path>]
     python3 scripts/lib/knot_tool.py status [--write]
 
 Each command prints one line per finding and exits 1 when anything is wrong.
@@ -26,6 +27,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -348,7 +350,7 @@ EVERYTHING = [
     "Packages/KnotKit/Tests/KnotTestSupportTests/", "Packages/KnotKit/Tests/KnotUIPreviewsTests/",
     "Packages/KnotKit/Tests/KnotEndToEndTests/", "Packages/KnotKit/Tests/KnotSoak/",
     "Packages/KnotKit/Package.swift", "Packages/KnotKit/Package.resolved",
-    "project.yml", "scripts/", "Apps/iOS/", "Apps/macOS/", "Apps/watchOS/", "Apps/Shared/", "Apps/Config/",
+    "project.yml", "scripts/", "CloudKit/", "Apps/iOS/", "Apps/macOS/", "Apps/watchOS/", "Apps/Shared/", "Apps/Config/",
     "Fixtures/", ".swift-format", ".xcode-version",
 ]
 LEAF = [
@@ -2094,6 +2096,617 @@ def cmd_fixtures_audio(fixtures, write_stamp=False):
     return 0
 
 
+# ---------------------------------------------------------------- CloudKit production schema
+
+
+CLOUDKIT_SCHEMA_PATH = "CloudKit/schema.ckdb"
+CKDB_ENCRYPTABLE_TYPES = frozenset({
+    "BYTES", "DOUBLE", "INT64", "LOCATION", "STRING", "TIMESTAMP",
+})
+CKDB_SCALAR_TYPES = CKDB_ENCRYPTABLE_TYPES | frozenset({"ASSET", "REFERENCE"})
+CKDB_INDEXES = frozenset({"QUERYABLE", "SEARCHABLE", "SORTABLE"})
+CKDB_GRANTS = frozenset({"READ", "WRITE", "CREATE"})
+CKDB_RESERVED_WORDS = frozenset({
+    "GRANT", "PREFERRED", "QUERYABLE", "SORTABLE", "SEARCHABLE",
+})
+CKDB_IMPLICIT_FIELDS = {
+    "___createTime": "TIMESTAMP",
+    "___createdBy": "REFERENCE",
+    "___etag": "STRING",
+    "___modTime": "TIMESTAMP",
+    "___modifiedBy": "REFERENCE",
+    "___recordID": "REFERENCE",
+}
+CKDB_SYSTEM_ROLES = frozenset({"_creator", "_icloud", "_world"})
+CKDB_UNQUOTED_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+CKDB_QUOTED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class CkdbParseError(Exception):
+    pass
+
+
+def _is_ascii_ident_start(ch):
+    return ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_"
+
+
+def _is_ascii_ident_part(ch):
+    return _is_ascii_ident_start(ch) or ("0" <= ch <= "9")
+
+
+def _tokenize_ckdb(text, label):
+    tokens = []
+    i = 0
+    n = len(text)
+    line = 1
+    while i < n:
+        ch = text[i]
+        if ch in " \t":
+            i += 1
+            continue
+        if ch == "\r":
+            line += 1
+            i += 2 if (i + 1 < n and text[i + 1] == "\n") else 1
+            continue
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if (ch == "/" and i + 1 < n and text[i + 1] == "/") or (ch == "-" and i + 1 < n and text[i + 1] == "-"):
+            i += 2
+            while i < n and text[i] not in ("\n", "\r"):
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            start_line = line
+            i += 2
+            closed = False
+            while i + 1 < n:
+                if text[i] == "*" and text[i + 1] == "/":
+                    i += 2
+                    closed = True
+                    break
+                if text[i] == "\r":
+                    line += 1
+                    if text[i + 1] == "\n":
+                        i += 2
+                        continue
+                elif text[i] == "\n":
+                    line += 1
+                i += 1
+            if not closed:
+                raise CkdbParseError(f"{label}:{start_line}: unterminated block comment")
+            continue
+        if ch == '"':
+            start_line = line
+            i += 1
+            start = i
+            while i < n and text[i] != '"':
+                if text[i] in ("\n", "\r"):
+                    raise CkdbParseError(f"{label}:{start_line}: unterminated quoted identifier")
+                i += 1
+            if i >= n:
+                raise CkdbParseError(f"{label}:{start_line}: unterminated quoted identifier")
+            value = text[start:i]
+            i += 1
+            if not CKDB_QUOTED_NAME_RE.match(value):
+                raise CkdbParseError(f"{label}:{start_line}: invalid quoted identifier {value!r}")
+            tokens.append(("STRING", value, start_line))
+            continue
+        if _is_ascii_ident_start(ch):
+            start = i
+            while i < n and _is_ascii_ident_part(text[i]):
+                i += 1
+            tokens.append(("IDENT", text[start:i], line))
+            continue
+        if ch in "(),;<>":
+            tokens.append(("PUNCT", ch, line))
+            i += 1
+            continue
+        raise CkdbParseError(f"{label}:{line}: unexpected character {ch!r}")
+    return tokens
+
+
+def parse_ckdb(text, label="schema.ckdb"):
+    """Parses Apple's CloudKit Schema Language (.ckdb) into normalized record types and roles."""
+    tokens = _tokenize_ckdb(text, label)
+    pos = 0
+    total = len(tokens)
+
+    def peek():
+        return tokens[pos] if pos < total else None
+
+    def advance():
+        nonlocal pos
+        if pos >= total:
+            raise CkdbParseError(f"{label}: unexpected end of file")
+        tok = tokens[pos]
+        pos += 1
+        return tok
+
+    def expect_keyword(word):
+        tok = advance()
+        if tok[0] != "IDENT" or tok[1].upper() != word:
+            raise CkdbParseError(f"{label}:{tok[2]}: expected {word}, got {tok[1]!r}")
+        return tok
+
+    def expect_punct(ch):
+        tok = advance()
+        if tok[0] != "PUNCT" or tok[1] != ch:
+            raise CkdbParseError(f"{label}:{tok[2]}: expected {ch!r}, got {tok[1]!r}")
+        return tok
+
+    def expect_name(what, allowed_system_names=None):
+        tok = advance()
+        if tok[0] == "STRING":
+            name = tok[1]
+            if name.startswith("_"):
+                if allowed_system_names is None or name not in allowed_system_names:
+                    raise CkdbParseError(
+                        f"{label}:{tok[2]}: unknown system identifier {name!r} for {what}; "
+                        f"names starting with '_' are reserved by CloudKit")
+            return name, tok[2]
+        if tok[0] != "IDENT":
+            raise CkdbParseError(f"{label}:{tok[2]}: expected {what}, got {tok[1]!r}")
+        if tok[1].upper() in CKDB_RESERVED_WORDS:
+            raise CkdbParseError(
+                f"{label}:{tok[2]}: reserved word {tok[1]!r} must be quoted to be used as {what}")
+        if not CKDB_UNQUOTED_NAME_RE.match(tok[1]):
+            raise CkdbParseError(
+                f"{label}:{tok[2]}: identifier {tok[1]!r} starting with '_' must be quoted")
+        return tok[1], tok[2]
+
+    def parse_primitive_type(context):
+        encrypted = False
+        nxt = peek()
+        if nxt is not None and nxt[0] == "IDENT" and nxt[1].upper() == "ENCRYPTED":
+            advance()
+            encrypted = True
+        type_tok = advance()
+        if type_tok[0] != "IDENT":
+            raise CkdbParseError(
+                f"{label}:{type_tok[2]}: expected field type for {context}, got {type_tok[1]!r}")
+        kind = type_tok[1].upper()
+        if encrypted:
+            if kind not in CKDB_ENCRYPTABLE_TYPES:
+                raise CkdbParseError(
+                    f"{label}:{type_tok[2]}: type {type_tok[1]!r} cannot be ENCRYPTED on {context}")
+            return True, kind
+        if kind == "NUMBER":
+            p = peek()
+            if p is not None and p[0] == "IDENT" and p[1].upper() == "PREFERRED":
+                expect_keyword("PREFERRED")
+                expect_keyword("AS")
+                pref_tok = advance()
+                if pref_tok[0] != "IDENT" or pref_tok[1].upper() not in ("INT64", "DOUBLE"):
+                    raise CkdbParseError(
+                        f"{label}:{pref_tok[2]}: expected INT64 or DOUBLE after PREFERRED AS on {context}, got {pref_tok[1]!r}")
+                return False, f"NUMBER PREFERRED AS {pref_tok[1].upper()}"
+            return False, "NUMBER"
+        if kind in CKDB_SCALAR_TYPES:
+            return False, kind
+        raise CkdbParseError(f"{label}:{type_tok[2]}: unknown field type {type_tok[1]!r} for {context}")
+
+    expect_keyword("DEFINE")
+    expect_keyword("SCHEMA")
+
+    record_types = {}
+    roles = set()
+
+    while pos < total:
+        tok = peek()
+        if tok[0] == "IDENT" and tok[1].upper() == "RECORD":
+            expect_keyword("RECORD")
+            expect_keyword("TYPE")
+            type_name, type_line = expect_name("record type name")
+            if type_name in record_types:
+                raise CkdbParseError(f"{label}:{type_line}: duplicate RECORD TYPE {type_name}")
+            expect_punct("(")
+            fields = {}
+            grants = set()
+            if peek() is not None and peek()[0] == "PUNCT" and peek()[1] == ")":
+                advance()
+            else:
+                while True:
+                    entry = peek()
+                    if entry is None:
+                        raise CkdbParseError(f"{label}:{type_line}: unterminated RECORD TYPE {type_name}")
+                    if entry[0] == "IDENT" and entry[1].upper() == "GRANT":
+                        expect_keyword("GRANT")
+                        perms = []
+                        while True:
+                            perm_tok = advance()
+                            if perm_tok[0] != "IDENT" or perm_tok[1].upper() not in CKDB_GRANTS:
+                                raise CkdbParseError(
+                                    f"{label}:{perm_tok[2]}: expected GRANT permission, got {perm_tok[1]!r}")
+                            perms.append(perm_tok[1].upper())
+                            nxt = peek()
+                            if nxt is not None and nxt[0] == "PUNCT" and nxt[1] == ",":
+                                advance()
+                                continue
+                            break
+                        expect_keyword("TO")
+                        role_name, _ = expect_name("grant target role", allowed_system_names=CKDB_SYSTEM_ROLES)
+                        for perm in perms:
+                            grants.add((role_name, perm))
+                    else:
+                        field_name, field_line = expect_name("field name", allowed_system_names=CKDB_IMPLICIT_FIELDS)
+                        if field_name in fields:
+                            raise CkdbParseError(
+                                f"{label}:{field_line}: duplicate field {type_name}.{field_name}")
+                        context = f"{type_name}.{field_name}"
+                        first_type = peek()
+                        if first_type is not None and first_type[0] == "IDENT" and first_type[1].upper() == "LIST":
+                            advance()
+                            expect_punct("<")
+                            encrypted, elem_type = parse_primitive_type(context)
+                            expect_punct(">")
+                            field_type = f"LIST<{elem_type}>"
+                        else:
+                            encrypted, field_type = parse_primitive_type(context)
+                        indexes = set()
+                        while True:
+                            idx_tok = peek()
+                            if idx_tok is None or idx_tok[0] == "PUNCT":
+                                break
+                            if idx_tok[0] != "IDENT" or idx_tok[1].upper() not in CKDB_INDEXES:
+                                raise CkdbParseError(
+                                    f"{label}:{idx_tok[2]}: unexpected field modifier {idx_tok[1]!r} on {context}")
+                            idx = advance()[1].upper()
+                            if encrypted:
+                                raise CkdbParseError(
+                                    f"{label}:{idx_tok[2]}: encrypted field {context} cannot have index {idx}")
+                            if idx in indexes:
+                                raise CkdbParseError(
+                                    f"{label}:{idx_tok[2]}: duplicate index {idx} on {context}")
+                            indexes.add(idx)
+                        if field_name in CKDB_IMPLICIT_FIELDS:
+                            expected_type = CKDB_IMPLICIT_FIELDS[field_name]
+                            if encrypted or field_type != expected_type:
+                                actual = f"ENCRYPTED {field_type}" if encrypted else field_type
+                                raise CkdbParseError(
+                                    f"{label}:{field_line}: implicit system field {context} must have type "
+                                    f"{expected_type}, got {actual}")
+                        fields[field_name] = {
+                            "encrypted": encrypted,
+                            "type": field_type,
+                            "indexes": frozenset(indexes),
+                        }
+                    sep = advance()
+                    if sep[0] == "PUNCT" and sep[1] == ",":
+                        continue
+                    if sep[0] == "PUNCT" and sep[1] == ")":
+                        break
+                    raise CkdbParseError(
+                        f"{label}:{sep[2]}: expected ',' or ')' in RECORD TYPE {type_name}, got {sep[1]!r}")
+            expect_punct(";")
+            record_types[type_name] = {"fields": fields, "grants": frozenset(grants)}
+        elif tok[0] == "IDENT" and tok[1].upper() == "CREATE":
+            expect_keyword("CREATE")
+            expect_keyword("ROLE")
+            role_name, role_line = expect_name("role name")
+            if role_name in roles:
+                raise CkdbParseError(f"{label}:{role_line}: duplicate CREATE ROLE {role_name}")
+            expect_punct(";")
+            roles.add(role_name)
+        else:
+            raise CkdbParseError(f"{label}:{tok[2]}: unexpected top-level token {tok[1]!r}")
+
+    return {"record_types": record_types, "roles": frozenset(roles)}
+
+
+def _is_allowed_ckdb_type_transition(base_type, head_type):
+    if base_type == head_type:
+        return True
+    if base_type == "NUMBER" and head_type in ("NUMBER PREFERRED AS INT64", "NUMBER PREFERRED AS DOUBLE"):
+        return True
+    if base_type == "LIST<NUMBER>" and head_type in (
+        "LIST<NUMBER PREFERRED AS INT64>",
+        "LIST<NUMBER PREFERRED AS DOUBLE>",
+    ):
+        return True
+    return False
+
+
+def compare_ckdb_additive(base_schema, head_schema):
+    """Returns a list of non-additive changes between two parsed CloudKit schemas."""
+    problems = []
+    for role in sorted(base_schema["roles"]):
+        if role not in head_schema["roles"]:
+            problems.append(f"CREATE ROLE {role} was removed")
+    for type_name in sorted(base_schema["record_types"]):
+        if type_name not in head_schema["record_types"]:
+            problems.append(f"RECORD TYPE {type_name} was removed")
+            continue
+        base_rt = base_schema["record_types"][type_name]
+        head_rt = head_schema["record_types"][type_name]
+        for field_name in sorted(base_rt["fields"]):
+            bf = base_rt["fields"][field_name]
+            if field_name not in head_rt["fields"]:
+                if field_name in CKDB_IMPLICIT_FIELDS:
+                    dropped_indexes = sorted(bf["indexes"])
+                    if dropped_indexes:
+                        problems.append(
+                            f"field {type_name}.{field_name} removed index(es): {', '.join(dropped_indexes)}")
+                    continue
+                problems.append(f"field {type_name}.{field_name} was removed")
+                continue
+            hf = head_rt["fields"][field_name]
+            if not _is_allowed_ckdb_type_transition(bf["type"], hf["type"]):
+                problems.append(
+                    f"field {type_name}.{field_name} changed type from {bf['type']} to {hf['type']}")
+            if bf["encrypted"] != hf["encrypted"]:
+                old_enc = "ENCRYPTED" if bf["encrypted"] else "unencrypted"
+                new_enc = "ENCRYPTED" if hf["encrypted"] else "unencrypted"
+                problems.append(
+                    f"field {type_name}.{field_name} changed encryption from {old_enc} to {new_enc}")
+            dropped_indexes = sorted(bf["indexes"] - hf["indexes"])
+            if dropped_indexes:
+                problems.append(
+                    f"field {type_name}.{field_name} removed index(es): {', '.join(dropped_indexes)}")
+        for role, perm in sorted(base_rt["grants"] - head_rt["grants"]):
+            problems.append(f'RECORD TYPE {type_name} removed GRANT {perm} TO "{role}"')
+    return problems
+
+
+def _normalize_repo_relpath(raw):
+    if not raw or os.path.isabs(raw):
+        return None
+    norm = os.path.normpath(raw).replace(os.sep, "/")
+    if norm in ("", ".") or norm == ".." or norm.startswith("../"):
+        return None
+    return norm
+
+
+def _read_regular_tree_file(relpath):
+    parts = relpath.split("/")
+    cur = ""
+    for part in parts[:-1]:
+        cur = f"{cur}/{part}" if cur else part
+        if os.path.islink(cur):
+            return None, f"{relpath}: parent path {cur} is a symbolic link"
+    try:
+        st = os.lstat(relpath)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"{relpath}: could not stat file ({exc.strerror or exc})"
+    if not stat.S_ISREG(st.st_mode):
+        return None, f"{relpath}: is not a regular file"
+    try:
+        with open(relpath, "rb") as f:
+            raw = f.read()
+    except OSError as exc:
+        return None, f"{relpath}: could not read file ({exc.strerror or exc})"
+    try:
+        return raw.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"{relpath}: invalid UTF-8 ({exc})"
+
+
+def _read_git_schema(commit, relpath):
+    parts = relpath.split("/")
+    cur = ""
+    for part in parts[:-1]:
+        cur = f"{cur}/{part}" if cur else part
+        parent = subprocess.run(
+            ["git", "ls-tree", "-z", commit, "--", cur],
+            capture_output=True,
+        )
+        if parent.returncode != 0:
+            return None, f"{commit}:{relpath}: git ls-tree failed on parent {cur}"
+        for entry in parent.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, path_bytes = entry.partition(b"\t")
+            if path_bytes.decode("utf-8", errors="surrogateescape") == cur:
+                fields = meta.decode("ascii", errors="replace").split()
+                if len(fields) < 2 or fields[1] != "tree":
+                    mode = fields[0] if fields else "unknown"
+                    return None, f"{commit}:{relpath}: parent path {cur} is not a directory (mode {mode})"
+    listed = subprocess.run(
+        ["git", "ls-tree", "-z", commit, "--", relpath],
+        capture_output=True,
+    )
+    if listed.returncode != 0:
+        return None, f"{commit}:{relpath}: git ls-tree failed"
+    entries = [e for e in listed.stdout.split(b"\0") if e]
+    if not entries:
+        return None, None
+    matched = None
+    for entry in entries:
+        meta, _, path_bytes = entry.partition(b"\t")
+        if path_bytes.decode("utf-8", errors="surrogateescape") == relpath:
+            matched = meta.decode("ascii", errors="replace").split()
+            break
+    if matched is None:
+        return None, None
+    if len(matched) < 2 or matched[0] not in ("100644", "100755") or matched[1] != "blob":
+        return None, f"{commit}:{relpath}: schema is not a regular file"
+    blob = subprocess.run(
+        ["git", "cat-file", "blob", f"{commit}:{relpath}"],
+        capture_output=True,
+    )
+    if blob.returncode != 0:
+        return None, f"{commit}:{relpath}: could not read blob from git"
+    try:
+        return blob.stdout.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"{commit}:{relpath}: invalid UTF-8 ({exc})"
+
+
+def _read_index_schema(relpath):
+    parts = relpath.split("/")
+    cur = ""
+    for part in parts[:-1]:
+        cur = f"{cur}/{part}" if cur else part
+        parent = subprocess.run(
+            ["git", "ls-files", "--stage", "-z", "--", cur],
+            capture_output=True,
+        )
+        if parent.returncode != 0:
+            return None, f"staged {relpath}: git ls-files failed on parent {cur}"
+        for entry in parent.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, path_bytes = entry.partition(b"\t")
+            if path_bytes.decode("utf-8", errors="surrogateescape") == cur:
+                fields = meta.decode("ascii", errors="replace").split()
+                mode = fields[0] if fields else "unknown"
+                return None, f"staged {relpath}: parent path {cur} is not a directory (mode {mode})"
+    listed = subprocess.run(
+        ["git", "ls-files", "--stage", "-z", "--", relpath],
+        capture_output=True,
+    )
+    if listed.returncode != 0:
+        return None, f"staged {relpath}: git ls-files failed"
+    entries = []
+    prefix = relpath + "/"
+    for entry in listed.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, path_bytes = entry.partition(b"\t")
+        entry_path = path_bytes.decode("utf-8", errors="surrogateescape")
+        if entry_path == relpath:
+            entries.append(meta.decode("ascii", errors="replace").split())
+        elif entry_path.startswith(prefix):
+            return None, f"staged {relpath}: staged schema path is a directory (contains {entry_path})"
+    if not entries:
+        return None, None
+    if len(entries) != 1 or len(entries[0]) < 3 or entries[0][2] != "0":
+        return None, f"staged {relpath}: unresolved merge conflict in git index"
+    mode, obj_hash = entries[0][0], entries[0][1]
+    if mode not in ("100644", "100755"):
+        return None, f"staged {relpath}: staged schema is not a regular file (mode {mode})"
+    blob = subprocess.run(
+        ["git", "cat-file", "blob", obj_hash],
+        capture_output=True,
+    )
+    if blob.returncode != 0:
+        return None, f"staged {relpath}: could not read staged blob from git"
+    try:
+        return blob.stdout.decode("utf-8"), None
+    except UnicodeDecodeError as exc:
+        return None, f"staged {relpath}: invalid UTF-8 ({exc})"
+
+
+def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
+    """Checks that CloudKit/schema.ckdb parses cleanly in HEAD, the git index, and the working tree,
+    and that every change from the merge base with <base> is strictly additive
+    (docs/plan/WP-43.md, Failure rules; PLAN.md §7)."""
+    relpath = _normalize_repo_relpath(schema_path)
+    if relpath is None:
+        print(f"cloudkit-schema: FAIL invalid schema path {schema_path!r}")
+        return 1
+    verify_base = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"],
+        capture_output=True, text=True,
+    )
+    if verify_base.returncode != 0:
+        print(f"cloudkit-schema: FAIL base {base} is not a commit here")
+        return 1
+    mb = subprocess.run(
+        ["git", "merge-base", base, "HEAD"],
+        capture_output=True, text=True,
+    )
+    if mb.returncode != 0 or not mb.stdout.strip():
+        print(f"cloudkit-schema: FAIL could not compute merge base between {base} and HEAD")
+        return 1
+    merge_base = mb.stdout.strip()
+
+    base_text, base_err = _read_git_schema(merge_base, relpath)
+    if base_err is not None:
+        print(f"cloudkit-schema: FAIL {base_err}")
+        return 1
+
+    head_text, head_err = _read_git_schema("HEAD", relpath)
+    if head_err is not None:
+        print(f"cloudkit-schema: FAIL {head_err}")
+        return 1
+
+    index_text, index_err = _read_index_schema(relpath)
+    if index_err is not None:
+        print(f"cloudkit-schema: FAIL {index_err}")
+        return 1
+
+    work_text, work_err = _read_regular_tree_file(relpath)
+    if work_err is not None:
+        print(f"cloudkit-schema: FAIL {work_err}")
+        return 1
+
+    if base_text is None and head_text is None and index_text is None and work_text is None:
+        print(f"cloudkit-schema: no committed schema at {relpath}")
+        return 0
+    if base_text is not None:
+        if head_text is None:
+            print(f"cloudkit-schema: FAIL HEAD:{relpath} was removed; removing the committed CloudKit schema is not additive")
+            return 1
+        if index_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} was removed from the git index; removing the committed CloudKit schema is not additive")
+            return 1
+        if work_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} was removed from the working tree; removing the committed CloudKit schema is not additive")
+            return 1
+    else:
+        if work_text is not None and index_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} is not tracked in the git index")
+            return 1
+        if index_text is not None and work_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} was removed from the working tree")
+            return 1
+
+    base_schema = None
+    if base_text is not None:
+        try:
+            base_schema = parse_ckdb(base_text, f"{base}:{relpath}")
+        except CkdbParseError as exc:
+            print(f"cloudkit-schema: FAIL {exc}")
+            return 1
+
+    candidates = []
+    if head_text is not None and head_text != work_text:
+        candidates.append((f"HEAD:{relpath}", head_text))
+    if index_text is not None and index_text != work_text and index_text != head_text:
+        candidates.append((f"staged {relpath}", index_text))
+    if work_text is not None:
+        candidates.append((relpath, work_text))
+
+    last_schema = None
+    for label, text in candidates:
+        try:
+            schema = parse_ckdb(text, label)
+        except CkdbParseError as exc:
+            print(f"cloudkit-schema: FAIL {exc}")
+            return 1
+        if base_schema is not None:
+            problems = compare_ckdb_additive(base_schema, schema)
+            if problems:
+                for problem in problems:
+                    print(f"cloudkit-schema: FAIL {label}: {problem}")
+                print(f"cloudkit-schema: {label} has {len(problems)} non-additive change(s) from {base} "
+                      f"(Production CloudKit schema changes must be additive)")
+                return 1
+        last_schema = schema
+
+    field_count = sum(len(rt["fields"]) for rt in last_schema["record_types"].values())
+    type_count = len(last_schema["record_types"])
+    if base_schema is None:
+        if work_text is None:
+            print(
+                f"cloudkit-schema: HEAD:{relpath} is valid ({type_count} record types, {field_count} fields); "
+                f"removal from index and working tree is allowed because the merge base with {base} "
+                f"({merge_base[:9]}) has no schema"
+            )
+        else:
+            print(
+                f"cloudkit-schema: {relpath} is valid (new since the merge base with {base} "
+                f"({merge_base[:9]}): {type_count} record types, {field_count} fields)"
+            )
+    else:
+        print(f"cloudkit-schema: {relpath} is additive over {base} ({type_count} record types, {field_count} fields)")
+    return 0
+
+
 def main(argv):
     if not argv:
         print(__doc__)
@@ -2159,6 +2772,9 @@ def main(argv):
         return cmd_team_id(option(args, "--team-config"))
     if command == "links":
         return cmd_links()
+    if command == "cloudkit-schema":
+        return cmd_cloudkit_schema(option(args, "--base", "origin/main"),
+                                   option(args, "--schema", CLOUDKIT_SCHEMA_PATH))
     if command == "unbounded-calls":
         return cmd_unbounded_calls(args)
     if command == "fixtures-audio":

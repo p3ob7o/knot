@@ -336,6 +336,7 @@ assert k.merge_state("WP-22", [("WP-22", False)] * 5) == (5, 5)
 assert k.classify(["docs/architecture.md", "PLAN.md"])[0] == "documents"
 assert k.classify(["Packages/KnotKit/Sources/KnotSpeech/Transcriber.swift"])[0] == "leaf"
 assert k.classify(["Packages/KnotKit/Sources/KnotStore/Store.swift"])[0] == "everything"
+assert k.classify(["CloudKit/schema.ckdb"])[0] == "everything"
 assert k.classify(["Something/New.txt"])[0] == "everything"
 assert k.classify(["Packages/KnotKit/Sources/KnotStore/Store.swift"])[2] is True       # the soak
 assert k.classify(["Packages/KnotKit/Sources/KnotSpeech/Transcriber.swift"])[2] is False
@@ -570,6 +571,364 @@ if [[ $clean == 0 && $leaked == 1 && $absent == 3 ]]; then
     pass "the team-ID check passes, finds a tracked ID, and is skipped without a configuration"
 else
     fail "the team-ID check: clean $clean, a tracked ID $leaked, no configuration $absent"
+fi
+
+# The CloudKit schema gate check (knot_tool.py cloudkit-schema; PLAN.md §7, docs/plan/WP-43.md):
+# CloudKit/schema.ckdb must parse cleanly in both the git index and working tree, and every change
+# from the base must be additive.
+ck_ok=0
+(cd "$KNOT_SELF" && python3 -I -B "$KNOT_SCRIPTS/lib/knot_tool.py" cloudkit-schema --base HEAD >/dev/null 2>&1) || ck_ok=$?
+ck_repo="$scratch/ck-repo"
+mkdir -p "$ck_repo/CloudKit"
+git -C "$ck_repo" init --quiet -b main
+git -C "$ck_repo" config user.email "self-test@example.invalid"
+git -C "$ck_repo" config user.name "Self Test"
+cat >"$ck_repo/CloudKit/schema.ckdb" <<'CKDB'
+DEFINE SCHEMA
+
+    CREATE ROLE DeptManager;
+
+    RECORD TYPE Department (
+        "___createTime" TIMESTAMP QUERYABLE SORTABLE,
+        "___recordID"   REFERENCE QUERYABLE,
+        name            STRING,
+        address         STRING,
+        phone           LIST<STRING>,
+        employees       LIST<REFERENCE>,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud",
+        GRANT READ TO "_world",
+        GRANT WRITE, CREATE, READ TO DeptManager
+    );
+
+    RECORD TYPE Employee (
+        "___createTime" TIMESTAMP QUERYABLE SORTABLE,
+        "___etag"       STRING,
+        "___recordID"   REFERENCE QUERYABLE,
+        name            STRING,
+        address         STRING,
+        hiredate        TIMESTAMP,
+        salary          INT64,
+        legacyCount     NUMBER,
+        legacyList      LIST<NUMBER>,
+        fixedCount      NUMBER PREFERRED AS INT64,
+        notes           ENCRYPTED STRING,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud",
+        GRANT READ TO "_world"
+    );
+CKDB
+git -C "$ck_repo" add CloudKit/schema.ckdb
+git -C "$ck_repo" -c commit.gpgsign=false commit --quiet -m "base schema"
+python3 -I -B - "$ck_repo" "$scratch/ck-fresh" "$KNOT_SCRIPTS/lib/knot_tool.py" >"$scratch/ck-bad.out" <<'PY'
+import os, subprocess, sys
+
+repo, fresh_repo, tool = sys.argv[1], sys.argv[2], sys.argv[3]
+schema = os.path.join(repo, "CloudKit", "schema.ckdb")
+with open(schema, "r", encoding="utf-8") as f:
+    base = f.read()
+
+def run(base_ref="main", cwd=repo):
+    r = subprocess.run([sys.executable, "-I", "-B", tool, "cloudkit-schema", "--base", base_ref],
+                       cwd=cwd, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+def reset():
+    if os.path.islink(schema) or os.path.exists(schema):
+        os.unlink(schema)
+    with open(schema, "w", encoding="utf-8") as f:
+        f.write(base)
+    subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+
+failures = []
+
+def expect(name, want_zero, want_sub=None, base_ref="main", cwd=repo):
+    code, out = run(base_ref, cwd=cwd)
+    if (code == 0) != want_zero:
+        failures.append(f"{name}: expected {'pass' if want_zero else 'fail'}, got {code} ({out.strip()})")
+    elif want_sub and want_sub not in out:
+        failures.append(f"{name}: missing {want_sub!r} in {out.strip()!r}")
+
+# 1. Identical Apple example schema passes.
+expect("unchanged", True)
+
+# 2. Formatting, comments (--, //, /* */), reordering, combined grants, omitting unindexed
+#    implicit system fields, first-time NUMBER PREFERRED AS assignment, LIST<ENCRYPTED ...>,
+#    quoted reserved names, empty record bodies, and additive changes pass.
+additive_schema = """DEFINE SCHEMA
+    -- SQL-style line comment
+    // C++-style line comment
+    /* Multi-line
+       comment */
+    CREATE ROLE DeptManager;
+    CREATE ROLE Auditor;
+
+    RECORD TYPE Employee (
+        GRANT WRITE TO "_creator",
+        GRANT CREATE, READ TO "_icloud",
+        GRANT READ TO "_world",
+        "___createTime" TIMESTAMP SORTABLE QUERYABLE,
+        "___recordID"   REFERENCE QUERYABLE,
+        "name"          STRING SEARCHABLE,
+        address         STRING,
+        hiredate        TIMESTAMP,
+        salary          INT64,
+        legacyCount     NUMBER PREFERRED AS INT64 QUERYABLE,
+        legacyList      LIST<NUMBER PREFERRED AS DOUBLE>,
+        fixedCount      NUMBER PREFERRED AS INT64,
+        notes           ENCRYPTED STRING,
+        secrets         LIST<ENCRYPTED STRING>,
+        rank            NUMBER,
+        bonus           NUMBER PREFERRED AS INT64 QUERYABLE,
+        ratio           NUMBER PREFERRED AS DOUBLE,
+        "sortable"      STRING
+    );
+
+    RECORD TYPE Department (
+        "___createTime" TIMESTAMP QUERYABLE SORTABLE,
+        "___recordID"   REFERENCE QUERYABLE,
+        name            STRING,
+        address         STRING,
+        phone           LIST<STRING>,
+        employees       LIST<REFERENCE>,
+        GRANT READ, WRITE, CREATE TO DeptManager,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud",
+        GRANT READ TO "_world"
+    );
+
+    RECORD TYPE EmptyRecord ();
+
+    RECORD TYPE Extra (
+        "___etag"       STRING,
+        payload         ENCRYPTED BYTES,
+        coords          LIST<ENCRYPTED LOCATION>,
+        attachments     LIST<ASSET>,
+        weights         LIST<NUMBER PREFERRED AS DOUBLE>,
+        "grant"         STRING,
+        GRANT WRITE TO "_creator"
+    );
+
+    RECORD TYPE Asset (
+        file            ASSET
+    );
+
+    RECORD TYPE "grant" (
+        title           STRING
+    );
+"""
+with open(schema, "w", encoding="utf-8") as f:
+    f.write(additive_schema)
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("additive", True)
+
+# 2b. CR-only line endings with -- and // comments pass.
+with open(schema, "wb") as f:
+    f.write(additive_schema.replace("\n", "\r").encode("utf-8"))
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("cr-only-comments", True)
+
+# 3. Each non-additive or invalid schema mutation must fail.
+non_additive = [
+    ("drop-record-type", base.split("\n    RECORD TYPE Employee")[0] + "\n", "RECORD TYPE Employee was removed"),
+    ("drop-field", base.replace("        notes           ENCRYPTED STRING,\n", ""), "field Employee.notes was removed"),
+    ("drop-indexed-system-field", base.replace('        "___recordID"   REFERENCE QUERYABLE,\n', "", 1), "field Department.___recordID removed index(es): QUERYABLE"),
+    ("wrong-implicit-field-type", base + '\n    RECORD TYPE BadSys ( "___recordID" STRING );\n', "implicit system field BadSys.___recordID must have type REFERENCE, got STRING"),
+    ("encrypted-implicit-field", base + '\n    RECORD TYPE BadSysEnc ( "___etag" ENCRYPTED STRING );\n', "implicit system field BadSysEnc.___etag must have type STRING, got ENCRYPTED STRING"),
+    ("change-scalar-type", base.replace("        salary          INT64,", "        salary          DOUBLE,"), "changed type from INT64 to DOUBLE"),
+    ("number-to-int64-without-preferred", base.replace("        legacyCount     NUMBER,", "        legacyCount     INT64,"), "changed type from NUMBER to INT64"),
+    ("reassign-number-preferred", base.replace("        fixedCount      NUMBER PREFERRED AS INT64,", "        fixedCount      NUMBER PREFERRED AS DOUBLE,"), "changed type from NUMBER PREFERRED AS INT64 to NUMBER PREFERRED AS DOUBLE"),
+    ("remove-number-preferred", base.replace("        fixedCount      NUMBER PREFERRED AS INT64,", "        fixedCount      NUMBER,"), "changed type from NUMBER PREFERRED AS INT64 to NUMBER"),
+    ("scalar-to-list", base.replace("        name            STRING,", "        name            LIST<STRING>,", 1), "changed type from STRING to LIST<STRING>"),
+    ("drop-encrypted", base.replace("        notes           ENCRYPTED STRING,", "        notes           STRING,"), "changed encryption from ENCRYPTED to unencrypted"),
+    ("add-encrypted", base.replace("        address         STRING,", "        address         ENCRYPTED STRING,", 1), "changed encryption from unencrypted to ENCRYPTED"),
+    ("drop-index", base.replace('        "___createTime" TIMESTAMP QUERYABLE SORTABLE,', '        "___createTime" TIMESTAMP QUERYABLE,', 1), "removed index(es): SORTABLE"),
+    ("drop-grant", base.replace(',\n        GRANT WRITE, CREATE, READ TO DeptManager', ""), 'removed GRANT CREATE TO "DeptManager"'),
+    ("drop-role", base.replace("    CREATE ROLE DeptManager;\n", ""), "CREATE ROLE DeptManager was removed"),
+    ("encrypted-asset", base.replace("        salary          INT64,", "        salary          INT64,\n        badAsset        ENCRYPTED ASSET,"), "cannot be ENCRYPTED"),
+    ("encrypted-reference", base.replace("        salary          INT64,", "        salary          INT64,\n        badRef          ENCRYPTED REFERENCE,"), "cannot be ENCRYPTED"),
+    ("encrypted-number", base.replace("        salary          INT64,", "        salary          INT64,\n        badNum          ENCRYPTED NUMBER,"), "cannot be ENCRYPTED"),
+    ("encrypted-list-prefix", base.replace("        salary          INT64,", "        salary          INT64,\n        badList         ENCRYPTED LIST<STRING>,"), "cannot be ENCRYPTED"),
+    ("list-encrypted-asset", base.replace("        salary          INT64,", "        salary          INT64,\n        badListAsset    LIST<ENCRYPTED ASSET>,"), "cannot be ENCRYPTED"),
+    ("encrypted-indexed", base.replace("        notes           ENCRYPTED STRING,", "        notes           ENCRYPTED STRING QUERYABLE,"), "cannot have index QUERYABLE"),
+    ("list-encrypted-indexed", base.replace("        salary          INT64,", "        salary          INT64,\n        secList         LIST<ENCRYPTED STRING> SEARCHABLE,"), "cannot have index SEARCHABLE"),
+    ("unquoted-reserved-field", base.replace("        salary          INT64,", "        salary          INT64,\n        sortable        STRING,"), "reserved word 'sortable' must be quoted"),
+    ("unquoted-reserved-type", base + "\nRECORD TYPE grant ( name STRING );\n", "reserved word 'grant' must be quoted"),
+    ("unquoted-underscore", base.replace("        salary          INT64,", "        salary          INT64,\n        _hidden         STRING,"), "starting with '_' must be quoted"),
+    ("quoted-unknown-system-field", base.replace("        salary          INT64,", '        salary          INT64,\n        "_privateNote"  STRING,'), "unknown system identifier '_privateNote' for field name"),
+    ("quoted-typo-system-field", base.replace("        salary          INT64,", '        salary          INT64,\n        "___recordId"   REFERENCE,'), "unknown system identifier '___recordId' for field name"),
+    ("quoted-underscore-record-type", base + '\n    RECORD TYPE "_privateType" ( name STRING );\n', "unknown system identifier '_privateType' for record type name"),
+    ("quoted-underscore-create-role", base + '\n    CREATE ROLE "_customRole";\n', "unknown system identifier '_customRole' for role name"),
+    ("quoted-unknown-grant-role", base.replace('GRANT READ TO "_world"', 'GRANT READ TO "_creators"'), "unknown system identifier '_creators' for grant target role"),
+    ("unicode-ident", base.replace("        salary          INT64,", "        salary          INT64,\n        caf\u00e9            STRING,"), "unexpected character"),
+    ("quoted-unicode", base.replace("        salary          INT64,", '        salary          INT64,\n        "caf\u00e9"          STRING,'), "invalid quoted identifier"),
+    ("quoted-escaped-quote", base.replace("        salary          INT64,", '        salary          INT64,\n        "bad\\"name"     STRING,'), "invalid quoted identifier"),
+    ("missing-header", "RECORD TYPE Note ( title STRING );", "expected DEFINE"),
+    ("header-only-drops-existing", "DEFINE SCHEMA\n", "RECORD TYPE Department was removed"),
+    ("unterminated-comment", base + "\n/* oops", "unterminated block comment"),
+    ("duplicate-field", base.replace("        salary          INT64,", "        salary          INT64,\n        salary          INT64,"), "duplicate field Employee.salary"),
+    ("duplicate-type", base + "\nRECORD TYPE Employee ( name STRING );\n", "duplicate RECORD TYPE Employee"),
+    ("unknown-type", base.replace("        salary          INT64,", "        salary          BOOLEAN,"), "unknown field type"),
+    ("bad-number-pref", base.replace("        salary          INT64,", "        salary          INT64,\n        rank            NUMBER PREFERRED AS STRING,"), "expected INT64 or DOUBLE"),
+    ("trailing-comma", base.replace('GRANT READ TO "_world"\n    );', 'GRANT READ TO "_world",\n    );'), "expected field name"),
+    ("trailing-garbage", base + "\nBOGUS\n", "unexpected top-level token"),
+]
+for name, content, msg in non_additive:
+    reset()
+    with open(schema, "w", encoding="utf-8") as f:
+        f.write(content)
+    expect(name, False, msg)
+
+# 4. Staged non-additive edit must fail even when the working tree still has the base field.
+reset()
+with open(schema, "w", encoding="utf-8") as f:
+    f.write(base.replace("        notes           ENCRYPTED STRING,\n", ""))
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+with open(schema, "w", encoding="utf-8") as f:
+    f.write(base)
+expect("staged-drop-with-clean-worktree", False, "staged CloudKit/schema.ckdb: field Employee.notes was removed")
+
+# 4b. Committed non-additive edit in HEAD must fail even when staged and working-tree edits restore the field.
+reset()
+subprocess.run(["git", "-C", repo, "checkout", "--quiet", "-b", "feature"], check=True)
+with open(schema, "w", encoding="utf-8") as f:
+    f.write(base.replace("        notes           ENCRYPTED STRING,\n", ""))
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "drop notes"], check=True)
+with open(schema, "w", encoding="utf-8") as f:
+    f.write(base)
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("head-drop-with-restored-index-and-worktree", False, "HEAD:CloudKit/schema.ckdb: field Employee.notes was removed")
+subprocess.run(["git", "-C", repo, "checkout", "--quiet", "--force", "main"], check=True)
+subprocess.run(["git", "-C", repo, "branch", "-D", "--quiet", "feature"], check=True)
+
+# 5. Staged symlink in the index must fail even when the working tree has a regular file.
+reset()
+blob_hash = subprocess.run(
+    ["git", "-C", repo, "hash-object", "-w", "--stdin"],
+    input="target.ckdb", text=True, capture_output=True, check=True,
+).stdout.strip()
+subprocess.run(
+    ["git", "-C", repo, "update-index", "--cacheinfo", f"120000,{blob_hash},CloudKit/schema.ckdb"],
+    check=True,
+)
+expect("staged-symlink", False, "staged schema is not a regular file")
+
+# 6. Removed file, git-rm'd file, working-tree symlink, and unknown base ref must fail.
+reset()
+os.unlink(schema)
+expect("removed-file", False, "was removed from the working tree")
+
+reset()
+subprocess.run(["git", "-C", repo, "rm", "--cached", "--quiet", "CloudKit/schema.ckdb"], check=True)
+expect("untracked-file", False, "was removed from the git index")
+
+reset()
+os.unlink(schema)
+target = os.path.join(repo, "target.ckdb")
+with open(target, "w", encoding="utf-8") as f:
+    f.write(base)
+os.symlink(target, schema)
+expect("symlink-file", False, "is not a regular file")
+
+reset()
+expect("unknown-base", False, "is not a commit here", base_ref="no-such-ref")
+
+# 7. First-ever untracked schema in a schema-less repo must fail until staged, then pass.
+os.makedirs(fresh_repo, exist_ok=True)
+subprocess.run(["git", "-C", fresh_repo, "init", "--quiet", "-b", "main"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "config", "user.email", "self-test@example.invalid"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "config", "user.name", "Self Test"], check=True)
+with open(os.path.join(fresh_repo, "README.txt"), "w", encoding="utf-8") as f:
+    f.write("empty\n")
+subprocess.run(["git", "-C", fresh_repo, "add", "README.txt"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init"], check=True)
+expect("no-schema-yet", True, "no committed schema", cwd=fresh_repo)
+os.makedirs(os.path.join(fresh_repo, "CloudKit"), exist_ok=True)
+fresh_schema = os.path.join(fresh_repo, "CloudKit", "schema.ckdb")
+with open(fresh_schema, "w", encoding="utf-8") as f:
+    f.write("DEFINE SCHEMA\n")
+expect("first-ever-untracked", False, "not tracked in the git index", cwd=fresh_repo)
+subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("first-ever-header-only-staged", True, "0 record types, 0 fields)", cwd=fresh_repo)
+with open(fresh_schema, "w", encoding="utf-8") as f:
+    f.write(base)
+subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("first-ever-staged", True, "is valid (new since the merge base with main", cwd=fresh_repo)
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "-b", "branch-schema"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "add schema"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "rm", "--quiet", "CloudKit/schema.ckdb"], check=True)
+expect(
+    "branch-only-git-rm",
+    True,
+    "HEAD:CloudKit/schema.ckdb is valid",
+    cwd=fresh_repo,
+)
+expect(
+    "branch-only-git-rm-reports-removal",
+    True,
+    "removal from index and working tree is allowed because the merge base with main",
+    cwd=fresh_repo,
+)
+# 7b. Staged directory at CloudKit/schema.ckdb (with working copy removed) must fail.
+os.makedirs(fresh_schema, exist_ok=True)
+child_file = os.path.join(fresh_schema, "child")
+with open(child_file, "w", encoding="utf-8") as f:
+    f.write("nested\n")
+subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb/child"], check=True)
+os.unlink(child_file)
+os.rmdir(fresh_schema)
+expect(
+    "staged-directory-at-schema-path",
+    False,
+    "staged schema path is a directory",
+    cwd=fresh_repo,
+)
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "--force", "main"], check=True)
+fresh_ck_dir = os.path.join(fresh_repo, "CloudKit")
+if os.path.isdir(fresh_ck_dir):
+    os.rmdir(fresh_ck_dir)
+
+# 8. Committed symlink parent directory in HEAD must fail even when index and working tree restore a regular file.
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "-b", "symlink-parent"], check=True)
+real_ck_dir = os.path.join(fresh_repo, "RealCloudKit")
+os.makedirs(real_ck_dir, exist_ok=True)
+with open(os.path.join(real_ck_dir, "schema.ckdb"), "w", encoding="utf-8") as f:
+    f.write(base)
+os.symlink("RealCloudKit", os.path.join(fresh_repo, "CloudKit"))
+subprocess.run(["git", "-C", fresh_repo, "add", "RealCloudKit/schema.ckdb", "CloudKit"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "symlink parent"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "rm", "--quiet", "CloudKit"], check=True)
+os.makedirs(os.path.join(fresh_repo, "CloudKit"), exist_ok=True)
+with open(fresh_schema, "w", encoding="utf-8") as f:
+    f.write(base)
+subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect(
+    "head-symlink-parent-with-restored-file",
+    False,
+    "HEAD:CloudKit/schema.ckdb: parent path CloudKit is not a directory",
+    cwd=fresh_repo,
+)
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "--force", "main"], check=True)
+
+print("\n".join(failures))
+PY
+ck_bad="$(cat "$scratch/ck-bad.out")"
+ck_verify_ok=0
+cp "$KNOT_SELF/.xcode-version" "$ck_repo/"
+"$KNOT_SCRIPTS/verify.sh" --only cloudkit-schema --tree "$ck_repo" --base main >/dev/null 2>&1 || ck_verify_ok=$?
+ck_verify_fail=0
+python3 -I -c '
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("        salary          INT64,\n", "")
+open(p, "w").write(s)
+' "$ck_repo/CloudKit/schema.ckdb"
+"$KNOT_SCRIPTS/verify.sh" --only cloudkit-schema --tree "$ck_repo" --base main >/dev/null 2>&1 || ck_verify_fail=$?
+if [[ $ck_ok == 0 && -z $ck_bad && $ck_verify_ok == 0 && $ck_verify_fail == 1 ]]; then
+    pass "cloudkit-schema passes on Apple's example and additive edits, and refuses non-additive edits, forbidden encrypted/identifier forms, staged-only drops, and untracked/removed/symlinked files"
+else
+    fail "cloudkit-schema: repo=$ck_ok verify_ok=$ck_verify_ok verify_fail=$ck_verify_fail details=${ck_bad:-none}"
 fi
 
 # The gate refuses a local configuration, which would give its builds settings that no
