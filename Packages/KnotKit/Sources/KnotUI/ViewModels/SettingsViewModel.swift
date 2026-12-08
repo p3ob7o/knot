@@ -59,7 +59,7 @@ public enum SettingsSyncState: Hashable, Sendable, CaseIterable {
         case .idle: self = .upToDate
         case .fetching, .sending: self = .syncing
         case .failed(KnotError.syncQuotaExceeded.code): self = .storageFull
-        case .failed(KnotError.syncSignedOut.code): self = .noAccount
+        case .failed(KnotError.syncSignedOut.code), .paused(.signedOut): self = .noAccount
         case .failed, .paused, .waiting: self = .error
         }
     }

@@ -81,12 +81,15 @@ import Testing
         (nil, .failed(KnotError.syncFinal.code), .available(signedInToICloud: false), true),
         (nil, .failed(KnotError.syncQuotaExceeded.code), .available(signedInToICloud: false), true),
         (nil, .failed(KnotError.syncSignedOut.code), .available(signedInToICloud: true), false),
+        (nil, .paused(.signedOut), .available(signedInToICloud: true), false),
+        (nil, .paused(.accountChanged), .available(signedInToICloud: false), true),
         (nil, .off, .available(signedInToICloud: true), true),
         (nil, .off, .available(signedInToICloud: false), false),
         (nil, .off, .notInThisBuild, false),
         (false, .fetching, .available(signedInToICloud: true), false),
         (true, .off, .available(signedInToICloud: false), true),
         (true, .failed(KnotError.syncSignedOut.code), .available(signedInToICloud: false), true),
+        (true, .paused(.signedOut), .available(signedInToICloud: false), true),
     ])
     func syncToggleFollowsPreferenceThenStatusThenAvailability(
         preference: Bool?, status: SyncStatus, availability: SyncAvailability, expected: Bool
@@ -102,6 +105,20 @@ import Testing
 
         #expect(model.syncState == SettingsSyncState(status))
         #expect(model.isSyncEnabled == expected)
+    }
+
+    @Test func signedOutPauseShowsNoAccountAndOffToggleWhenPreferenceIsUnset() async {
+        let rig = StoreRig()
+        rig.environment.sync = ReportedSyncStatus(status: .paused(.signedOut))
+        let model = SettingsViewModel(
+            environment: rig.environment, context: rig.context(sync: .available(signedInToICloud: false)),
+            platform: .iPhone)
+        await model.load()
+        await model.observeSync()
+
+        #expect(model.settings.syncEnabled == nil)
+        #expect(model.syncState == .noAccount)
+        #expect(!model.isSyncEnabled)
     }
 
     @Test func turningOffAutomaticallyEnabledSyncPersistsTheChoice() async throws {
@@ -239,6 +256,8 @@ private struct ReportedSyncStatus: SyncEngine {
     (.sending(remaining: 2), .syncing),
     (.failed(KnotError.syncQuotaExceeded.code), .storageFull),
     (.failed(KnotError.syncSignedOut.code), .noAccount),
+    (.paused(.signedOut), .noAccount),
+    (.paused(.accountChanged), .error),
     (.failed(KnotError.syncFinal.code), .error),
 ])
 func settingsShowsTheStatusTheSyncEngineReports(status: SyncStatus, expected: SettingsSyncState) {
