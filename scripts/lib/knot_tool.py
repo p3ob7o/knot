@@ -2117,6 +2117,7 @@ CKDB_IMPLICIT_FIELDS = {
     "___modifiedBy": "REFERENCE",
     "___recordID": "REFERENCE",
 }
+CKDB_SYSTEM_ROLES = frozenset({"_creator", "_icloud", "_world"})
 CKDB_UNQUOTED_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 CKDB_QUOTED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -2235,10 +2236,16 @@ def parse_ckdb(text, label="schema.ckdb"):
             raise CkdbParseError(f"{label}:{tok[2]}: expected {ch!r}, got {tok[1]!r}")
         return tok
 
-    def expect_name(what):
+    def expect_name(what, allowed_system_names=None):
         tok = advance()
         if tok[0] == "STRING":
-            return tok[1], tok[2]
+            name = tok[1]
+            if name.startswith("_"):
+                if allowed_system_names is None or name not in allowed_system_names:
+                    raise CkdbParseError(
+                        f"{label}:{tok[2]}: unknown system identifier {name!r} for {what}; "
+                        f"names starting with '_' are reserved by CloudKit")
+            return name, tok[2]
         if tok[0] != "IDENT":
             raise CkdbParseError(f"{label}:{tok[2]}: expected {what}, got {tok[1]!r}")
         if tok[1].upper() in CKDB_RESERVED_WORDS:
@@ -2319,11 +2326,11 @@ def parse_ckdb(text, label="schema.ckdb"):
                                 continue
                             break
                         expect_keyword("TO")
-                        role_name, _ = expect_name("grant target role")
+                        role_name, _ = expect_name("grant target role", allowed_system_names=CKDB_SYSTEM_ROLES)
                         for perm in perms:
                             grants.add((role_name, perm))
                     else:
-                        field_name, field_line = expect_name("field name")
+                        field_name, field_line = expect_name("field name", allowed_system_names=CKDB_IMPLICIT_FIELDS)
                         if field_name in fields:
                             raise CkdbParseError(
                                 f"{label}:{field_line}: duplicate field {type_name}.{field_name}")
@@ -2478,6 +2485,25 @@ def _read_regular_tree_file(relpath):
 
 
 def _read_git_schema(commit, relpath):
+    parts = relpath.split("/")
+    cur = ""
+    for part in parts[:-1]:
+        cur = f"{cur}/{part}" if cur else part
+        parent = subprocess.run(
+            ["git", "ls-tree", "-z", commit, "--", cur],
+            capture_output=True,
+        )
+        if parent.returncode != 0:
+            return None, f"{commit}:{relpath}: git ls-tree failed on parent {cur}"
+        for entry in parent.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, path_bytes = entry.partition(b"\t")
+            if path_bytes.decode("utf-8", errors="surrogateescape") == cur:
+                fields = meta.decode("ascii", errors="replace").split()
+                if len(fields) < 2 or fields[1] != "tree":
+                    mode = fields[0] if fields else "unknown"
+                    return None, f"{commit}:{relpath}: parent path {cur} is not a directory (mode {mode})"
     listed = subprocess.run(
         ["git", "ls-tree", "-z", commit, "--", relpath],
         capture_output=True,
@@ -2510,6 +2536,24 @@ def _read_git_schema(commit, relpath):
 
 
 def _read_index_schema(relpath):
+    parts = relpath.split("/")
+    cur = ""
+    for part in parts[:-1]:
+        cur = f"{cur}/{part}" if cur else part
+        parent = subprocess.run(
+            ["git", "ls-files", "--stage", "-z", "--", cur],
+            capture_output=True,
+        )
+        if parent.returncode != 0:
+            return None, f"staged {relpath}: git ls-files failed on parent {cur}"
+        for entry in parent.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, _, path_bytes = entry.partition(b"\t")
+            if path_bytes.decode("utf-8", errors="surrogateescape") == cur:
+                fields = meta.decode("ascii", errors="replace").split()
+                mode = fields[0] if fields else "unknown"
+                return None, f"staged {relpath}: parent path {cur} is not a directory (mode {mode})"
     listed = subprocess.run(
         ["git", "ls-files", "--stage", "-z", "--", relpath],
         capture_output=True,
@@ -2643,7 +2687,13 @@ def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
     field_count = sum(len(rt["fields"]) for rt in last_schema["record_types"].values())
     type_count = len(last_schema["record_types"])
     if base_schema is None:
-        print(f"cloudkit-schema: {relpath} is valid (new since {base}: {type_count} record types, {field_count} fields)")
+        if work_text is None:
+            print(
+                f"cloudkit-schema: HEAD:{relpath} is valid ({type_count} record types, {field_count} fields); "
+                f"removal from index and working tree is allowed because {base} has no schema"
+            )
+        else:
+            print(f"cloudkit-schema: {relpath} is valid (new since {base}: {type_count} record types, {field_count} fields)")
     else:
         print(f"cloudkit-schema: {relpath} is additive over {base} ({type_count} record types, {field_count} fields)")
     return 0

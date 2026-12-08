@@ -755,6 +755,11 @@ non_additive = [
     ("unquoted-reserved-field", base.replace("        salary          INT64,", "        salary          INT64,\n        sortable        STRING,"), "reserved word 'sortable' must be quoted"),
     ("unquoted-reserved-type", base + "\nRECORD TYPE grant ( name STRING );\n", "reserved word 'grant' must be quoted"),
     ("unquoted-underscore", base.replace("        salary          INT64,", "        salary          INT64,\n        _hidden         STRING,"), "starting with '_' must be quoted"),
+    ("quoted-unknown-system-field", base.replace("        salary          INT64,", '        salary          INT64,\n        "_privateNote"  STRING,'), "unknown system identifier '_privateNote' for field name"),
+    ("quoted-typo-system-field", base.replace("        salary          INT64,", '        salary          INT64,\n        "___recordId"   REFERENCE,'), "unknown system identifier '___recordId' for field name"),
+    ("quoted-underscore-record-type", base + '\n    RECORD TYPE "_privateType" ( name STRING );\n', "unknown system identifier '_privateType' for record type name"),
+    ("quoted-underscore-create-role", base + '\n    CREATE ROLE "_customRole";\n', "unknown system identifier '_customRole' for role name"),
+    ("quoted-unknown-grant-role", base.replace('GRANT READ TO "_world"', 'GRANT READ TO "_creators"'), "unknown system identifier '_creators' for grant target role"),
     ("unicode-ident", base.replace("        salary          INT64,", "        salary          INT64,\n        caf\u00e9            STRING,"), "unexpected character"),
     ("quoted-unicode", base.replace("        salary          INT64,", '        salary          INT64,\n        "caf\u00e9"          STRING,'), "invalid quoted identifier"),
     ("quoted-escaped-quote", base.replace("        salary          INT64,", '        salary          INT64,\n        "bad\\"name"     STRING,'), "invalid quoted identifier"),
@@ -850,6 +855,44 @@ with open(fresh_schema, "w", encoding="utf-8") as f:
     f.write(base)
 subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
 expect("first-ever-staged", True, "is valid (new since main", cwd=fresh_repo)
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "-b", "branch-schema"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "add schema"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "rm", "--quiet", "CloudKit/schema.ckdb"], check=True)
+expect(
+    "branch-only-git-rm",
+    True,
+    "HEAD:CloudKit/schema.ckdb is valid",
+    cwd=fresh_repo,
+)
+expect(
+    "branch-only-git-rm-reports-removal",
+    True,
+    "removal from index and working tree is allowed because main has no schema",
+    cwd=fresh_repo,
+)
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "--force", "main"], check=True)
+
+# 8. Committed symlink parent directory in HEAD must fail even when index and working tree restore a regular file.
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "-b", "symlink-parent"], check=True)
+real_ck_dir = os.path.join(fresh_repo, "RealCloudKit")
+os.makedirs(real_ck_dir, exist_ok=True)
+with open(os.path.join(real_ck_dir, "schema.ckdb"), "w", encoding="utf-8") as f:
+    f.write(base)
+os.symlink("RealCloudKit", os.path.join(fresh_repo, "CloudKit"))
+subprocess.run(["git", "-C", fresh_repo, "add", "RealCloudKit/schema.ckdb", "CloudKit"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "symlink parent"], check=True)
+subprocess.run(["git", "-C", fresh_repo, "rm", "--quiet", "CloudKit"], check=True)
+os.makedirs(os.path.join(fresh_repo, "CloudKit"), exist_ok=True)
+with open(fresh_schema, "w", encoding="utf-8") as f:
+    f.write(base)
+subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect(
+    "head-symlink-parent-with-restored-file",
+    False,
+    "HEAD:CloudKit/schema.ckdb: parent path CloudKit is not a directory",
+    cwd=fresh_repo,
+)
+subprocess.run(["git", "-C", fresh_repo, "checkout", "--quiet", "--force", "main"], check=True)
 
 print("\n".join(failures))
 PY
