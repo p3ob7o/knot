@@ -336,6 +336,7 @@ assert k.merge_state("WP-22", [("WP-22", False)] * 5) == (5, 5)
 assert k.classify(["docs/architecture.md", "PLAN.md"])[0] == "documents"
 assert k.classify(["Packages/KnotKit/Sources/KnotSpeech/Transcriber.swift"])[0] == "leaf"
 assert k.classify(["Packages/KnotKit/Sources/KnotStore/Store.swift"])[0] == "everything"
+assert k.classify(["CloudKit/schema.ckdb"])[0] == "everything"
 assert k.classify(["Something/New.txt"])[0] == "everything"
 assert k.classify(["Packages/KnotKit/Sources/KnotStore/Store.swift"])[2] is True       # the soak
 assert k.classify(["Packages/KnotKit/Sources/KnotSpeech/Transcriber.swift"])[2] is False
@@ -570,6 +571,174 @@ if [[ $clean == 0 && $leaked == 1 && $absent == 3 ]]; then
     pass "the team-ID check passes, finds a tracked ID, and is skipped without a configuration"
 else
     fail "the team-ID check: clean $clean, a tracked ID $leaked, no configuration $absent"
+fi
+
+# The CloudKit schema gate check (knot_tool.py cloudkit-schema; PLAN.md §7, docs/plan/WP-43.md):
+# CloudKit/schema.ckdb must parse cleanly and every change from the base must be additive.
+ck_ok=0
+(cd "$KNOT_SELF" && python3 -I -B "$KNOT_SCRIPTS/lib/knot_tool.py" cloudkit-schema --base HEAD >/dev/null 2>&1) || ck_ok=$?
+ck_repo="$scratch/ck-repo"
+mkdir -p "$ck_repo/CloudKit"
+git -C "$ck_repo" init --quiet -b main
+git -C "$ck_repo" config user.email "self-test@example.invalid"
+git -C "$ck_repo" config user.name "Self Test"
+cat >"$ck_repo/CloudKit/schema.ckdb" <<'CKDB'
+DEFINE SCHEMA
+
+    SECURITY ROLE CustomSync;
+
+    RECORD TYPE Note (
+        "___etag"   STRING,
+        createdAt   TIMESTAMP QUERYABLE,
+        title       ENCRYPTED STRING,
+        tags        LIST<STRING>,
+        GRANT WRITE TO "_creator",
+        GRANT CREATE TO "_icloud"
+    );
+
+    RECORD TYPE Setting (
+        "___etag"   STRING,
+        value       STRING,
+        GRANT WRITE TO "_creator"
+    );
+CKDB
+git -C "$ck_repo" add CloudKit/schema.ckdb
+git -C "$ck_repo" commit --quiet -m "base schema"
+ck_bad="$(python3 -I -B - "$ck_repo" "$KNOT_SCRIPTS/lib/knot_tool.py" <<'PY'
+import os, subprocess, sys
+
+repo, tool = sys.argv[1], sys.argv[2]
+schema = os.path.join(repo, "CloudKit", "schema.ckdb")
+with open(schema, "r", encoding="utf-8") as f:
+    base = f.read()
+
+def run(base_ref="main"):
+    r = subprocess.run([sys.executable, "-I", "-B", tool, "cloudkit-schema", "--base", base_ref],
+                       cwd=repo, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+def reset():
+    if os.path.islink(schema) or os.path.exists(schema):
+        os.unlink(schema)
+    with open(schema, "w", encoding="utf-8") as f:
+        f.write(base)
+    subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+
+failures = []
+
+def expect(name, want_zero, want_sub=None, base_ref="main"):
+    code, out = run(base_ref)
+    if (code == 0) != want_zero:
+        failures.append(f"{name}: expected {'pass' if want_zero else 'fail'}, got {code} ({out.strip()})")
+    elif want_sub and want_sub not in out:
+        failures.append(f"{name}: missing {want_sub!r} in {out.strip()!r}")
+
+# 1. Identical schema passes.
+expect("unchanged", True)
+
+# 2. Formatting, comments, reordering, combined grants, and additive additions pass.
+with open(schema, "w", encoding="utf-8") as f:
+    f.write("""DEFINE SCHEMA
+    // Reordered, commented, and strictly additive
+    /* Multi-line
+       comment */
+    SECURITY ROLE CustomSync;
+    SECURITY ROLE ExtraRole;
+
+    RECORD TYPE Setting (
+        GRANT WRITE, READ TO "_creator",
+        value STRING SEARCHABLE,
+        "___etag" STRING
+    );
+
+    RECORD TYPE Note (
+        tags LIST<STRING>,
+        "title" ENCRYPTED STRING,
+        createdAt TIMESTAMP SORTABLE QUERYABLE,
+        "___etag" STRING,
+        summary ENCRYPTED STRING,
+        attachments LIST<ASSET>,
+        GRANT CREATE, READ TO "_icloud",
+        GRANT WRITE TO "_creator"
+    );
+
+    RECORD TYPE Extra (
+        "___etag" STRING,
+        payload BYTES,
+        GRANT WRITE TO "_creator"
+    );
+""")
+expect("additive", True)
+
+# 3. Each non-additive mutation must fail.
+non_additive = [
+    ("drop-record-type", base.replace("""    RECORD TYPE Setting (
+        "___etag"   STRING,
+        value       STRING,
+        GRANT WRITE TO "_creator"
+    );""", ""), "RECORD TYPE Setting was removed"),
+    ("drop-field", base.replace("        title       ENCRYPTED STRING,\n", ""), "field Note.title was removed"),
+    ("drop-system-field", base.replace('        "___etag"   STRING,\n', "", 1), "field Note.___etag was removed"),
+    ("change-scalar-type", base.replace("        value       STRING,", "        value       INT64,"), "changed type from STRING to INT64"),
+    ("scalar-to-list", base.replace("        value       STRING,", "        value       LIST<STRING>,"), "changed type from STRING to LIST<STRING>"),
+    ("drop-encrypted", base.replace("        title       ENCRYPTED STRING,", "        title       STRING,"), "changed encryption from ENCRYPTED to unencrypted"),
+    ("add-encrypted", base.replace("        value       STRING,", "        value       ENCRYPTED STRING,"), "changed encryption from unencrypted to ENCRYPTED"),
+    ("drop-index", base.replace("        createdAt   TIMESTAMP QUERYABLE,", "        createdAt   TIMESTAMP,"), "removed index(es): QUERYABLE"),
+    ("drop-grant", base.replace(',\n        GRANT CREATE TO "_icloud"', ""), 'removed GRANT CREATE TO "_icloud"'),
+    ("drop-role", base.replace("    SECURITY ROLE CustomSync;\n", ""), 'SECURITY ROLE "CustomSync" was removed'),
+    ("missing-header", "RECORD TYPE Note ( title STRING );", "expected DEFINE"),
+    ("empty-schema", "DEFINE SCHEMA\n", "no RECORD TYPE"),
+    ("unterminated-comment", base + "\n/* oops", "unterminated block comment"),
+    ("duplicate-field", base.replace("        value       STRING,", "        value       STRING,\n        value       STRING,"), "duplicate field Setting.value"),
+    ("duplicate-type", base + "\nRECORD TYPE Setting ( value STRING );\n", "duplicate RECORD TYPE Setting"),
+    ("unknown-type", base.replace("        value       STRING,", "        value       BOOLEAN,"), "unknown field type"),
+    ("trailing-comma", base.replace('GRANT WRITE TO "_creator"\n    );', 'GRANT WRITE TO "_creator",\n    );'), "expected field name"),
+    ("trailing-garbage", base + "\nBOGUS\n", "unexpected top-level token"),
+]
+for name, content, msg in non_additive:
+    reset()
+    with open(schema, "w", encoding="utf-8") as f:
+        f.write(content)
+    expect(name, False, msg)
+
+# 4. Removed file, untracked-on-disk file, symlink, and unknown base ref must fail.
+reset()
+os.unlink(schema)
+expect("removed-file", False, "was removed")
+
+reset()
+subprocess.run(["git", "-C", repo, "rm", "--cached", "--quiet", "CloudKit/schema.ckdb"], check=True)
+expect("untracked-file", False, "no longer tracked")
+
+reset()
+os.unlink(schema)
+target = os.path.join(repo, "target.ckdb")
+with open(target, "w", encoding="utf-8") as f:
+    f.write(base)
+os.symlink(target, schema)
+expect("symlink-file", False, "not a regular file")
+
+reset()
+expect("unknown-base", False, "is not a commit here", base_ref="no-such-ref")
+
+print("\n".join(failures))
+PY
+)"
+ck_verify_ok=0
+cp "$KNOT_SELF/.xcode-version" "$ck_repo/"
+"$KNOT_SCRIPTS/verify.sh" --only cloudkit-schema --tree "$ck_repo" --base main >/dev/null 2>&1 || ck_verify_ok=$?
+ck_verify_fail=0
+python3 -I -c '
+import sys
+p = sys.argv[1]
+s = open(p).read().replace("        value       STRING,\n", "")
+open(p, "w").write(s)
+' "$ck_repo/CloudKit/schema.ckdb"
+"$KNOT_SCRIPTS/verify.sh" --only cloudkit-schema --tree "$ck_repo" --base main >/dev/null 2>&1 || ck_verify_fail=$?
+if [[ $ck_ok == 0 && -z $ck_bad && $ck_verify_ok == 0 && $ck_verify_fail == 1 ]]; then
+    pass "cloudkit-schema passes on additive edits and refuses dropped types, fields, indexes, grants, roles, type/encryption changes, removed/untracked/symlinked files, and malformed syntax"
+else
+    fail "cloudkit-schema: repo=$ck_ok verify_ok=$ck_verify_ok verify_fail=$ck_verify_fail details=${ck_bad:-none}"
 fi
 
 # The gate refuses a local configuration, which would give its builds settings that no

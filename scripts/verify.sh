@@ -23,7 +23,7 @@
 #   … --tree <path>                            check another tree with these scripts, as the
 #                                              gate does: main's scripts on the candidate
 #
-# Steps: doctor, plan, links, fixtures, format, pins, lint, team-id, ownership, core-api,
+# Steps: doctor, plan, links, cloudkit-schema, fixtures, format, pins, lint, team-id, ownership, core-api,
 # named-tests, package-build, package-test, package-test-strict, contract-two-targets,
 # self-test, apps, packaging, launch, mac-ui, recorder-sim, two-process, soak, perf, tsan, model-report.
 #
@@ -47,11 +47,11 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 source "$(dirname "$0")/lib/common.sh"
 
-ALL_STEPS="doctor plan links fixtures format pins lint team-id ownership core-api named-tests package-build package-test
+ALL_STEPS="doctor plan links cloudkit-schema fixtures format pins lint team-id ownership core-api named-tests package-build package-test
 package-test-strict contract-two-targets self-test apps packaging ios-hosted launch mac-ui recorder-sim live-smoke two-process soak
 perf tsan model-report"
 QUICK_STEPS="doctor plan fixtures format pins package-build package-test contract-two-targets self-test"
-FULL_STEPS="doctor plan links fixtures format pins lint team-id ownership core-api named-tests package-build package-test
+FULL_STEPS="doctor plan links cloudkit-schema fixtures format pins lint team-id ownership core-api named-tests package-build package-test
 package-test-strict contract-two-targets self-test apps packaging ios-hosted launch two-process mac-ui live-smoke"
 # A step that cannot run on this Mac exits with this status, and counts as skipped.
 SKIPPED_CODE=3
@@ -313,6 +313,10 @@ step_doctor() {
 step_plan() { "$KNOT_SCRIPTS/check-plan.sh"; }
 
 step_links() { tool links; }
+
+step_cloudkit_schema() {
+    (cd "$KNOT_ROOT" && tool cloudkit-schema --base "$BASE")
+}
 
 # The synthetic fixtures match a fresh run, and the generated audio has its format and
 # length (Fixtures/README.md).
@@ -1405,13 +1409,13 @@ else
             gate_two_process="$(printf '%s\n' "$depth_out" | sed -n 's/^two_process=//p')"
             gate_recorder_sim="$(printf '%s\n' "$depth_out" | sed -n 's/^recorder_sim=//p')"
             reason="$(printf '%s\n' "$depth_out" | sed -n 's/^reason=//p')"
-            common="doctor plan format ownership core-api package-build named-tests pins lint team-id links fixtures"
+            common="doctor plan format ownership core-api package-build named-tests pins lint team-id links cloudkit-schema fixtures"
             case $DEPTH in
                 # The lint runs at every depth: its file-name rule catches a copy such as
                 # "docs/x 2.md" in a pull request of documents alone. It builds nothing.
                 # The team-ID check runs at every depth too: a note or a brief is where an
                 # ID is most easily written down.
-                documents) STEPS="doctor plan links ownership named-tests lint team-id" ;;
+                documents) STEPS="doctor plan links cloudkit-schema ownership named-tests lint team-id" ;;
                 leaf)
                     STEPS="$common package-test package-test-strict contract-two-targets self-test apps launch"
                     [[ $gate_hosted == 1 ]] && STEPS="$STEPS ios-hosted" ;;
