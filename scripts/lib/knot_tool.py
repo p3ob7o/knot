@@ -2109,6 +2109,14 @@ CKDB_GRANTS = frozenset({"READ", "WRITE", "CREATE"})
 CKDB_RESERVED_WORDS = frozenset({
     "GRANT", "PREFERRED", "QUERYABLE", "SORTABLE", "SEARCHABLE",
 })
+CKDB_IMPLICIT_FIELDS = {
+    "___createTime": "TIMESTAMP",
+    "___createdBy": "REFERENCE",
+    "___etag": "STRING",
+    "___modTime": "TIMESTAMP",
+    "___modifiedBy": "REFERENCE",
+    "___recordID": "REFERENCE",
+}
 CKDB_UNQUOTED_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 CKDB_QUOTED_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -2132,8 +2140,12 @@ def _tokenize_ckdb(text, label):
     line = 1
     while i < n:
         ch = text[i]
-        if ch in " \t\r":
+        if ch in " \t":
             i += 1
+            continue
+        if ch == "\r":
+            line += 1
+            i += 2 if (i + 1 < n and text[i + 1] == "\n") else 1
             continue
         if ch == "\n":
             line += 1
@@ -2141,7 +2153,7 @@ def _tokenize_ckdb(text, label):
             continue
         if (ch == "/" and i + 1 < n and text[i + 1] == "/") or (ch == "-" and i + 1 < n and text[i + 1] == "-"):
             i += 2
-            while i < n and text[i] != "\n":
+            while i < n and text[i] not in ("\n", "\r"):
                 i += 1
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
@@ -2153,7 +2165,12 @@ def _tokenize_ckdb(text, label):
                     i += 2
                     closed = True
                     break
-                if text[i] == "\n":
+                if text[i] == "\r":
+                    line += 1
+                    if text[i + 1] == "\n":
+                        i += 2
+                        continue
+                elif text[i] == "\n":
                     line += 1
                 i += 1
             if not closed:
@@ -2336,6 +2353,13 @@ def parse_ckdb(text, label="schema.ckdb"):
                                 raise CkdbParseError(
                                     f"{label}:{idx_tok[2]}: duplicate index {idx} on {context}")
                             indexes.add(idx)
+                        if field_name in CKDB_IMPLICIT_FIELDS:
+                            expected_type = CKDB_IMPLICIT_FIELDS[field_name]
+                            if encrypted or field_type != expected_type:
+                                actual = f"ENCRYPTED {field_type}" if encrypted else field_type
+                                raise CkdbParseError(
+                                    f"{label}:{field_line}: implicit system field {context} must have type "
+                                    f"{expected_type}, got {actual}")
                         fields[field_name] = {
                             "encrypted": encrypted,
                             "type": field_type,
@@ -2361,9 +2385,20 @@ def parse_ckdb(text, label="schema.ckdb"):
         else:
             raise CkdbParseError(f"{label}:{tok[2]}: unexpected top-level token {tok[1]!r}")
 
-    if not record_types and not roles:
-        raise CkdbParseError(f"{label}: schema declares no RECORD TYPE or ROLE")
     return {"record_types": record_types, "roles": frozenset(roles)}
+
+
+def _is_allowed_ckdb_type_transition(base_type, head_type):
+    if base_type == head_type:
+        return True
+    if base_type == "NUMBER" and head_type in ("NUMBER PREFERRED AS INT64", "NUMBER PREFERRED AS DOUBLE"):
+        return True
+    if base_type == "LIST<NUMBER>" and head_type in (
+        "LIST<NUMBER PREFERRED AS INT64>",
+        "LIST<NUMBER PREFERRED AS DOUBLE>",
+    ):
+        return True
+    return False
 
 
 def compare_ckdb_additive(base_schema, head_schema):
@@ -2371,7 +2406,7 @@ def compare_ckdb_additive(base_schema, head_schema):
     problems = []
     for role in sorted(base_schema["roles"]):
         if role not in head_schema["roles"]:
-            problems.append(f'CREATE ROLE {role} was removed')
+            problems.append(f"CREATE ROLE {role} was removed")
     for type_name in sorted(base_schema["record_types"]):
         if type_name not in head_schema["record_types"]:
             problems.append(f"RECORD TYPE {type_name} was removed")
@@ -2379,12 +2414,18 @@ def compare_ckdb_additive(base_schema, head_schema):
         base_rt = base_schema["record_types"][type_name]
         head_rt = head_schema["record_types"][type_name]
         for field_name in sorted(base_rt["fields"]):
+            bf = base_rt["fields"][field_name]
             if field_name not in head_rt["fields"]:
+                if field_name in CKDB_IMPLICIT_FIELDS:
+                    dropped_indexes = sorted(bf["indexes"])
+                    if dropped_indexes:
+                        problems.append(
+                            f"field {type_name}.{field_name} removed index(es): {', '.join(dropped_indexes)}")
+                    continue
                 problems.append(f"field {type_name}.{field_name} was removed")
                 continue
-            bf = base_rt["fields"][field_name]
             hf = head_rt["fields"][field_name]
-            if bf["type"] != hf["type"]:
+            if not _is_allowed_ckdb_type_transition(bf["type"], hf["type"]):
                 problems.append(
                     f"field {type_name}.{field_name} changed type from {bf['type']} to {hf['type']}")
             if bf["encrypted"] != hf["encrypted"]:
@@ -2455,7 +2496,7 @@ def _read_git_schema(commit, relpath):
     if matched is None:
         return None, None
     if len(matched) < 2 or matched[0] not in ("100644", "100755") or matched[1] != "blob":
-        return None, f"{commit}:{relpath}: base schema is not a regular file"
+        return None, f"{commit}:{relpath}: schema is not a regular file"
     blob = subprocess.run(
         ["git", "cat-file", "blob", f"{commit}:{relpath}"],
         capture_output=True,
@@ -2502,7 +2543,7 @@ def _read_index_schema(relpath):
 
 
 def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
-    """Checks that CloudKit/schema.ckdb parses cleanly in both the git index and working tree,
+    """Checks that CloudKit/schema.ckdb parses cleanly in HEAD, the git index, and the working tree,
     and that every change from the merge base with <base> is strictly additive
     (docs/plan/WP-43.md, Failure rules; PLAN.md §7)."""
     relpath = _normalize_repo_relpath(schema_path)
@@ -2530,6 +2571,11 @@ def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
         print(f"cloudkit-schema: FAIL {base_err}")
         return 1
 
+    head_text, head_err = _read_git_schema("HEAD", relpath)
+    if head_err is not None:
+        print(f"cloudkit-schema: FAIL {head_err}")
+        return 1
+
     index_text, index_err = _read_index_schema(relpath)
     if index_err is not None:
         print(f"cloudkit-schema: FAIL {index_err}")
@@ -2540,18 +2586,26 @@ def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
         print(f"cloudkit-schema: FAIL {work_err}")
         return 1
 
-    if base_text is None and index_text is None and work_text is None:
+    if base_text is None and head_text is None and index_text is None and work_text is None:
         print(f"cloudkit-schema: no committed schema at {relpath}")
         return 0
-    if base_text is not None and index_text is None:
-        print(f"cloudkit-schema: FAIL {relpath} was removed from the git index; removing the committed CloudKit schema is not additive")
-        return 1
-    if work_text is not None and index_text is None:
-        print(f"cloudkit-schema: FAIL {relpath} is not tracked in the git index")
-        return 1
-    if work_text is None:
-        print(f"cloudkit-schema: FAIL {relpath} was removed from the working tree; removing the committed CloudKit schema is not additive")
-        return 1
+    if base_text is not None:
+        if head_text is None:
+            print(f"cloudkit-schema: FAIL HEAD:{relpath} was removed; removing the committed CloudKit schema is not additive")
+            return 1
+        if index_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} was removed from the git index; removing the committed CloudKit schema is not additive")
+            return 1
+        if work_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} was removed from the working tree; removing the committed CloudKit schema is not additive")
+            return 1
+    else:
+        if work_text is not None and index_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} is not tracked in the git index")
+            return 1
+        if index_text is not None and work_text is None:
+            print(f"cloudkit-schema: FAIL {relpath} was removed from the working tree")
+            return 1
 
     base_schema = None
     if base_text is not None:
@@ -2561,9 +2615,13 @@ def cmd_cloudkit_schema(base="origin/main", schema_path=CLOUDKIT_SCHEMA_PATH):
             print(f"cloudkit-schema: FAIL {exc}")
             return 1
 
-    candidates = [(relpath, work_text)]
-    if index_text != work_text:
-        candidates.insert(0, (f"staged {relpath}", index_text))
+    candidates = []
+    if head_text is not None and head_text != work_text:
+        candidates.append((f"HEAD:{relpath}", head_text))
+    if index_text is not None and index_text != work_text and index_text != head_text:
+        candidates.append((f"staged {relpath}", index_text))
+    if work_text is not None:
+        candidates.append((relpath, work_text))
 
     last_schema = None
     for label, text in candidates:

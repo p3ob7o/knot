@@ -603,11 +603,15 @@ DEFINE SCHEMA
 
     RECORD TYPE Employee (
         "___createTime" TIMESTAMP QUERYABLE SORTABLE,
+        "___etag"       STRING,
         "___recordID"   REFERENCE QUERYABLE,
         name            STRING,
         address         STRING,
         hiredate        TIMESTAMP,
         salary          INT64,
+        legacyCount     NUMBER,
+        legacyList      LIST<NUMBER>,
+        fixedCount      NUMBER PREFERRED AS INT64,
         notes           ENCRYPTED STRING,
         GRANT WRITE TO "_creator",
         GRANT CREATE TO "_icloud",
@@ -648,8 +652,9 @@ def expect(name, want_zero, want_sub=None, base_ref="main", cwd=repo):
 # 1. Identical Apple example schema passes.
 expect("unchanged", True)
 
-# 2. Formatting, comments (--, //, /* */), reordering, combined grants, NUMBER forms,
-#    LIST<ENCRYPTED ...>, quoted reserved names, empty record bodies, and additive changes pass.
+# 2. Formatting, comments (--, //, /* */), reordering, combined grants, omitting unindexed
+#    implicit system fields, first-time NUMBER PREFERRED AS assignment, LIST<ENCRYPTED ...>,
+#    quoted reserved names, empty record bodies, and additive changes pass.
 additive_schema = """DEFINE SCHEMA
     -- SQL-style line comment
     // C++-style line comment
@@ -668,6 +673,9 @@ additive_schema = """DEFINE SCHEMA
         address         STRING,
         hiredate        TIMESTAMP,
         salary          INT64,
+        legacyCount     NUMBER PREFERRED AS INT64 QUERYABLE,
+        legacyList      LIST<NUMBER PREFERRED AS DOUBLE>,
+        fixedCount      NUMBER PREFERRED AS INT64,
         notes           ENCRYPTED STRING,
         secrets         LIST<ENCRYPTED STRING>,
         rank            NUMBER,
@@ -714,12 +722,23 @@ with open(schema, "w", encoding="utf-8") as f:
 subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
 expect("additive", True)
 
+# 2b. CR-only line endings with -- and // comments pass.
+with open(schema, "wb") as f:
+    f.write(additive_schema.replace("\n", "\r").encode("utf-8"))
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("cr-only-comments", True)
+
 # 3. Each non-additive or invalid schema mutation must fail.
 non_additive = [
     ("drop-record-type", base.split("\n    RECORD TYPE Employee")[0] + "\n", "RECORD TYPE Employee was removed"),
     ("drop-field", base.replace("        notes           ENCRYPTED STRING,\n", ""), "field Employee.notes was removed"),
-    ("drop-system-field", base.replace('        "___recordID"   REFERENCE QUERYABLE,\n', "", 1), "field Department.___recordID was removed"),
+    ("drop-indexed-system-field", base.replace('        "___recordID"   REFERENCE QUERYABLE,\n', "", 1), "field Department.___recordID removed index(es): QUERYABLE"),
+    ("wrong-implicit-field-type", base + '\n    RECORD TYPE BadSys ( "___recordID" STRING );\n', "implicit system field BadSys.___recordID must have type REFERENCE, got STRING"),
+    ("encrypted-implicit-field", base + '\n    RECORD TYPE BadSysEnc ( "___etag" ENCRYPTED STRING );\n', "implicit system field BadSysEnc.___etag must have type STRING, got ENCRYPTED STRING"),
     ("change-scalar-type", base.replace("        salary          INT64,", "        salary          DOUBLE,"), "changed type from INT64 to DOUBLE"),
+    ("number-to-int64-without-preferred", base.replace("        legacyCount     NUMBER,", "        legacyCount     INT64,"), "changed type from NUMBER to INT64"),
+    ("reassign-number-preferred", base.replace("        fixedCount      NUMBER PREFERRED AS INT64,", "        fixedCount      NUMBER PREFERRED AS DOUBLE,"), "changed type from NUMBER PREFERRED AS INT64 to NUMBER PREFERRED AS DOUBLE"),
+    ("remove-number-preferred", base.replace("        fixedCount      NUMBER PREFERRED AS INT64,", "        fixedCount      NUMBER,"), "changed type from NUMBER PREFERRED AS INT64 to NUMBER"),
     ("scalar-to-list", base.replace("        name            STRING,", "        name            LIST<STRING>,", 1), "changed type from STRING to LIST<STRING>"),
     ("drop-encrypted", base.replace("        notes           ENCRYPTED STRING,", "        notes           STRING,"), "changed encryption from ENCRYPTED to unencrypted"),
     ("add-encrypted", base.replace("        address         STRING,", "        address         ENCRYPTED STRING,", 1), "changed encryption from unencrypted to ENCRYPTED"),
@@ -740,7 +759,7 @@ non_additive = [
     ("quoted-unicode", base.replace("        salary          INT64,", '        salary          INT64,\n        "caf\u00e9"          STRING,'), "invalid quoted identifier"),
     ("quoted-escaped-quote", base.replace("        salary          INT64,", '        salary          INT64,\n        "bad\\"name"     STRING,'), "invalid quoted identifier"),
     ("missing-header", "RECORD TYPE Note ( title STRING );", "expected DEFINE"),
-    ("empty-schema", "DEFINE SCHEMA\n", "no RECORD TYPE"),
+    ("header-only-drops-existing", "DEFINE SCHEMA\n", "RECORD TYPE Department was removed"),
     ("unterminated-comment", base + "\n/* oops", "unterminated block comment"),
     ("duplicate-field", base.replace("        salary          INT64,", "        salary          INT64,\n        salary          INT64,"), "duplicate field Employee.salary"),
     ("duplicate-type", base + "\nRECORD TYPE Employee ( name STRING );\n", "duplicate RECORD TYPE Employee"),
@@ -763,6 +782,20 @@ subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
 with open(schema, "w", encoding="utf-8") as f:
     f.write(base)
 expect("staged-drop-with-clean-worktree", False, "staged CloudKit/schema.ckdb: field Employee.notes was removed")
+
+# 4b. Committed non-additive edit in HEAD must fail even when staged and working-tree edits restore the field.
+reset()
+subprocess.run(["git", "-C", repo, "checkout", "--quiet", "-b", "feature"], check=True)
+with open(schema, "w", encoding="utf-8") as f:
+    f.write(base.replace("        notes           ENCRYPTED STRING,\n", ""))
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+subprocess.run(["git", "-C", repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "drop notes"], check=True)
+with open(schema, "w", encoding="utf-8") as f:
+    f.write(base)
+subprocess.run(["git", "-C", repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("head-drop-with-restored-index-and-worktree", False, "HEAD:CloudKit/schema.ckdb: field Employee.notes was removed")
+subprocess.run(["git", "-C", repo, "checkout", "--quiet", "--force", "main"], check=True)
+subprocess.run(["git", "-C", repo, "branch", "-D", "--quiet", "feature"], check=True)
 
 # 5. Staged symlink in the index must fail even when the working tree has a regular file.
 reset()
@@ -809,8 +842,12 @@ expect("no-schema-yet", True, "no committed schema", cwd=fresh_repo)
 os.makedirs(os.path.join(fresh_repo, "CloudKit"), exist_ok=True)
 fresh_schema = os.path.join(fresh_repo, "CloudKit", "schema.ckdb")
 with open(fresh_schema, "w", encoding="utf-8") as f:
-    f.write(base)
+    f.write("DEFINE SCHEMA\n")
 expect("first-ever-untracked", False, "not tracked in the git index", cwd=fresh_repo)
+subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
+expect("first-ever-header-only-staged", True, "is valid (new since main: 0 record types, 0 fields)", cwd=fresh_repo)
+with open(fresh_schema, "w", encoding="utf-8") as f:
+    f.write(base)
 subprocess.run(["git", "-C", fresh_repo, "add", "CloudKit/schema.ckdb"], check=True)
 expect("first-ever-staged", True, "is valid (new since main", cwd=fresh_repo)
 
