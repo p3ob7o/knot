@@ -76,6 +76,54 @@ import Testing
     }
 
     @Test(arguments: [
+        (Bool?.none, SyncStatus.idle(lastSuccess: nil), SyncAvailability.available(signedInToICloud: false), true),
+        (nil, .fetching, .available(signedInToICloud: false), true),
+        (nil, .failed(KnotError.syncFinal.code), .available(signedInToICloud: false), true),
+        (nil, .failed(KnotError.syncQuotaExceeded.code), .available(signedInToICloud: false), true),
+        (nil, .failed(KnotError.syncSignedOut.code), .available(signedInToICloud: true), false),
+        (nil, .off, .available(signedInToICloud: true), true),
+        (nil, .off, .available(signedInToICloud: false), false),
+        (nil, .off, .notInThisBuild, false),
+        (false, .fetching, .available(signedInToICloud: true), false),
+        (true, .off, .available(signedInToICloud: false), true),
+        (true, .failed(KnotError.syncSignedOut.code), .available(signedInToICloud: false), true),
+    ])
+    func syncToggleFollowsPreferenceThenStatusThenAvailability(
+        preference: Bool?, status: SyncStatus, availability: SyncAvailability, expected: Bool
+    ) async {
+        var settings = Settings.defaults
+        settings.syncEnabled = preference
+        let rig = StoreRig(settings: settings)
+        rig.environment.sync = ReportedSyncStatus(status: status)
+        let model = SettingsViewModel(
+            environment: rig.environment, context: rig.context(sync: availability), platform: .iPhone)
+        await model.load()
+        await model.observeSync()
+
+        #expect(model.syncState == SettingsSyncState(status))
+        #expect(model.isSyncEnabled == expected)
+    }
+
+    @Test func turningOffAutomaticallyEnabledSyncPersistsTheChoice() async throws {
+        let rig = StoreRig()
+        rig.environment.sync = ReportedSyncStatus(status: .fetching)
+        let model = SettingsViewModel(
+            environment: rig.environment, context: rig.context(sync: .available(signedInToICloud: true)),
+            platform: .iPhone)
+        await model.load()
+        await model.observeSync()
+        #expect(model.settings.syncEnabled == nil)
+        #expect(model.syncState == .syncing)
+        #expect(model.isSyncEnabled)
+
+        await model.setSyncEnabled(false)
+
+        #expect(try await rig.settings.load().syncEnabled == false)
+        #expect(model.settings.syncEnabled == false)
+        #expect(!model.isSyncEnabled)
+    }
+
+    @Test(arguments: [
         (EnglishVariant.followRegion, "Follow the region"),
         (.locale("en_US"), "US"),
         (.locale("en_GB"), "UK"),
@@ -167,6 +215,22 @@ import Testing
     @Test func liveEntryPointIsDeclared() {
         #expect(String(reflecting: KnotUILive.self) == "KnotUI.KnotUILive")
     }
+}
+
+private struct ReportedSyncStatus: SyncEngine {
+    let status: SyncStatus
+
+    func statusUpdates() -> AsyncStream<SyncStatus> {
+        AsyncStream { continuation in
+            continuation.yield(status)
+            continuation.finish()
+        }
+    }
+
+    func start() async {}
+    func stop() async {}
+    func syncNow() async throws(KnotError) {}
+    func answer(_ question: SyncQuestion, _ answer: SyncAnswer) async {}
 }
 
 @Test(arguments: [

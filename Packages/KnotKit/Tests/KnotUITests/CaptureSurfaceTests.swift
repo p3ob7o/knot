@@ -2,13 +2,27 @@ import Foundation
 import KnotCore
 import KnotFakes
 import KnotTestSupport
-import KnotUI
 import Testing
+
+@testable import KnotUI
 
 /// The capture surface: the note it shows follows the window until the first keystroke, and the
 /// store decides where a capture lands (docs/product-spec.md §4.1, docs/plan/WP-21.md).
 @MainActor
 @Suite struct CaptureSurfaceTests {
+    #if !os(watchOS)
+        @Test(arguments: [CaptureSurface.app, .macWindow, .macPanel])
+        func macDoneAppearsOnlyForTypingOutsideThePanel(surface: CaptureSurface) {
+            let capture: CaptureID = StoreRig().ids.make()
+            let showsDone = surface != .macPanel
+            #expect(!NoteView.showsMacDone(surface: surface, typedCapture: nil, fieldText: ""))
+            #expect(NoteView.showsMacDone(surface: surface, typedCapture: capture, fieldText: "") == showsDone)
+            #expect(NoteView.showsMacDone(surface: surface, typedCapture: nil, fieldText: "Test draft") == showsDone)
+            #expect(
+                NoteView.showsMacDone(surface: surface, typedCapture: capture, fieldText: "Test draft") == showsDone)
+        }
+    #endif
+
     @Test func reopeningCaptureFollowsTheAppendWindowAgain() async throws {
         let rig = StoreRig()
         let earlier = try await rig.typed("Earlier thought", at: rig.clock.now().addingTimeInterval(-10))

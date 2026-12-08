@@ -90,6 +90,21 @@ public final class SettingsViewModel {
     public private(set) var offersSync = false
     public private(set) var syncState: SettingsSyncState = .off
 
+    /// Whether iCloud sync is effectively turned on. When the preference has not been
+    /// explicitly set, follows the live sync status or initial iCloud availability.
+    public var isSyncEnabled: Bool {
+        if let explicit = settings.syncEnabled { return explicit }
+        switch syncState {
+        case .upToDate, .syncing, .error, .storageFull:
+            return true
+        case .noAccount:
+            return false
+        case .off:
+            if case .available(let signedIn) = context.sync { return signedIn }
+            return false
+        }
+    }
+
     public let platform: SettingsPlatform
     private let environment: AppEnvironment
     private let context: UIContext
