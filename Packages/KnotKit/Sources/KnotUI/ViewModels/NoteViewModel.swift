@@ -426,15 +426,7 @@ public final class NoteViewModel {
     /// in order, and the latest text wins when several wait.
     public func fieldChanged(_ text: String) {
         guard fieldAcceptsTyping else { return }
-        if text == fieldText {
-            guard draft?.needsSave == true || (draft == nil && !text.isEmpty) else { return }
-            if draft == nil {
-                draft = TypedDraft(placement: placement, shownNote: record?.note.id)
-            }
-            enqueue { model in await model.saveField() }
-            return
-        }
-        dismissUndo()
+        if text != fieldText { dismissUndo() }
         if draft == nil, !text.isEmpty {
             draft = TypedDraft(placement: placement, shownNote: record?.note.id)
         }

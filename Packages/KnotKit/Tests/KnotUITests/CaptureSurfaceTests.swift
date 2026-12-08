@@ -462,9 +462,10 @@ func aCaptureEndedByAnotherSurfaceLeavesOnlyUnsavedTextInTheField(draft: String,
     // Seed two segments so an active Undo offer can coexist with a refused field update.
     let first = try await engine.begin(CaptureRequest(kind: .typed, surface: .app, text: "seed one"))
     _ = try await engine.end(first.captureID)
-    let second = try await engine.begin(CaptureRequest(kind: .typed, surface: .app, text: "seed two"))
-    _ = try await engine.end(second.captureID)
     let noteID = try #require(first.noteID)
+    let second = try await engine.begin(
+        CaptureRequest(kind: .typed, surface: .app, placement: .named(noteID), text: "seed two"))
+    _ = try await engine.end(second.captureID)
     let secondSegment = SegmentID(second.captureID)
 
     let model = NoteViewModel(
@@ -494,10 +495,19 @@ func aCaptureEndedByAnotherSurfaceLeavesOnlyUnsavedTextInTheField(draft: String,
     #expect(model.undoOffer == .deletedSegment(secondSegment))
     #expect(try await environment.notes.segment(SegmentID(id))?.text == "draft more")
 
-    // Case 2: another surface ends the capture leaving a nonempty remainder with draft == nil.
+    // Case 2: two equal callbacks delivered before the first update reports a transient failure
+    // still retry through the queued second saveField().
+    flaky.failNextUpdates(1)
+    model.fieldChanged("draft twice")
+    model.fieldChanged("draft twice")
+    await settled(model)
+    #expect(model.problem == nil)
+    #expect(try await environment.notes.segment(SegmentID(id))?.text == "draft twice")
+
+    // Case 3: another surface ends the capture leaving a nonempty remainder with draft == nil.
     // Equal-value callback retries the remainder directly without needing another character.
     flaky.failUpdates(true)
-    model.fieldChanged("draft more tail")
+    model.fieldChanged("draft twice tail")
     await settled(model)
     let other = try await engine.begin(CaptureRequest(kind: .typed, surface: .macWindow, text: "other"))
     _ = try await engine.end(other.captureID)

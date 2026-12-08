@@ -53,10 +53,10 @@ import Testing
         let firstCapture = try await rig.environment.engine.begin(
             CaptureRequest(kind: .typed, surface: .app, text: "about the roof"))
         _ = try await rig.environment.engine.end(firstCapture.captureID)
-        let secondCapture = try await rig.environment.engine.begin(
-            CaptureRequest(kind: .typed, surface: .app, text: "buy stamps"))
-        _ = try await rig.environment.engine.end(secondCapture.captureID)
         let note = try #require(firstCapture.noteID)
+        let secondCapture = try await rig.environment.engine.begin(
+            CaptureRequest(kind: .typed, surface: .app, placement: .named(note), text: "buy stamps"))
+        _ = try await rig.environment.engine.end(secondCapture.captureID)
         #expect(secondCapture.noteID == note)
         let first = SegmentID(firstCapture.captureID)
         let second = SegmentID(secondCapture.captureID)
