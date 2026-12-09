@@ -52,8 +52,8 @@
             var outstanding: [Transfer] = []
             var network: [Side: [LinkEvent]] = [.watch: [], .phone: []]
             var launches: [Side: FakeLinkTransport] = [:]
-            var activated: Set<ObjectIdentifier> = []
-            var activationWaiters: [ObjectIdentifier: [CheckedContinuation<LinkSessionState, Never>]] = [:]
+            var activated: Set<UUID> = []
+            var activationWaiters: [UUID: [CheckedContinuation<LinkSessionState, Never>]] = [:]
             var activatesByItself = true
             var holdsEvents = false
             var receiver: (@Sendable (ReceivedFile) -> LinkMessage?)?
@@ -77,12 +77,19 @@
         /// A new launch of one side's app. The earlier launch of that side ends.
         public func launch(_ side: Side) -> FakeLinkTransport {
             let transport = FakeLinkTransport(system: self, side: side)
-            let earlier = state.withLock { state in
+            let (earlier, staleWaiters) = state.withLock {
+                state -> (FakeLinkTransport?, [CheckedContinuation<LinkSessionState, Never>]) in
                 let earlier = state.launches[side]
                 state.launches[side] = transport
                 if side == .phone { state.receiver = nil }
-                return earlier
+                var waiters: [CheckedContinuation<LinkSessionState, Never>] = []
+                if let earlier {
+                    state.activated.remove(earlier.id)
+                    waiters = state.activationWaiters.removeValue(forKey: earlier.id) ?? []
+                }
+                return (earlier, waiters)
             }
+            for waiter in staleWaiters { waiter.resume(returning: .inactive) }
             earlier?.end()
             return transport
         }
@@ -180,21 +187,27 @@
         // MARK: What the transports call
 
         func activate(_ launch: FakeLinkTransport) {
-            let id = ObjectIdentifier(launch)
-            let (waiters, session, current) = state.withLock { state in
-                state.activated.insert(id)
+            let id = launch.id
+            let activation = state.withLock {
+                state -> ([CheckedContinuation<LinkSessionState, Never>], LinkSessionState)? in
+                guard state.launches[launch.side] === launch else { return nil }
+                guard state.activated.insert(id).inserted else { return nil }
                 let waiters = state.activationWaiters.removeValue(forKey: id) ?? []
-                return (waiters, state.sessions[launch.side] ?? .inactive, state.launches[launch.side] === launch)
+                return (waiters, state.sessions[launch.side] ?? .inactive)
             }
+            guard let (waiters, session) = activation else { return }
             for waiter in waiters { waiter.resume(returning: session) }
             // What finished while the app was not running arrives straight after activation.
-            if current, !holdsEvents { releaseHeld(launch.side) }
+            if !holdsEvents { releaseHeld(launch.side) }
         }
 
         func waitForActivation(_ launch: FakeLinkTransport) async -> LinkSessionState {
-            let id = ObjectIdentifier(launch)
+            let id = launch.id
             return await withCheckedContinuation { continuation in
                 let (ready, byItself, session) = state.withLock { state in
+                    guard state.launches[launch.side] === launch else {
+                        return (true, false, LinkSessionState.inactive)
+                    }
                     let ready = state.activated.contains(id)
                     if !ready { state.activationWaiters[id, default: []].append(continuation) }
                     return (ready, state.activatesByItself, state.sessions[launch.side] ?? .inactive)
@@ -210,7 +223,7 @@
         func session(of side: Side) -> LinkSessionState { state.withLock { $0.sessions[side] ?? .inactive } }
 
         func isActivated(_ launch: FakeLinkTransport) -> Bool {
-            state.withLock { $0.activated.contains(ObjectIdentifier(launch)) }
+            state.withLock { $0.activated.contains(launch.id) }
         }
 
         func queue(_ url: URL, manifest: CaptureManifest, attempt: LinkAttempt, from side: Side) {
@@ -308,7 +321,7 @@
             state.withLock { $0.network[side, default: []].append(event) }
             let release = state.withLock { state in
                 guard !state.holdsEvents, let launch = state.launches[side] else { return false }
-                return state.activated.contains(ObjectIdentifier(launch))
+                return state.activated.contains(launch.id)
             }
             if release { releaseHeld(side) }
         }
@@ -317,7 +330,7 @@
         /// for the next one.
         private func deliver(_ events: [LinkEvent], to side: Side) {
             let launch = state.withLock { state -> FakeLinkTransport? in
-                guard let launch = state.launches[side], state.activated.contains(ObjectIdentifier(launch)) else {
+                guard let launch = state.launches[side], state.activated.contains(launch.id) else {
                     state.network[side, default: []].insert(contentsOf: events, at: 0)
                     return nil
                 }
@@ -330,12 +343,14 @@
 
     /// One launch's view of a `FakeLinkSystem`.
     public final class FakeLinkTransport: LinkTransport {
+        let id = UUID()
         public let system: FakeLinkSystem
         public let side: FakeLinkSystem.Side
         public let events: AsyncStream<LinkEvent>
         private let continuation: AsyncStream<LinkEvent>.Continuation
         private let ended = Mutex(false)
         private let yielded = Mutex(0)
+        private let activationRequests = Mutex(0)
 
         init(system: FakeLinkSystem, side: FakeLinkSystem.Side) {
             self.system = system
@@ -359,6 +374,13 @@
 
         /// True once a later launch of the same side replaced this one.
         public var hasEnded: Bool { ended.withLock { $0 } }
+
+        var beginActivationCalls: Int { activationRequests.withLock { $0 } }
+
+        public func beginActivation() {
+            activationRequests.withLock { $0 += 1 }
+            if !hasEnded, system.activatesByItself { system.activate(self) }
+        }
 
         public func activate() async -> LinkSessionState {
             await system.waitForActivation(self)
