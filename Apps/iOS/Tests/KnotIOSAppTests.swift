@@ -66,6 +66,7 @@ private final class LaunchSteps {
     var steps: [Step] = []
     var applicationState: UIApplication.State = .background
     var windowSceneAlreadyConnected = false
+    var waitCancelled = false
     let center = NotificationCenter()
     private var waitEntered = false
     private var waitContinuation: CheckedContinuation<Void, Never>?
@@ -88,6 +89,12 @@ private final class LaunchSteps {
         }
     }
 
+    func waitUntilDeferredCheckCancels() async -> Bool {
+        await waitOnMainActor("deferred background check to cancel") {
+            self.waitCancelled
+        }
+    }
+
     func finishWait() {
         let continuation = waitContinuation
         waitContinuation = nil
@@ -99,6 +106,7 @@ private final class LaunchSteps {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if Task.isCancelled {
+                    waitCancelled = true
                     continuation.resume()
                 } else {
                     waitContinuation = continuation
@@ -106,6 +114,7 @@ private final class LaunchSteps {
             }
         } onCancel: {
             Task { @MainActor in
+                self.waitCancelled = true
                 self.finishWait()
             }
         }
@@ -123,7 +132,10 @@ private final class LaunchSteps {
     await recorder.waitUntilDeferredCheckStarts()
 
     delegate.windowSceneDidConnect()
+    let cancelled = await recorder.waitUntilDeferredCheckCancels()
+    recorder.finishWait()
     await delegate.waitForPendingBackgroundLaunch()
+    #expect(cancelled)
     #expect(recorder.steps == [.activateWatchLink, .windowSceneConnected])
 }
 
@@ -142,7 +154,10 @@ private final class LaunchSteps {
 
     recorder.center.post(
         name: UIScene.willConnectNotification, object: nil, userInfo: ["isWindow": true])
+    let cancelled = await recorder.waitUntilDeferredCheckCancels()
+    recorder.finishWait()
     await delegate.waitForPendingBackgroundLaunch()
+    #expect(cancelled)
     #expect(recorder.steps == [.activateWatchLink, .windowSceneConnected])
 }
 
