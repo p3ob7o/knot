@@ -51,6 +51,7 @@ final class Shell {
     private var deletedNoteRefreshBaseline: Int?
     private(set) var noteDeletionFeedback = 0
     private let sync: StreamSyncObservation
+    private let isProcessShell: Bool
     private var preparedLaunch = false
 
     enum Screen: Hashable {
@@ -74,9 +75,11 @@ final class Shell {
     ) {
         if let app {
             self.app = app
+            isProcessShell = false
             sync = StreamSyncObservation(app.environment.sync)
         } else {
             self.app = Self.process.app
+            isProcessShell = true
             sync = Self.process.sync
         }
         let app = self.app
@@ -123,6 +126,7 @@ final class Shell {
     /// its own, so a screen pushed over the surface does not cancel it.
     func startLaunchSequence() {
         guard launch == nil else { return }
+        if isProcessShell { ProcessLaunchTrace.shared.record(.launchSequenceStarted) }
         let app = app
         launch = Task {
             #if DEBUG
@@ -144,6 +148,7 @@ final class Shell {
     }
 
     func captureAppeared() {
+        if isProcessShell { ProcessLaunchTrace.shared.record(.captureAppeared) }
         presentsCaptureAtLaunch = false
         startLaunchSequence()
     }
