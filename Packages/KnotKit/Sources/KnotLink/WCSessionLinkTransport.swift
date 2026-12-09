@@ -1,12 +1,25 @@
 /// The ordered acknowledgements waiting for a session's activation callback.
 struct PendingLinkMessages {
+    enum Action: Equatable {
+        case deliverNow
+        case queued
+        case droppedForWatchSwitch
+    }
+
     private var messages: [LinkMessage] = []
 
-    /// True if the message must wait for activation, including one already queued.
-    mutating func enqueueIfInactive(_ message: LinkMessage, session: LinkSessionState) -> Bool {
-        guard !session.isActivated else { return false }
+    /// Routes an outbound message: delivers immediately when active, queues before initial
+    /// activation, or drops during a Watch switch so an old Watch's ack is never sent to the
+    /// newly paired Watch (the old Watch retries on reconnect).
+    mutating func route(_ message: LinkMessage, session: LinkSessionState, switchingWatch: Bool) -> Action {
+        if switchingWatch { return .droppedForWatchSwitch }
+        guard !session.isActivated else { return .deliverNow }
         if !messages.contains(message) { messages.append(message) }
-        return true
+        return .queued
+    }
+
+    mutating func clear() {
+        messages.removeAll()
     }
 
     mutating func drainIfActive(_ session: LinkSessionState) -> [LinkMessage] {
@@ -138,15 +151,20 @@ struct PendingLinkMessages {
         }
 
         func send(_ message: LinkMessage) {
-            let queued = storage.withLock { state in
-                state.pendingMessages.enqueueIfInactive(message, session: state.session)
+            let action = storage.withLock { state in
+                state.pendingMessages.route(message, session: state.session, switchingWatch: state.switchingWatch)
             }
-            if queued {
+            switch action {
+            case .deliverNow:
+                deliver(message, using: WCSession.default)
+            case .queued:
                 switch message {
                 case .acknowledgement(let capture): log.capture(capture, "watch_ack_queued")
                 }
-            } else {
-                deliver(message, using: WCSession.default)
+            case .droppedForWatchSwitch:
+                switch message {
+                case .acknowledgement(let capture): log.capture(capture, "watch_ack_dropped_watch_switch")
+                }
             }
         }
 
@@ -204,12 +222,14 @@ struct PendingLinkMessages {
             func sessionDidBecomeInactive(_ session: WCSession) {
                 storage.withLock { state in
                     state.switchingWatch = true
+                    state.pendingMessages.clear()
                     markInactive(&state)
                 }
             }
 
             func sessionDidDeactivate(_ session: WCSession) {
                 let start = storage.withLock { state in
+                    state.pendingMessages.clear()
                     markInactive(&state)
                     state.switchingWatch = false
                     return state.requestActivation()
@@ -235,7 +255,6 @@ struct PendingLinkMessages {
                     logReceipt(capture, "watch_file_missing_receiver", level: .error)
                     return
                 }
-                logReceipt(capture, "watch_file_received", level: .info)
                 if let message = receive(ReceivedFile(url: file.fileURL, manifest: bytes, metadataCaptureID: capture)) {
                     send(message)
                 }

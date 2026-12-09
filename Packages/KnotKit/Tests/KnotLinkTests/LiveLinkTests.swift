@@ -62,26 +62,97 @@ import Testing
         #expect(decoded.continuesNote(at: .distantFuture))
     }
 
-    @Test func earlyAcknowledgementsWaitForSuccessfulActivation() {
+    @Test func earlyAcknowledgementsWaitForActivationAndDoNotCrossAWatchSwitch() {
         let harness = LinkHarness()
         let first = LinkMessage.acknowledgement(harness.ids.make())
         let second = LinkMessage.acknowledgement(harness.ids.make())
+        let watchB = LinkMessage.acknowledgement(harness.ids.make())
         var pending = PendingLinkMessages()
 
-        let queued = [
-            pending.enqueueIfInactive(first, session: .inactive),
-            pending.enqueueIfInactive(second, session: .inactive),
-            pending.enqueueIfInactive(first, session: .inactive),
+        let actions = [
+            pending.route(first, session: .inactive, switchingWatch: false),
+            pending.route(second, session: .inactive, switchingWatch: false),
+            pending.route(first, session: .inactive, switchingWatch: false),
         ]
-        #expect(queued == [true, true, true])
+        #expect(actions == [.queued, .queued, .queued])
         #expect(pending.drainIfActive(.inactive).isEmpty)
         #expect(pending.drainIfActive(.ready) == [first, second])
         #expect(pending.drainIfActive(.ready).isEmpty)
-        let queuedWhileActive = pending.enqueueIfInactive(first, session: .ready)
-        #expect(!queuedWhileActive)
-        let queuedWhileSwitching = pending.enqueueIfInactive(first, session: .inactive)
-        #expect(queuedWhileSwitching)
-        #expect(pending.drainIfActive(.ready) == [first])
+        #expect(pending.route(first, session: .ready, switchingWatch: false) == .deliverNow)
+
+        // Switching away from Watch A clears pending acks and refuses to queue A's late acks for Watch B.
+        #expect(pending.route(first, session: .inactive, switchingWatch: false) == .queued)
+        pending.clear()
+        #expect(pending.route(second, session: .inactive, switchingWatch: true) == .droppedForWatchSwitch)
+        #expect(pending.drainIfActive(.ready).isEmpty)
+
+        // Once Watch B begins activating (switchingWatch == false), its own early acks queue and drain normally.
+        #expect(pending.route(watchB, session: .inactive, switchingWatch: false) == .queued)
+        #expect(pending.drainIfActive(.ready) == [watchB])
+    }
+
+    @Test func oversizedPayloadsAreRejectedForCurrentAndNewerManifests() throws {
+        let harness = LinkHarness()
+        let layer = PosixFileLayer()
+        let log = KeptLog()
+        let receiver = WatchInboxReceiver(locations: harness.locations, layer: layer, log: KnotLog(.link, sink: log))
+
+        let sparse = harness.root.appending(path: "sparse-oversized.m4a", directoryHint: .notDirectory)
+        FileManager.default.createFile(atPath: sparse.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: sparse)
+        try handle.truncate(atOffset: UInt64(WatchInboxReceiver.defaultMaxPayloadBytes + 1))
+        try handle.close()
+
+        let (fixture, _) = try harness.convertedRecording(bytes: Data([1, 2, 3]))
+        var manifest = fixture
+        manifest.payloadSHA256 = sha256(Data([1, 2, 3]))
+        manifest.payloadByteCount = 3
+        let capture = manifest.captureID
+        #expect(receiver.receive(ReceivedFile(url: sparse, manifest: try manifest.encoded())) == .rejected)
+        #expect(!layer.exists(harness.locations.inboxPayload(capture, kind: .voice)))
+        #expect(!layer.exists(harness.locations.inboxManifest(capture)))
+
+        // Declared oversized byte count is rejected even with a small file.
+        var declaredOversized = manifest
+        declaredOversized.captureID = harness.ids.make()
+        declaredOversized.payloadByteCount = WatchInboxReceiver.defaultMaxPayloadBytes + 1
+        let small = harness.root.appending(path: "small.m4a", directoryHint: .notDirectory)
+        try Data([1, 2, 3]).write(to: small)
+        #expect(receiver.receive(ReceivedFile(url: small, manifest: try declaredOversized.encoded())) == .rejected)
+
+        // Newer-format manifests also enforce the payload size bound.
+        let newerCapture: CaptureID = harness.ids.make()
+        let newerManifest = Data(
+            #"{"format":999,"capture_id":"\#(newerCapture.description)","kind":"voice"}"#.utf8)
+        #expect(receiver.receive(ReceivedFile(url: sparse, manifest: newerManifest)) == .rejected)
+        #expect(!layer.exists(harness.locations.inboxPayload(newerCapture, kind: .voice)))
+        #expect(!layer.exists(harness.locations.inboxManifest(newerCapture)))
+
+        #expect(
+            log.lines("watch_inbox_payload_too_large").map(\.fields) == [
+                [.capture(capture)], [.capture(declaredOversized.captureID)], [.capture(newerCapture)],
+            ])
+    }
+
+    @Test func relaunchedFakeTransportsRetirePriorActivationBookkeeping() async {
+        let harness = LinkHarness()
+        harness.system.activatesByItself = false
+        let first = harness.system.launch(.phone)
+        harness.system.completeActivation(.phone)
+        #expect(first.state == .ready)
+
+        harness.system.holdsEvents = true
+        let second = harness.system.launch(.phone)
+        #expect(first.hasEnded)
+        #expect(first.state == .inactive)
+        #expect(second.state == .inactive)
+        harness.system.setState(.ready, of: .phone)
+        harness.system.holdsEvents = false
+
+        second.beginActivation()
+        harness.system.completeActivation(.phone)
+        #expect(second.state == .ready)
+        #expect(second.eventsYielded == 1)
     }
 
     @Test(arguments: [true, false])

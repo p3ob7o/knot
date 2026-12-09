@@ -1,10 +1,15 @@
 import CryptoKit
+import Darwin
 import Foundation
 import KnotCore
 import Synchronization
 
 /// Copies a delivered file into the durable inbox before the session removes its temporary file.
 final class WatchInboxReceiver: Sendable {
+    /// Upper bound for an incoming Watch audio payload: more than twice a 30-minute 64 kbps AAC
+    /// recording (~15 MB), preventing an arbitrarily large corrupted file from exhausting memory.
+    static let defaultMaxPayloadBytes: Int64 = 32 * 1024 * 1024
+
     enum Receipt: Equatable, Sendable {
         case verified(CaptureID)
         case kept(CaptureID)
@@ -16,11 +21,16 @@ final class WatchInboxReceiver: Sendable {
     private let files: DurableFile
     private let receiptLock = Mutex(())
     private let log: KnotLog
+    private let maxPayloadBytes: Int64
 
-    init(locations: StoreLocations, layer: any FileLayer, log: KnotLog = KnotLog(.link)) {
+    init(
+        locations: StoreLocations, layer: any FileLayer, log: KnotLog = KnotLog(.link),
+        maxPayloadBytes: Int64 = WatchInboxReceiver.defaultMaxPayloadBytes
+    ) {
         self.locations = locations
         self.layer = layer
         self.log = log
+        self.maxPayloadBytes = maxPayloadBytes
         files = DurableFile(layer: layer, root: locations.sharedRoot)
     }
 
@@ -35,8 +45,11 @@ final class WatchInboxReceiver: Sendable {
         } catch {
             if error.code == KnotError.inboxItemNewerVersion.code, let capture = error.context.captureID {
                 do {
-                    return preserve(
-                        try layer.read(file.url), manifest: file.manifest, capture: capture, verified: false)
+                    guard let data = try readBounded(file.url, capture: capture) else {
+                        log.capture(capture, "watch_inbox_payload_too_large", level: .error)
+                        return .rejected
+                    }
+                    return preserve(data, manifest: file.manifest, capture: capture, verified: false)
                 } catch {
                     log.failure(error.about(capture: capture), "watch_inbox_read_failed")
                     return .rejected
@@ -56,10 +69,17 @@ final class WatchInboxReceiver: Sendable {
             log.capture(capture, "watch_inbox_invalid_manifest", level: .error)
             return .rejected
         }
+        if let declared = manifest.payloadByteCount, declared < 0 || declared > maxPayloadBytes {
+            log.capture(capture, "watch_inbox_payload_too_large", level: .error)
+            return .rejected
+        }
         let counter = locations.sharedRoot.appending(path: "WatchMismatchCounts", directoryHint: .isDirectory)
             .appending(path: capture.description, directoryHint: .notDirectory)
         do throws(KnotError) {
-            let data = try layer.read(file.url)
+            guard let data = try readBounded(file.url, capture: capture) else {
+                log.capture(capture, "watch_inbox_payload_too_large", level: .error)
+                return .rejected
+            }
             let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             if digest == expected {
                 if let byteCount = manifest.payloadByteCount, byteCount != Int64(data.count) {
@@ -97,6 +117,33 @@ final class WatchInboxReceiver: Sendable {
         } catch {
             log.failure(error.about(capture: capture), "watch_inbox_read_failed")
             return .rejected
+        }
+    }
+
+    /// Reads at most `maxPayloadBytes` from `url`. Returns `nil` when the file is larger,
+    /// checking file size before allocating on POSIX layers so corrupted oversized files cannot
+    /// exhaust background memory.
+    private func readBounded(_ url: URL, capture: CaptureID) throws(KnotError) -> Data? {
+        guard layer is PosixFileLayer else {
+            let data = try layer.read(url)
+            return Int64(data.count) <= maxPayloadBytes ? data : nil
+        }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var info = stat()
+            if fstat(handle.fileDescriptor, &info) == 0, info.st_size > maxPayloadBytes {
+                return nil
+            }
+            var data = Data()
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                if Int64(data.count) + Int64(chunk.count) > maxPayloadBytes { return nil }
+                data.append(chunk)
+            }
+            return data
+        } catch {
+            let number = ((error as NSError).domain == NSPOSIXErrorDomain) ? Int32((error as NSError).code) : EIO
+            throw KnotError.writeFailed.with(ErrorContext(captureID: capture, posixError: number))
         }
     }
 
