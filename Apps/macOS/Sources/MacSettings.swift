@@ -135,7 +135,7 @@ struct MacSettings: View {
                 }
             }
         case .sync:
-            Toggle(row.title, isOn: binding(model.settings.syncEnabled ?? false, model.setSyncEnabled))
+            Toggle(row.title, isOn: binding(model.isSyncEnabled, model.setSyncEnabled))
             SettingsSyncStatusView(model.syncState)
         case .hotkey:
             Button {
