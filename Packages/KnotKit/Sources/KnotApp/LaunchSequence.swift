@@ -297,13 +297,11 @@ public actor LaunchSequence {
         guard let locations = composition.locations, let ingest = composition.ingest else {
             throw KnotError.storeNotOpen
         }
-        // Protect recovery's inbox scan when items already sit in `Inbox/` (for example a Watch
-        // file delivered before `openStore` finished), unless a Watch delivery already handed a
-        // hold to `recoveryLatch`. If a Watch file arrives later during recovery before `receive`
-        // acquires its hold, `InboxIngest`'s write-time guard brackets each asset and store write
-        // lexically with a ref-counted hold.
+        // Keep one continuous Watch background hold across recovery whenever the Watch link is
+        // wired or `Inbox/` already holds items, so a Watch delivery arriving mid-recovery with a
+        // delayed handler cannot lose background time between `assets.move` and `notes.ingest`.
         let held: (any BackgroundTimeRelease)? =
-            inboxHasItems() && !composition.recoveryLatch.hasWatchHolds
+            (composition.phoneWatchLink != nil || inboxHasItems())
             ? await composition.watchHolds.acquire()
             : nil
         await composition.seams.afterRecoveryHoldCheck?()
@@ -381,7 +379,7 @@ public actor LaunchSequence {
                     let ingest = composition.ingest
                 {
                     let held: (any BackgroundTimeRelease)? =
-                        Self.inboxHasItems(composition)
+                        (composition.phoneWatchLink != nil || Self.inboxHasItems(composition))
                         ? await composition.watchHolds.acquire()
                         : nil
                     _ = await ingest.ingestAll()

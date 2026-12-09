@@ -169,7 +169,8 @@ import Testing
         seams.backgroundTime = time
         let composition = folder.compose(seams: seams)
         _ = try #require(await launch(composition))
-        #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0", "release inbox=0"])
+        time.clear()
 
         let delivery = WatchDelivery(folder)
         transport.deliver(try delivery.file(intact: true))
@@ -228,6 +229,8 @@ import Testing
         // Deliver after LaunchRecovery's inbox scan has already finished, before recoveryLatch.end():
         // removing the post-recovery catch-up ingest would leave this file stranded in `Inbox/`.
         seams.afterRecoveryBeforeCatchUp = {
+            #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0", "release inbox=0"])
+            time.clear()
             transport.deliver(file)
             delivered.withLock { $0 = true }
             await SuiteWait.until("the mid-recovery delivery hands off its hold") { handled.withLock { $0 } }
@@ -270,21 +273,23 @@ import Testing
         }
         seams.watchDeliveryHandled = { handlerDone.withLock { $0 = true } }
         seams.afterRecoveryHoldCheck = {
-            #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+            #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0"])
             transport.deliver(file)
             await SuiteWait.until("the Watch handler parks before acquiring its hold") {
                 handlerParked.withLock { $0 }
             }
-            #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+            #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0"])
         }
         seams.beforeAssetMove = { asset in
             if asset == AssetID(delivery.id) {
-                holdAtAssetMove.withLock { $0 = time.isCurrentlyHeld(LiveComposition.watchIngestHold) }
+                let events = time.events(LiveComposition.watchIngestHold)
+                holdAtAssetMove.withLock { $0 = (events == ["hold inbox=0"]) }
             }
         }
         seams.beforeStoreIngest = { capture in
             if capture == delivery.id {
-                holdAtStoreIngest.withLock { $0 = time.isCurrentlyHeld(LiveComposition.watchIngestHold) }
+                let events = time.events(LiveComposition.watchIngestHold)
+                holdAtStoreIngest.withLock { $0 = (events == ["hold inbox=0"]) }
             }
         }
 
@@ -292,8 +297,10 @@ import Testing
         let report = try #require(await launch(composition))
         #expect(report.outcome(of: .recovery) == .done)
         #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
+        // One continuous hold spans both the asset move and the store commit with no release between them.
         #expect(holdAtAssetMove.withLock { $0 } == true)
         #expect(holdAtStoreIngest.withLock { $0 } == true)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0", "release inbox=0"])
         #expect(!time.isCurrentlyHeld(LiveComposition.watchIngestHold))
         #expect(!(await composition.watchHolds.isHeld))
 
@@ -346,7 +353,8 @@ import Testing
 
         let composition = folder.compose(seams: seams)
         _ = try #require(await launch(composition))
-        #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0", "release inbox=0"])
+        time.clear()
 
         transport.deliver(file)
         #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
@@ -407,7 +415,8 @@ import Testing
 
         let composition = folder.compose(seams: seams)
         _ = try #require(await launch(composition))
-        #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0", "release inbox=0"])
+        time.clear()
 
         try existing.placeInInbox()
         lifecycle.send(.cameForward)
@@ -474,6 +483,8 @@ import Testing
         seams.watchDeliveryHandled = { handled.withLock { $0 = true } }
         let composition = folder.compose(seams: seams)
         _ = try #require(await launch(composition))
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0", "release inbox=0"])
+        time.clear()
 
         let delivery = WatchDelivery(folder)
         for _ in 1...3 {
@@ -502,9 +513,15 @@ import Testing
             let composition = folder.compose(seams: seams)
             let report = try #require(await launch(composition))
             #expect(report.outcome(of: .openStore) == .failed(KnotError.storeBusy.code))
+            #expect(composition.recoveryLatch.current == .failed)
 
             let draft = try await typeLine("Synthetic closed-store line", in: composition)
             _ = try await composition.environment.engine.end(draft.captureID)
+            // Synchronize on InboxIngest after engine.end's detached scan (or run it directly) so
+            // the zero-hold assertion cannot outrun the scan.
+            let outcomes = try #require(await composition.ingest?.ingestAllInLaunchOrder())
+            #expect(outcomes[draft.captureID] == .kept(KnotError.storeNotOpen.code))
+            #expect(!composition.recoveryLatch.hasWatchHolds)
             #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
             #expect(!(await composition.watchHolds.isHeld))
         }
@@ -595,6 +612,10 @@ private final class WatchIngestTime: BackgroundTimeHold {
 
     func events(_ name: String) -> [String] {
         log.withLock { $0.filter { $0.name == name }.map(\.event) }
+    }
+
+    func clear() {
+        log.withLock { $0.removeAll() }
     }
 
     func isCurrentlyHeld(_ name: String) -> Bool {

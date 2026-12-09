@@ -155,11 +155,14 @@ struct GatedNoteStore: NoteStore {
 
     private func notes() throws(KnotError) -> any NoteStore { try gate.ports().notes }
 
-    private func holdingWrite<T>(_ body: () async throws(KnotError) -> T) async throws(KnotError) -> T {
-        guard let holdWrite, case .open = gate.phase else { return try await body() }
+    private func holdingWrite<T>(
+        _ body: (any NoteStore) async throws(KnotError) -> T
+    ) async throws(KnotError) -> T {
+        let store = try notes()
+        guard let holdWrite else { return try await body(store) }
         let held = await holdWrite()
         do throws(KnotError) {
-            let value = try await body()
+            let value = try await body(store)
             await held.release()
             return value
         } catch {
@@ -225,15 +228,15 @@ struct GatedNoteStore: NoteStore {
     }
 
     func ingest(_ capture: NewCapture) async throws(KnotError) -> IngestResult {
-        try await holdingWrite { () async throws(KnotError) -> IngestResult in
+        try await holdingWrite { store throws(KnotError) in
             await beforeIngest?(capture.id)
-            return try await notes().ingest(capture)
+            return try await store.ingest(capture)
         }
     }
 
     func recordKeptItem(_ item: KeptInboxItem) async throws(KnotError) -> IngestResult {
-        try await holdingWrite { () async throws(KnotError) -> IngestResult in
-            try await notes().recordKeptItem(item)
+        try await holdingWrite { store throws(KnotError) in
+            try await store.recordKeptItem(item)
         }
     }
 
@@ -309,16 +312,16 @@ struct GatedNoteStore: NoteStore {
     }
 
     func setPeaks(_ peaks: Data, of segment: SegmentID) async throws(KnotError) {
-        try await holdingWrite { () async throws(KnotError) -> Void in
-            try await notes().setPeaks(peaks, of: segment)
+        try await holdingWrite { store throws(KnotError) in
+            try await store.setPeaks(peaks, of: segment)
         }
     }
 
     func peaks(of segment: SegmentID) async throws(KnotError) -> Data? { try await notes().peaks(of: segment) }
 
     func setRecordingEnding(_ reason: RecordingEndReason, of segment: SegmentID) async throws(KnotError) {
-        try await holdingWrite { () async throws(KnotError) -> Void in
-            try await notes().setRecordingEnding(reason, of: segment)
+        try await holdingWrite { store throws(KnotError) in
+            try await store.setRecordingEnding(reason, of: segment)
         }
     }
 
@@ -368,11 +371,14 @@ struct GatedAssetStore: AssetStore {
 
     private func assets() throws(KnotError) -> any AssetStore { try gate.ports().assets }
 
-    private func holdingWrite<T>(_ body: () async throws(KnotError) -> T) async throws(KnotError) -> T {
-        guard let holdWrite, case .open = gate.phase else { return try await body() }
+    private func holdingWrite<T>(
+        _ body: (any AssetStore) async throws(KnotError) -> T
+    ) async throws(KnotError) -> T {
+        let store = try assets()
+        guard let holdWrite else { return try await body(store) }
         let held = await holdWrite()
         do throws(KnotError) {
-            let value = try await body()
+            let value = try await body(store)
             await held.release()
             return value
         } catch {
@@ -382,15 +388,15 @@ struct GatedAssetStore: AssetStore {
     }
 
     func place(_ data: Data, as asset: AssetID, kind: AssetKind) async throws(KnotError) -> StoredFile {
-        try await holdingWrite { () async throws(KnotError) -> StoredFile in
-            try await assets().place(data, as: asset, kind: kind)
+        try await holdingWrite { store throws(KnotError) in
+            try await store.place(data, as: asset, kind: kind)
         }
     }
 
     func move(_ source: URL, as asset: AssetID, kind: AssetKind) async throws(KnotError) -> StoredFile {
-        try await holdingWrite { () async throws(KnotError) -> StoredFile in
+        try await holdingWrite { store throws(KnotError) in
             await beforeMove?(asset)
-            return try await assets().move(source, as: asset, kind: kind)
+            return try await store.move(source, as: asset, kind: kind)
         }
     }
 
@@ -403,8 +409,8 @@ struct GatedAssetStore: AssetStore {
     }
 
     func remove(_ asset: AssetID, kind: AssetKind) async throws(KnotError) {
-        try await holdingWrite { () async throws(KnotError) -> Void in
-            try await assets().remove(asset, kind: kind)
+        try await holdingWrite { store throws(KnotError) in
+            try await store.remove(asset, kind: kind)
         }
     }
 }
