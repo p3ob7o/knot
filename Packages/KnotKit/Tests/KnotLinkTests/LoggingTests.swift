@@ -1,12 +1,49 @@
 import Foundation
 import KnotCore
 import KnotFakes
-import KnotLink
 import KnotTestSupport
 import Testing
 
+@testable import KnotLink
+
 /// Every log line about a capture carries its capture ID (AGENTS.md, hard rules).
 @Suite struct LoggingTests {
+    @Test func inboxRejectionsLogOnlyTheCaptureIDWhenAvailable() throws {
+        let harness = LinkHarness()
+        let log = KeptLog()
+        let receiver = WatchInboxReceiver(
+            locations: harness.locations, layer: PosixFileLayer(), log: KnotLog(.link, sink: log))
+        let data = Data("Synthetic payload marker".utf8)
+        var (manifest, url) = try harness.convertedRecording(bytes: data)
+        let capture = manifest.captureID
+        let malformed = Data("Synthetic manifest marker".utf8)
+        #expect(receiver.receive(ReceivedFile(url: url, manifest: malformed)) == .rejected)
+        #expect(
+            receiver.receive(ReceivedFile(url: url, manifest: malformed, metadataCaptureID: capture))
+                == .rejected)
+        #expect(log.lines("watch_inbox_manifest_decode_failed").map(\.fields) == [[], [.capture(capture)]])
+
+        #expect(receiver.receive(ReceivedFile(url: url, manifest: try manifest.encoded())) == .rejected)
+        #expect(log.lines("watch_inbox_invalid_manifest").map(\.fields) == [[.capture(capture)]])
+
+        manifest.payloadSHA256 = sha256(data)
+        manifest.payloadByteCount = Int64(data.count) + 1
+        #expect(receiver.receive(ReceivedFile(url: url, manifest: try manifest.encoded())) == .rejected)
+        #expect(log.lines("watch_inbox_byte_count_mismatch").map(\.fields) == [[.capture(capture)]])
+        #expect(log.all.count == 4)
+        #expect(log.all.allSatisfy { !$0.line.contains("Synthetic") && !$0.line.contains(url.path) })
+
+        // Missing-receiver diagnostics resolve the capture ID from valid and newer manifests when
+        // the envelope metadata omits it.
+        let validBytes = try manifest.encoded()
+        #expect(PendingLinkMessages.captureID(fromManifest: validBytes, fallback: nil) == capture)
+        let newerCapture: CaptureID = harness.ids.make()
+        let newerBytes = Data(#"{"format":999,"capture_id":"\#(newerCapture.description)","kind":"voice"}"#.utf8)
+        #expect(PendingLinkMessages.captureID(fromManifest: newerBytes, fallback: nil) == newerCapture)
+        #expect(PendingLinkMessages.captureID(fromManifest: malformed, fallback: capture) == capture)
+        #expect(PendingLinkMessages.captureID(fromManifest: malformed, fallback: nil) == nil)
+    }
+
     @Test func aFailedAdmissionIsLoggedWithItsCaptureID() async throws {
         let harness = LinkHarness()
         let log = KeptLog()
