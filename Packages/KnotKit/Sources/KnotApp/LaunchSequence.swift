@@ -163,7 +163,13 @@ public actor LaunchSequence {
         // recovery ran ingested nothing, so that recovery's own ingest took the earlier launches'
         // items in its order; it is answered now, once, for an item that came after recovery's own
         // ingest had looked (`RecoveryLatch.end()`).
-        if composition.recoveryLatch.end() { _ = await composition.ingest?.ingestAll() }
+        // A Watch file that woke the app in the background is one such event, so the catch-up
+        // holds background time as the event's own ingest would have.
+        if composition.recoveryLatch.end(), let ingest = composition.ingest {
+            let held = await composition.backgroundTime.hold(LiveComposition.watchIngestHold)
+            _ = await ingest.ingestAll()
+            await held.release()
+        }
         await watchForecast()
         _ = await step(.resumeJobs, into: &report) { () throws(KnotError) -> Void in
             try await self.resumeJobs()

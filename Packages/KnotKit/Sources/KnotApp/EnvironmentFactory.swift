@@ -91,6 +91,14 @@ public struct AppComposition: Sendable {
         self.initialContext = context
     }
 
+    /// Starts the Watch link's session activation at once, without waiting for it. The iOS app
+    /// delegate calls it from `application(_:didFinishLaunchingWithOptions:)`, so that a file the
+    /// Watch sent while the app was not running has a delegate to reach before SwiftUI or the
+    /// launch sequence runs. It does nothing on `.preview` and where there is no Watch link.
+    public func activateWatchLink() {
+        live?.phoneWatchLink?.beginActivation()
+    }
+
     /// Runs the launch sequence once the capture surface is on screen, and returns its report:
     /// `nil` on `.preview`, which has no launch. A second call waits for the first.
     public func runLaunchSequence() async -> LaunchReport? {

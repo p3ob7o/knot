@@ -139,6 +139,8 @@ public final class LiveComposition: Sendable {
     let processingBackgroundRunner: (any BackgroundRunner)?
     let foregroundSaves: ForegroundRecordingSaves?
     private let sequence = LaunchSequenceBox()
+    /// The name of the background time held around an ingest of a file from the Watch.
+    static let watchIngestHold = "knot.watch.ingest"
 
     /// - Parameter shell: the ports the app shell implements. They are in the environment before
     ///   any module's live entry point is called, since a module may keep what it reads then:
@@ -251,9 +253,15 @@ public final class LiveComposition: Sendable {
             notes: environment.notes, assets: environment.assets, recorder: environment.recorder, queue: gatedQueue,
             clock: clock, launchID: launchID, locations: locations, layer: layer,
             holds: { [recoveryLatch] manifest in recoveryLatch.holds(manifest, launch: launch) })
+        // A Watch file can wake the app in the background. Its ingest holds background time, so
+        // that iOS does not suspend the app between the store's writes. The hold comes after the
+        // guard: a delivery the store cannot take yet stays in `Inbox/` and holds nothing.
+        let backgroundTime = self.backgroundTime
         let receive: @Sendable (CaptureID) async -> Void = { capture in
             guard case .open = gate.phase, recoveryLatch.ingestsOnEvent() else { return }
+            let held = await backgroundTime.hold(Self.watchIngestHold)
             _ = await ingest.ingest(capture)
+            await held.release()
         }
         if let transport = seams.watchTransport {
             self.phoneWatchLink = KnotLinkLive.wire(
@@ -445,6 +453,9 @@ final class RecoveryLatch: Sendable {
     private let state = Mutex(State())
 
     var current: Phase { state.withLock { $0.phase } }
+
+    /// Whether an event came before recovery ended and waits for `end()` to answer it.
+    var eventWaits: Bool { state.withLock { $0.eventWaits } }
 
     func recoveryRuns() { state.withLock { $0.phase = .ran } }
 
