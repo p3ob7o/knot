@@ -150,6 +150,7 @@ public final class StoreGate: Sendable {
 struct GatedNoteStore: NoteStore {
     let gate: StoreGate
     let timings: SignpostTimings
+    var beforeIngest: (@Sendable (CaptureID) async -> Void)?
 
     private func notes() throws(KnotError) -> any NoteStore { try gate.ports().notes }
 
@@ -201,7 +202,8 @@ struct GatedNoteStore: NoteStore {
     }
 
     func ingest(_ capture: NewCapture) async throws(KnotError) -> IngestResult {
-        try await notes().ingest(capture)
+        await beforeIngest?(capture.id)
+        return try await notes().ingest(capture)
     }
 
     func recordKeptItem(_ item: KeptInboxItem) async throws(KnotError) -> IngestResult {

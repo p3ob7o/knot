@@ -182,37 +182,127 @@ import Testing
         #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1", "release inbox=0"])
     }
 
-    @Test("A Watch file that came before recovery ended is answered after it, with background time held")
-    func deliveryDuringRecoveryHoldsBackgroundTimeForTheCatchUp() async throws {
+    @Test("A Watch file already in Inbox/ when recovery starts holds background time around recovery's scan")
+    func deliveryBeforeRecoveryHoldsBackgroundTimeAroundRecoveryScan() async throws {
         let folder = LiveFolder()
         defer { folder.remove() }
         let transport = PhoneTransport()
         let time = WatchIngestTime(folder.locations)
         let delivery = WatchDelivery(folder)
         let file = try delivery.file(intact: true)
+        let handledBeforeOpen = Mutex(false)
         var seams = LiveComposition.Seams.forTests
         seams.watchTransport = transport
         seams.backgroundTime = time
+        seams.watchDeliveryHandled = { handledBeforeOpen.withLock { $0 = true } }
         let composition = folder.compose(seams: seams)
-        let latch = composition.recoveryLatch
-        // As the store's opening ends, the store is open and recovery has not begun: the
-        // delivery's event ingests nothing, and waits for the latch to answer it once recovery
-        // has ended.
-        time.onRelease.withLock {
-            $0 = { name in
-                guard name == "knot.launch.open-store" else { return }
-                transport.deliver(file)
-                await SuiteWait.until("the delivery's event waits for recovery") { latch.eventWaits }
-            }
-        }
+        // Deliver before launch opens the store: receive() finishes without holding, leaving the
+        // item in `Inbox/` so recovery's own scan must acquire and release the background hold.
+        transport.deliver(file)
+        await SuiteWait.until("the pre-open delivery handler finishes") { handledBeforeOpen.withLock { $0 } }
+        #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+        #expect(inboxManifests(folder.locations).count == 1)
+
         let report = try #require(await launch(composition))
         #expect(report.outcome(of: .recovery) == .done)
 
         #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
-        #expect(!composition.recoveryLatch.eventWaits)
-        // Recovery's own ingest stored the item; the catch-up after it held and released.
-        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=0", "release inbox=0"])
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1", "release inbox=0"])
         await expectCapture(delivery.id, outcome: .stored, in: composition.environment.notes)
+    }
+
+    @Test("A Watch file that arrives after recovery's scan is ingested by catch-up with background time held")
+    func deliveryAfterRecoveryScanHoldsBackgroundTimeForCatchUp() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let transport = PhoneTransport()
+        let time = WatchIngestTime(folder.locations)
+        let delivery = WatchDelivery(folder)
+        let file = try delivery.file(intact: true)
+        let handled = Mutex(false)
+        var seams = LiveComposition.Seams.forTests
+        seams.watchTransport = transport
+        seams.backgroundTime = time
+        seams.watchDeliveryHandled = { handled.withLock { $0 = true } }
+        let delivered = Mutex(false)
+        // Deliver after LaunchRecovery's inbox scan has already finished, before recoveryLatch.end():
+        // removing the post-recovery catch-up ingest would leave this file stranded in `Inbox/`.
+        seams.afterRecoveryBeforeCatchUp = {
+            transport.deliver(file)
+            delivered.withLock { $0 = true }
+            await SuiteWait.until("the mid-recovery delivery hands off its hold") { handled.withLock { $0 } }
+        }
+        let composition = folder.compose(seams: seams)
+        let report = try #require(await launch(composition))
+        #expect(report.outcome(of: .recovery) == .done)
+        #expect(delivered.withLock { $0 })
+
+        #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
+        #expect(!composition.recoveryLatch.eventWaits)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1", "release inbox=0"])
+        await expectCapture(delivery.id, outcome: .stored, in: composition.environment.notes)
+    }
+
+    @Test("An overlapping foreground inbox scan keeps the Watch hold active until the rescan stores the Watch file")
+    func overlappingForegroundScanKeepsWatchHoldUntilRescanFinishes() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let transport = PhoneTransport()
+        let lifecycle = FakeLifecycle()
+        let time = WatchIngestTime(folder.locations)
+        let existing = WatchDelivery(folder)
+        let incoming = WatchDelivery(folder)
+        let pause = PauseGate()
+        let enteredExisting = Mutex(false)
+        let waitingForScan = Mutex(false)
+        let watchHandled = Mutex(false)
+        let cameForwardDone = Mutex(false)
+        let holdActiveWhenIncomingIngested = Mutex<Bool?>(nil)
+
+        var seams = LiveComposition.Seams.forTests
+        seams.watchTransport = transport
+        seams.lifecycle = lifecycle
+        seams.backgroundTime = time
+        seams.cameForwardHandled = { cameForwardDone.withLock { $0 = true } }
+        seams.watchDeliveryHandled = { watchHandled.withLock { $0 = true } }
+        seams.watchDeliveryWaitingForScan = { waitingForScan.withLock { $0 = true } }
+        seams.beforeStoreIngest = { capture in
+            if capture == existing.id {
+                enteredExisting.withLock { $0 = true }
+                await pause.wait()
+            } else if capture == incoming.id {
+                let events = time.events(LiveComposition.watchIngestHold)
+                holdActiveWhenIncomingIngested.withLock { $0 = (events == ["hold inbox=2"]) }
+            }
+        }
+        defer { pause.resume() }
+
+        let composition = folder.compose(seams: seams)
+        _ = try #require(await launch(composition))
+        #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+
+        try existing.placeInInbox()
+        lifecycle.send(.cameForward)
+        await SuiteWait.until("the foreground scan enters store ingest for the existing item") {
+            enteredExisting.withLock { $0 }
+        }
+
+        transport.deliver(try incoming.file(intact: true))
+        #expect(transport.acknowledgements == [.acknowledgement(incoming.id)])
+        await SuiteWait.until("the Watch delivery sees alreadyRunning and waits on the active scan") {
+            waitingForScan.withLock { $0 }
+        }
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=2"])
+        #expect(!watchHandled.withLock { $0 })
+
+        pause.resume()
+        await SuiteWait.until("the Watch delivery finishes after the rescan") { watchHandled.withLock { $0 } }
+        await SuiteWait.until("the foreground scan finishes") { cameForwardDone.withLock { $0 } }
+
+        #expect(holdActiveWhenIncomingIngested.withLock { $0 } == true)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=2", "release inbox=0"])
+        await expectCapture(existing.id, outcome: .stored, in: composition.environment.notes)
+        await expectCapture(incoming.id, outcome: .stored, in: composition.environment.notes)
     }
 
     @Test("A Watch file that comes while the store is not open holds no background time")
@@ -221,9 +311,11 @@ import Testing
         defer { folder.remove() }
         let transport = PhoneTransport()
         let time = WatchIngestTime(folder.locations)
+        let handled = Mutex(false)
         var seams = LiveComposition.Seams.forTests
         seams.watchTransport = transport
         seams.backgroundTime = time
+        seams.watchDeliveryHandled = { handled.withLock { $0 = true } }
         seams.stepFailure = { $0 == .openStore ? KnotError.storeBusy : nil }
         let composition = folder.compose(seams: seams)
         let report = try #require(await launch(composition))
@@ -233,11 +325,39 @@ import Testing
         let delivery = WatchDelivery(folder)
         transport.deliver(try delivery.file(intact: true))
         #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
-        // Nothing marks the end of an event the store's gate turns away, so the test gives the
-        // link's ingest a while to run; a hold taken in it would be recorded by then.
-        try await Task.sleep(for: .milliseconds(250))
+        await SuiteWait.until("the closed-store delivery handler finishes") { handled.withLock { $0 } }
         #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
         #expect(inboxManifests(folder.locations).count == 1)
+    }
+}
+
+/// One-shot async gate that pauses a task without blocking any thread and never loses a resume.
+private final class PauseGate: Sendable {
+    private struct State {
+        var resumed = false
+        var continuation: CheckedContinuation<Void, Never>?
+    }
+
+    private let state = Mutex(State())
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let shouldResume = state.withLock { state -> Bool in
+                if state.resumed { return true }
+                state.continuation = continuation
+                return false
+            }
+            if shouldResume { continuation.resume() }
+        }
+    }
+
+    func resume() {
+        let continuation = state.withLock { state -> CheckedContinuation<Void, Never>? in
+            state.resumed = true
+            defer { state.continuation = nil }
+            return state.continuation
+        }
+        continuation?.resume()
     }
 }
 
@@ -246,8 +366,6 @@ import Testing
 private final class WatchIngestTime: BackgroundTimeHold {
     private let locations: StoreLocations
     private let log = Mutex<[(name: String, event: String)]>([])
-    /// Runs as a hold is released, before the release is recorded.
-    let onRelease = Mutex<(@Sendable (String) async -> Void)?>(nil)
 
     init(_ locations: StoreLocations) { self.locations = locations }
 
@@ -261,7 +379,6 @@ private final class WatchIngestTime: BackgroundTimeHold {
     }
 
     fileprivate func released(_ name: String) async {
-        await onRelease.withLock({ $0 })?(name)
         note("release", name)
     }
 
@@ -290,16 +407,25 @@ private struct WatchDelivery {
     var sha256: String { SHA256.hash(data: audio).map { String(format: "%02x", $0) }.joined() }
     var savedPayload: URL { folder.locations.inboxPayload(id, kind: .voice) }
 
-    func file(intact: Bool) throws -> ReceivedFile {
-        let manifest = CaptureManifest(
+    func manifest() -> CaptureManifest {
+        CaptureManifest(
             captureID: id, kind: .voice,
             origin: CaptureOrigin(source: .device(deviceID), surface: .watch),
             launchID: launchID, startedAt: endedAt.addingTimeInterval(-2), endedAt: endedAt,
             duration: .seconds(2), placement: .window, revision: 1, payloadByteCount: Int64(audio.count),
             payloadSHA256: sha256)
+    }
+
+    func file(intact: Bool) throws -> ReceivedFile {
         let url = folder.container.appending(path: "fixture-\(UUID()).m4a")
         try (intact ? audio : Data(repeating: 8, count: audio.count)).write(to: url)
-        return ReceivedFile(url: url, manifest: try manifest.encoded())
+        return ReceivedFile(url: url, manifest: try manifest().encoded())
+    }
+
+    func placeInInbox() throws {
+        let files = DurableFile(layer: PosixFileLayer(), root: folder.locations.sharedRoot)
+        try files.place(audio, at: savedPayload)
+        try files.place(try manifest().encoded(), at: folder.locations.inboxManifest(id))
     }
 }
 

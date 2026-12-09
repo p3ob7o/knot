@@ -69,6 +69,11 @@ public final class LiveComposition: Sendable {
         public var installIdentity: (any InstallIdentity)?
         public var watchTransport: (any LinkTransport)?
         public var processingBackgroundRunner: (any BackgroundRunner)?
+        /// Internal test hooks for deterministic Watch delivery and recovery ordering tests.
+        var watchDeliveryHandled: (@Sendable () -> Void)?
+        var watchDeliveryWaitingForScan: (@Sendable () -> Void)?
+        var beforeStoreIngest: (@Sendable (CaptureID) async -> Void)?
+        var afterRecoveryBeforeCatchUp: (@Sendable () async -> Void)?
 
         public init(
             input: (any AudioInput)? = nil, transcriber: (any Transcriber)? = nil,
@@ -196,7 +201,7 @@ public final class LiveComposition: Sendable {
             // that failed to open answers with its, and so does a capture, which nothing can
             // keep: a milestone build whose group container is missing shows its true code.
             gate.fail(error)
-            environment.notes = GatedNoteStore(gate: gate, timings: timings)
+            environment.notes = GatedNoteStore(gate: gate, timings: timings, beforeIngest: seams.beforeStoreIngest)
             environment.assets = GatedAssetStore(gate: gate)
             environment.settings = GatedSettingsStore(gate: gate)
             environment.fetcher = GatedAssetFetcher(gate: gate)
@@ -227,7 +232,7 @@ public final class LiveComposition: Sendable {
         let deviceID = DeviceIdentity(storage: launchState).current(ids: ids)
         self.launchDeviceID = Mutex(deviceID)
 
-        environment.notes = GatedNoteStore(gate: gate, timings: timings)
+        environment.notes = GatedNoteStore(gate: gate, timings: timings, beforeIngest: seams.beforeStoreIngest)
         environment.assets = GatedAssetStore(gate: gate)
         environment.settings = GatedSettingsStore(gate: gate)
         environment.fetcher = GatedAssetFetcher(gate: gate)
@@ -255,13 +260,30 @@ public final class LiveComposition: Sendable {
             holds: { [recoveryLatch] manifest in recoveryLatch.holds(manifest, launch: launch) })
         // A Watch file can wake the app in the background. Its ingest holds background time, so
         // that iOS does not suspend the app between the store's writes. The hold comes after the
-        // guard: a delivery the store cannot take yet stays in `Inbox/` and holds nothing.
+        // guard: a delivery the store cannot take yet stays in `Inbox/` and holds nothing. If
+        // recovery has not ended yet, the hold is handed to `recoveryLatch` so it stays held
+        // across recovery and its catch-up scan. If another inbox scan is already in flight, wait
+        // until that scan and its rescan finish before releasing the hold.
         let backgroundTime = self.backgroundTime
+        let watchDeliveryHandled = seams.watchDeliveryHandled
+        let watchDeliveryWaitingForScan = seams.watchDeliveryWaitingForScan
         let receive: @Sendable (CaptureID) async -> Void = { capture in
-            guard case .open = gate.phase, recoveryLatch.ingestsOnEvent() else { return }
+            defer { watchDeliveryHandled?() }
+            guard case .open = gate.phase, recoveryLatch.acceptsWatchHold else { return }
             let held = await backgroundTime.hold(Self.watchIngestHold)
-            _ = await ingest.ingest(capture)
-            await held.release()
+            switch recoveryLatch.handOffOrIngest(held) {
+            case .handedOff:
+                return
+            case .abandoned:
+                await held.release()
+                return
+            case .ingestNow:
+                if await ingest.ingest(capture) == .alreadyRunning {
+                    watchDeliveryWaitingForScan?()
+                    _ = await ingest.ingestAllInLaunchOrder()
+                }
+                await held.release()
+            }
         }
         if let transport = seams.watchTransport {
             self.phoneWatchLink = KnotLinkLive.wire(
@@ -442,12 +464,22 @@ final class RecoveryLatch: Sendable {
         case ended
         /// The breaker skipped recovery in this launch.
         case skippedByBreaker
+        /// Recovery failed without completing; no catch-up scan will run.
+        case failed
+    }
+
+    enum WatchEventDisposition: Sendable {
+        case ingestNow
+        case handedOff
+        case abandoned
     }
 
     private struct State {
         var phase = Phase.notYet
         /// An event came before recovery ended, and ingested nothing.
         var eventWaits = false
+        /// Background-time holds acquired by Watch deliveries that arrived before recovery ended.
+        var watchHolds: [any BackgroundTimeRelease] = []
     }
 
     private let state = Mutex(State())
@@ -457,16 +489,60 @@ final class RecoveryLatch: Sendable {
     /// Whether an event came before recovery ended and waits for `end()` to answer it.
     var eventWaits: Bool { state.withLock { $0.eventWaits } }
 
+    /// Whether recovery currently holds any Watch background-time tokens handed off to it.
+    var hasWatchHolds: Bool { state.withLock { !$0.watchHolds.isEmpty } }
+
+    /// Whether a Watch delivery should acquire a background-time hold (false once recovery has
+    /// failed or been skipped by the breaker).
+    var acceptsWatchHold: Bool {
+        state.withLock {
+            switch $0.phase {
+            case .notYet, .ran, .ended: true
+            case .skippedByBreaker, .failed: false
+            }
+        }
+    }
+
     func recoveryRuns() { state.withLock { $0.phase = .ran } }
 
-    func recoverySkipped() { state.withLock { $0.phase = .skippedByBreaker } }
+    /// Marks recovery skipped or failed, returning any handed-off Watch holds so the caller
+    /// releases them immediately.
+    func finishWithoutRecovery(skippedByBreaker: Bool) -> [any BackgroundTimeRelease] {
+        state.withLock { state in
+            state.phase = skippedByBreaker ? .skippedByBreaker : .failed
+            state.eventWaits = false
+            let holds = state.watchHolds
+            state.watchHolds = []
+            return holds
+        }
+    }
 
-    /// Marks recovery ended, and returns whether an event came before and waits to be answered.
-    func end() -> Bool {
+    /// Marks recovery ended, returning whether an event waits for catch-up and every Watch
+    /// background-time hold handed off before recovery finished.
+    func end() -> (eventWaits: Bool, watchHolds: [any BackgroundTimeRelease]) {
         state.withLock { state in
             state.phase = .ended
-            defer { state.eventWaits = false }
-            return state.eventWaits
+            let result = (state.eventWaits, state.watchHolds)
+            state.eventWaits = false
+            state.watchHolds = []
+            return result
+        }
+    }
+
+    /// Atomically decides whether a Watch delivery that just acquired `hold` ingests now,
+    /// hands its hold to recovery/catch-up, or must release it immediately.
+    func handOffOrIngest(_ hold: any BackgroundTimeRelease) -> WatchEventDisposition {
+        state.withLock { state in
+            switch state.phase {
+            case .ended:
+                return .ingestNow
+            case .notYet, .ran:
+                state.eventWaits = true
+                state.watchHolds.append(hold)
+                return .handedOff
+            case .skippedByBreaker, .failed:
+                return .abandoned
+            }
         }
     }
 
@@ -476,7 +552,7 @@ final class RecoveryLatch: Sendable {
     func ingestsOnEvent() -> Bool {
         state.withLock { state in
             if state.phase == .ended { return true }
-            state.eventWaits = true
+            if state.phase == .notYet || state.phase == .ran { state.eventWaits = true }
             return false
         }
     }
@@ -485,7 +561,7 @@ final class RecoveryLatch: Sendable {
     func holds(_ manifest: CaptureManifest, launch: LaunchID) -> ErrorCode? {
         guard manifest.launchID != launch else { return nil }
         switch current {
-        case .ran, .ended: return nil
+        case .ran, .ended, .failed: return nil
         // Recovery runs next and ingests the item; a run of ingest before it stops there.
         case .notYet: return KnotError.storeNotOpen.code
         // The step died twice: the code of a step that did, as for a job.
