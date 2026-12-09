@@ -144,17 +144,16 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     }
 
     private func storeChanged(counter: Int64) async {
+        let shouldWake: Bool
         if let checkStoreChange {
-            guard await checkStoreChange() else { return }
-            wake(.storeChange(counter: counter))
-            return
-        }
-        guard let run else { return }
-        guard
-            await Self.shouldWakeForStoreChange(
+            shouldWake = await checkStoreChange()
+        } else {
+            guard let run else { return }
+            shouldWake = await Self.shouldWakeForStoreChange(
                 repository: run.repository, generation: { await run.core.generation })
-        else { return }
-        guard self.run?.id == run.id else { return }
+            guard self.run?.id == run.id else { return }
+        }
+        guard shouldWake else { return }
         wake(.storeChange(counter: counter))
     }
 

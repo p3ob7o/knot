@@ -178,8 +178,50 @@ struct EngineCoordinatorTests {
             await lateZone.beganFetch(scheduled: true)
             await lateZone.finishedZone(WireZone.stream.cloudID, failure: nil)
             await lateZone.finishedFetch(scheduled: true, streamHasChanges: false)
-            await expectSyncError(.syncFinal) { try await lateZone.endFetch(operationError: nil) }
+            await expectSyncError(.syncTransient) { try await lateZone.endFetch(operationError: nil) }
+            #expect(await lateZone.needsReplay())
         }
+
+        // Case 4: an explicit manual start after scheduled fetch B begins cannot bypass replay
+        // or let endFetch settle while B is still active.
+        let reopenedDuringB = makeCoordinator()
+        let reopenedCount = Mutex(0)
+        try await reopenedDuringB.startFetch(inventory: inventory) { event in
+            if case .batch(let batch, _) = event { reopenedCount.withLock { $0 += batch.count } }
+        }
+        await reopenedDuringB.beganFetch(scheduled: true)
+        if inventory { await reopenedDuringB.finishedZone(WireZone.stream.cloudID, failure: nil) }
+        await reopenedDuringB.finishedFetch(scheduled: true, streamHasChanges: false)
+        await reopenedDuringB.beganFetch(scheduled: true)
+        await reopenedDuringB.beganFetch(scheduled: false)
+        await reopenedDuringB.receivedRecords([(record, note.createdAt)], deleted: [])
+        if inventory { await reopenedDuringB.finishedZone(WireZone.stream.cloudID, failure: nil) }
+        await reopenedDuringB.finishedFetch(scheduled: false, streamHasChanges: false)
+        await expectSyncError(.syncTransient) { try await reopenedDuringB.endFetch(operationError: nil) }
+        #expect(reopenedCount.withLock { $0 } == 0)
+        #expect(await reopenedDuringB.needsReplay())
+
+        // Case 5: two overlapping scheduled fetches cannot hide B's zone failure behind A's completion.
+        let overlappingZoneFailure = makeCoordinator()
+        try await overlappingZoneFailure.startFetch(inventory: inventory) { _ in }
+        await overlappingZoneFailure.beganFetch(scheduled: true)
+        await overlappingZoneFailure.beganFetch(scheduled: true)
+        if inventory { await overlappingZoneFailure.finishedZone(WireZone.stream.cloudID, failure: nil) }
+        await overlappingZoneFailure.finishedFetch(scheduled: true, streamHasChanges: false)
+        await overlappingZoneFailure.finishedZone(WireZone.stream.cloudID, failure: .syncTransient)
+        await overlappingZoneFailure.finishedFetch(scheduled: true, streamHasChanges: false)
+        await expectSyncError(.syncTransient) { try await overlappingZoneFailure.endFetch(operationError: nil) }
+        #expect(await overlappingZoneFailure.needsReplay())
+
+        // Case 6: a manual fetch finishing while an overlapping scheduled fetch is still active forces replay.
+        let activeScheduledAtManualEnd = makeCoordinator()
+        try await activeScheduledAtManualEnd.startFetch(inventory: inventory) { _ in }
+        await activeScheduledAtManualEnd.beganFetch(scheduled: false)
+        await activeScheduledAtManualEnd.beganFetch(scheduled: true)
+        if inventory { await activeScheduledAtManualEnd.finishedZone(WireZone.stream.cloudID, failure: nil) }
+        await activeScheduledAtManualEnd.finishedFetch(scheduled: false, streamHasChanges: false)
+        await expectSyncError(.syncTransient) { try await activeScheduledAtManualEnd.endFetch(operationError: nil) }
+        #expect(await activeScheduledAtManualEnd.needsReplay())
     }
 
     @Test func unconsumedScheduledChangesRequireReplayBeforePersistingState() async throws {
