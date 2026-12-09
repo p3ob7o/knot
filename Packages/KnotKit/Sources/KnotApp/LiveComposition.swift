@@ -264,20 +264,17 @@ public final class LiveComposition: Sendable {
         let launch = launchID
         let recoveryLatch = RecoveryLatch()
         self.recoveryLatch = recoveryLatch
-        let ingestBox = WeakIngestBox()
-        let ensureHoldForWrite: @Sendable () async -> Void = {
-            guard let ingest = ingestBox.value else { return }
-            await watchHolds.ensureHeldForScan(recoveryLatch: recoveryLatch, ingest: ingest)
+        let holdWrite: @Sendable () async -> any BackgroundTimeRelease = {
+            await watchHolds.acquire()
         }
         let ingestNotes = GatedNoteStore(
-            gate: gate, timings: timings, beforeWrite: ensureHoldForWrite, beforeIngest: seams.beforeStoreIngest)
+            gate: gate, timings: timings, holdWrite: holdWrite, beforeIngest: seams.beforeStoreIngest)
         let ingestAssets = GatedAssetStore(
-            gate: gate, beforeWrite: ensureHoldForWrite, beforeMove: seams.beforeAssetMove)
+            gate: gate, holdWrite: holdWrite, beforeMove: seams.beforeAssetMove)
         let ingest = InboxIngest(
             notes: ingestNotes, assets: ingestAssets, recorder: environment.recorder, queue: gatedQueue,
             clock: clock, launchID: launchID, locations: locations, layer: layer,
             holds: { [recoveryLatch] manifest in recoveryLatch.holds(manifest, launch: launch) })
-        ingestBox.set(ingest)
         // A Watch file can wake the app in the background. Its ingest holds background time, so
         // that iOS does not suspend the app between the store's writes. The hold comes after the
         // guard: a delivery the store cannot take yet stays in `Inbox/` and holds nothing. If
@@ -567,20 +564,6 @@ final class RecoveryLatch: Sendable {
         }
     }
 
-    /// Adopts a background-time hold taken by an in-flight recovery inbox scan so `LaunchSequence`
-    /// releases it when recovery completes, fails, or is skipped, without forcing an extra catch-up.
-    func adoptWatchHold(_ hold: any BackgroundTimeRelease) -> Bool {
-        state.withLock { state in
-            switch state.phase {
-            case .notYet, .ran:
-                state.watchHolds.append(hold)
-                return true
-            case .ended, .skippedByBreaker, .failed:
-                return false
-            }
-        }
-    }
-
     /// Whether an event may ingest now. Before recovery has ended it may not, and the event is
     /// kept for `end()` to answer: the two are one step under the lock, so no event falls
     /// between them.
@@ -649,19 +632,6 @@ private final class LaunchSequenceBox: Sendable {
     }
 }
 
-/// Weak reference to `InboxIngest` for write-time background-hold guards, avoiding a retain cycle.
-private final class WeakIngestBox: Sendable {
-    private struct WeakRef {
-        weak var value: InboxIngest?
-    }
-
-    private let stored = Mutex<WeakRef>(WeakRef())
-
-    func set(_ ingest: InboxIngest) { stored.withLock { $0.value = ingest } }
-
-    var value: InboxIngest? { stored.withLock { $0.value } }
-}
-
 /// Ref-counted background-time hold shared across Watch delivery, launch recovery, and inbox
 /// ingest writes. Acquires one underlying `BackgroundTimeHold` on 0 -> 1 and releases it once
 /// when every issued token has been released.
@@ -696,6 +666,8 @@ actor WatchIngestHolds {
         self.name = name
     }
 
+    var isHeld: Bool { activeCount > 0 }
+
     func acquire() async -> Token {
         activeCount += 1
         if held == nil {
@@ -720,24 +692,6 @@ actor WatchIngestHolds {
             }
         }
         return Token(holds: self)
-    }
-
-    /// Ensures a scan-scoped background hold is active before the first asset move or store write
-    /// of an inbox scan, even if recovery or a foreground scan started before the Watch handler
-    /// acquired its own hold or another short-lived hold is about to release.
-    func ensureHeldForScan(recoveryLatch: RecoveryLatch, ingest: InboxIngest) async {
-        let token = await acquire()
-        if recoveryLatch.adoptWatchHold(token) {
-            return
-        }
-        guard recoveryLatch.current == .ended else {
-            await token.release()
-            return
-        }
-        Task {
-            _ = await ingest.ingestAllInLaunchOrder()
-            await token.release()
-        }
     }
 
     fileprivate func releaseOne() async {

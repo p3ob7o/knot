@@ -141,6 +141,8 @@ public actor LaunchSequence {
             report.storeProblem = KnotError.storeNotOpen.code
         }
         guard case .open(let ports) = composition.gate.phase else {
+            let abandoned = composition.recoveryLatch.finishWithoutRecovery(skippedByBreaker: false)
+            for held in abandoned { await held.release() }
             for step in [LaunchStep.recovery, .resumeJobs, .purge, .startSync] {
                 skip(step, .storeNotOpen, into: &report)
             }
@@ -280,11 +282,15 @@ public actor LaunchSequence {
         }
     }
 
-    private func inboxHasItems() -> Bool {
+    private static func inboxHasItems(_ composition: LiveComposition) -> Bool {
         guard let locations = composition.locations,
             composition.layer.entryKind(locations.inbox) == .folder
         else { return false }
         return !((try? composition.layer.contents(of: locations.inbox)) ?? []).isEmpty
+    }
+
+    private func inboxHasItems() -> Bool {
+        Self.inboxHasItems(composition)
     }
 
     private func recover(_ ports: StoreGate.Ports) async throws(KnotError) -> [String: Int] {
@@ -294,8 +300,8 @@ public actor LaunchSequence {
         // Protect recovery's inbox scan when items already sit in `Inbox/` (for example a Watch
         // file delivered before `openStore` finished), unless a Watch delivery already handed a
         // hold to `recoveryLatch`. If a Watch file arrives later during recovery before `receive`
-        // acquires its hold, `InboxIngest`'s write-time guard acquires and adopts a hold before
-        // the first asset move or store write.
+        // acquires its hold, `InboxIngest`'s write-time guard brackets each asset and store write
+        // lexically with a ref-counted hold.
         let held: (any BackgroundTimeRelease)? =
             inboxHasItems() && !composition.recoveryLatch.hasWatchHolds
             ? await composition.watchHolds.acquire()
@@ -371,8 +377,15 @@ public actor LaunchSequence {
         lifecycleWatch = Task { [weak self, weak composition = self.composition] in
             for await event in events where event == .cameForward {
                 guard let composition else { return }
-                if case .open = composition.gate.phase, composition.recoveryLatch.ingestsOnEvent() {
-                    _ = await composition.ingest?.ingestAll()
+                if case .open = composition.gate.phase, composition.recoveryLatch.ingestsOnEvent(),
+                    let ingest = composition.ingest
+                {
+                    let held: (any BackgroundTimeRelease)? =
+                        Self.inboxHasItems(composition)
+                        ? await composition.watchHolds.acquire()
+                        : nil
+                    _ = await ingest.ingestAll()
+                    if let held { await held.release() }
                 }
                 await self?.refreshWatchForecast()
                 await composition.gatedQueue?.wake()
