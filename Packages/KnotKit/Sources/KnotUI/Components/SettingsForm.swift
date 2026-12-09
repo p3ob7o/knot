@@ -171,7 +171,7 @@
                     Toggle(
                         row.title,
                         isOn: Binding(
-                            get: { model.settings.syncEnabled ?? false },
+                            get: { model.isSyncEnabled },
                             set: { on in Task { await model.setSyncEnabled(on) } }))
                     SettingsSyncStatusView(model.syncState)
                 }

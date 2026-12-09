@@ -76,6 +76,11 @@
         private var showsDone: Bool {
             model.mode == .capture || showsLiveControls || model.typedCapture != nil || !model.fieldText.isEmpty
         }
+
+        static func showsMacDone(surface: CaptureSurface, typedCapture: CaptureID?, fieldText: String) -> Bool {
+            surface != .macPanel && (typedCapture != nil || !fieldText.isEmpty)
+        }
+
         public init(
             model: NoteViewModel, player: PlayerViewModel, initialFocus: InitialFocus? = nil,
             openMicrophoneSettings: (() -> Void)? = nil,
@@ -138,7 +143,9 @@
                 .safeAreaInset(edge: .bottom) {
                     VStack(spacing: 0) {
                         undoCapsule
-                        HStack {
+                        let showsMacDone = Self.showsMacDone(
+                            surface: model.surface, typedCapture: model.typedCapture, fieldText: model.fieldText)
+                        HStack(spacing: showsMacDone ? theme.spacing.regular : nil) {
                             if model.surface == .macPanel {
                                 Text(
                                     model.isHeldRecording
@@ -150,6 +157,7 @@
                             }
                             newNote
                             Spacer()
+                            if showsMacDone { macDone }
                             recordingControls
                         }
                         .padding(theme.spacing.surfaceMargin)
@@ -249,27 +257,39 @@
             }
         }
 
-        private var done: some View {
-            Button(action: model.endCapture) {
-                Label {
-                    Text("Done", bundle: .module)
-                } icon: {
-                    Image(systemName: "checkmark")
+        #if os(iOS)
+            private var done: some View {
+                Button(action: model.endCapture) {
+                    Label {
+                        Text("Done", bundle: .module)
+                    } icon: {
+                        Image(systemName: "checkmark")
+                    }
+                    .labelStyle(.iconOnly)
                 }
-                .labelStyle(.iconOnly)
-            }
-            .buttonStyle(.glassProminent)
-            .tint(theme.colors[.accent])
-            .accessibilityShowsLargeContentViewer {
-                Label {
-                    Text("Done", bundle: .module)
-                } icon: {
-                    Image(systemName: "checkmark")
+                .buttonStyle(.glassProminent)
+                .tint(theme.colors[.accent])
+                .accessibilityShowsLargeContentViewer {
+                    Label {
+                        Text("Done", bundle: .module)
+                    } icon: {
+                        Image(systemName: "checkmark")
+                    }
                 }
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!model.fieldAcceptsTyping || (model.typedCapture == nil && model.fieldText.isEmpty))
             }
-            .keyboardShortcut(.return, modifiers: .command)
-            .disabled(!model.fieldAcceptsTyping || (model.typedCapture == nil && model.fieldText.isEmpty))
-        }
+        #else
+            private var macDone: some View {
+                Button(action: model.endCapture) {
+                    Text("Done", bundle: .module)
+                }
+                .buttonStyle(.glassProminent)
+                .tint(theme.colors[.accent])
+                .help(Text("Finish typing (⌘↩)", bundle: .module))
+                .disabled(!model.fieldAcceptsTyping || (model.typedCapture == nil && model.fieldText.isEmpty))
+            }
+        #endif
 
         @ViewBuilder private var newNote: some View {
             #if os(iOS)
