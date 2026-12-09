@@ -305,12 +305,6 @@ import Testing
             return false
         }
         #expect(suppressed == true)
-        // Synchronize on the actor after the predicate returned false.
-        await engine.monitor()
-        #expect(
-            !sink.records.contains {
-                $0.line == "sync_wake cause=store_change pass_running=false store_counter=\(suppressedCursor.counter)"
-            })
 
         var changed = Settings.defaults
         changed.cleanupEnabled.toggle()
@@ -337,6 +331,12 @@ import Testing
         }
         await engine.close()
         #expect(observed == true)
+        // Because changeWatch processes storeChanges serially, seeing the later store_change wake
+        // proves the suppressed first change finished without logging a wake.
+        #expect(
+            !sink.records.contains {
+                $0.line == "sync_wake cause=store_change pass_running=false store_counter=\(suppressedCursor.counter)"
+            })
         #expect(sink.records.allSatisfy { $0.category == .sync && $0.level == .notice })
     }
 

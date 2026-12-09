@@ -113,7 +113,9 @@ struct EngineCoordinatorTests {
         await coordinator.reportedZoneLoss(.purged, zone: stream)
         await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
         await coordinator.reportedZoneLoss(.purged, zone: stream)
-        #expect(wakes.withLock { $0 } == [.scheduledZoneLoss])
+        // Manual finish while scheduled fetches remain active latches replay, so each subsequent
+        // scheduled finish wakes replay, while zone loss wakes only while a scheduled fetch is active.
+        #expect(wakes.withLock { $0 } == [.scheduledFetchReplay, .scheduledZoneLoss, .scheduledFetchReplay])
     }
 
     @Test func recordsAfterManualFetchCompletionRequireReplay() async throws {
@@ -213,14 +215,21 @@ struct EngineCoordinatorTests {
         await expectSyncError(.syncTransient) { try await overlappingZoneFailure.endFetch(operationError: nil) }
         #expect(await overlappingZoneFailure.needsReplay())
 
-        // Case 6: a manual fetch finishing while an overlapping scheduled fetch is still active forces replay.
+        // Case 6: a manual fetch finishing while an overlapping scheduled fetch is still active latches
+        // replay immediately so B cannot advance state or settle even if B finishes before endFetch.
         let activeScheduledAtManualEnd = makeCoordinator()
-        try await activeScheduledAtManualEnd.startFetch(inventory: inventory) { _ in }
+        let lateStates = Mutex<[Data]>([])
+        try await activeScheduledAtManualEnd.startFetch(inventory: inventory) { event in
+            if case .state(let state) = event { lateStates.withLock { $0.append(state) } }
+        }
         await activeScheduledAtManualEnd.beganFetch(scheduled: false)
         await activeScheduledAtManualEnd.beganFetch(scheduled: true)
         if inventory { await activeScheduledAtManualEnd.finishedZone(WireZone.stream.cloudID, failure: nil) }
         await activeScheduledAtManualEnd.finishedFetch(scheduled: false, streamHasChanges: false)
+        await activeScheduledAtManualEnd.receivedState(Data([7]))
+        await activeScheduledAtManualEnd.finishedFetch(scheduled: true, streamHasChanges: false)
         await expectSyncError(.syncTransient) { try await activeScheduledAtManualEnd.endFetch(operationError: nil) }
+        #expect(lateStates.withLock { $0 }.isEmpty)
         #expect(await activeScheduledAtManualEnd.needsReplay())
     }
 

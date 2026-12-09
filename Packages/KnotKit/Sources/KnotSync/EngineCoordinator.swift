@@ -151,7 +151,6 @@ actor EngineCoordinator {
 
     func receivedState(_ state: Data) async {
         guard valid, !replayRequired, stateFailure == nil, fetch?.failure == nil else { return }
-        if let fetch, fetch.coalescedScheduledFinished, scheduledFetchCount > 0 { return }
         do throws(KnotError) {
             if let fetch {
                 try await fetch.receive(.state(state))
@@ -188,7 +187,10 @@ actor EngineCoordinator {
             if replayRequired || streamHasChanges { wake(.scheduledFetchReplay) }
         } else {
             manualFetchActive = false
-            fetch?.finished = true
+            if fetch != nil {
+                fetch?.finished = true
+                if scheduledFetchCount > 0 { replayRequired = true }
+            }
         }
     }
 
