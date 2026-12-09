@@ -173,7 +173,7 @@ public actor LaunchSequence {
         if catchUp.eventWaits, let ingest = composition.ingest {
             let extraHold: (any BackgroundTimeRelease)? =
                 catchUp.watchHolds.isEmpty && inboxHasItems()
-                ? await composition.backgroundTime.hold(LiveComposition.watchIngestHold)
+                ? await composition.watchHolds.acquire()
                 : nil
             _ = await ingest.ingestAllInLaunchOrder()
             if let extraHold { await extraHold.release() }
@@ -293,11 +293,14 @@ public actor LaunchSequence {
         }
         // Protect recovery's inbox scan when items already sit in `Inbox/` (for example a Watch
         // file delivered before `openStore` finished), unless a Watch delivery already handed a
-        // hold to `recoveryLatch`.
+        // hold to `recoveryLatch`. If a Watch file arrives later during recovery before `receive`
+        // acquires its hold, `InboxIngest`'s write-time guard acquires and adopts a hold before
+        // the first asset move or store write.
         let held: (any BackgroundTimeRelease)? =
             inboxHasItems() && !composition.recoveryLatch.hasWatchHolds
-            ? await composition.backgroundTime.hold(LiveComposition.watchIngestHold)
+            ? await composition.watchHolds.acquire()
             : nil
+        await composition.seams.afterRecoveryHoldCheck?()
         let recovery = LaunchRecovery(
             notes: ports.notes, assets: ports.assets, recorder: composition.environment.recorder,
             queue: composition.environment.queue, launchID: composition.launchID, locations: locations,

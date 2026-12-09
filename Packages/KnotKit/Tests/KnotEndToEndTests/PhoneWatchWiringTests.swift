@@ -239,7 +239,138 @@ import Testing
 
         #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
         #expect(!composition.recoveryLatch.eventWaits)
+        await SuiteWait.until("the catch-up hold is released") {
+            time.events(LiveComposition.watchIngestHold).count == 2
+        }
         #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1", "release inbox=0"])
+        await expectCapture(delivery.id, outcome: .stored, in: composition.environment.notes)
+    }
+
+    @Test("Recovery started on an empty inbox still holds before the first Watch write if the handler is delayed")
+    func recoveryScanWithPausedWatchHandlerHoldsBeforeFirstWrite() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let transport = PhoneTransport()
+        let time = WatchIngestTime(folder.locations)
+        let delivery = WatchDelivery(folder)
+        let file = try delivery.file(intact: true)
+        let pauseHandler = PauseGate()
+        let handlerParked = Mutex(false)
+        let handlerDone = Mutex(false)
+        let holdAtAssetMove = Mutex<Bool?>(nil)
+        let holdAtStoreIngest = Mutex<Bool?>(nil)
+        defer { pauseHandler.resume() }
+
+        var seams = LiveComposition.Seams.forTests
+        seams.watchTransport = transport
+        seams.backgroundTime = time
+        seams.beforeWatchDeliveryHold = {
+            handlerParked.withLock { $0 = true }
+            await pauseHandler.wait()
+        }
+        seams.watchDeliveryHandled = { handlerDone.withLock { $0 = true } }
+        seams.afterRecoveryHoldCheck = {
+            #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+            transport.deliver(file)
+            await SuiteWait.until("the Watch handler parks before acquiring its hold") {
+                handlerParked.withLock { $0 }
+            }
+            #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+        }
+        seams.beforeAssetMove = { asset in
+            if asset == AssetID(delivery.id) {
+                let events = time.events(LiveComposition.watchIngestHold)
+                holdAtAssetMove.withLock { $0 = (events == ["hold inbox=1"]) }
+            }
+        }
+        seams.beforeStoreIngest = { capture in
+            if capture == delivery.id {
+                let events = time.events(LiveComposition.watchIngestHold)
+                holdAtStoreIngest.withLock { $0 = (events == ["hold inbox=1"]) }
+            }
+        }
+
+        let composition = folder.compose(seams: seams)
+        let report = try #require(await launch(composition))
+        #expect(report.outcome(of: .recovery) == .done)
+        #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
+        #expect(holdAtAssetMove.withLock { $0 } == true)
+        #expect(holdAtStoreIngest.withLock { $0 } == true)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1", "release inbox=0"])
+
+        pauseHandler.resume()
+        await SuiteWait.until("the paused Watch handler completes") { handlerDone.withLock { $0 } }
+        let finalEvents = time.events(LiveComposition.watchIngestHold)
+        #expect(
+            finalEvents.count(where: { $0.hasPrefix("hold ") })
+                == finalEvents.count(where: { $0.hasPrefix("release ") }))
+        await expectCapture(delivery.id, outcome: .stored, in: composition.environment.notes)
+    }
+
+    @Test("A foreground scan that races ahead of a delayed Watch handler still holds before the first write")
+    func foregroundScanWithPausedWatchHandlerHoldsBeforeFirstWrite() async throws {
+        let folder = LiveFolder()
+        defer { folder.remove() }
+        let transport = PhoneTransport()
+        let lifecycle = FakeLifecycle()
+        let time = WatchIngestTime(folder.locations)
+        let delivery = WatchDelivery(folder)
+        let file = try delivery.file(intact: true)
+        let pauseHandler = PauseGate()
+        let handlerParked = Mutex(false)
+        let handlerDone = Mutex(false)
+        let cameForwardDone = Mutex(false)
+        let holdAtAssetMove = Mutex<Bool?>(nil)
+        let holdAtStoreIngest = Mutex<Bool?>(nil)
+        defer { pauseHandler.resume() }
+
+        var seams = LiveComposition.Seams.forTests
+        seams.watchTransport = transport
+        seams.lifecycle = lifecycle
+        seams.backgroundTime = time
+        seams.cameForwardHandled = { cameForwardDone.withLock { $0 = true } }
+        seams.beforeWatchDeliveryHold = {
+            handlerParked.withLock { $0 = true }
+            await pauseHandler.wait()
+        }
+        seams.watchDeliveryHandled = { handlerDone.withLock { $0 = true } }
+        seams.beforeAssetMove = { asset in
+            if asset == AssetID(delivery.id) {
+                let events = time.events(LiveComposition.watchIngestHold)
+                holdAtAssetMove.withLock { $0 = (events == ["hold inbox=1"]) }
+            }
+        }
+        seams.beforeStoreIngest = { capture in
+            if capture == delivery.id {
+                let events = time.events(LiveComposition.watchIngestHold)
+                holdAtStoreIngest.withLock { $0 = (events == ["hold inbox=1"]) }
+            }
+        }
+
+        let composition = folder.compose(seams: seams)
+        _ = try #require(await launch(composition))
+        #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+
+        transport.deliver(file)
+        #expect(transport.acknowledgements == [.acknowledgement(delivery.id)])
+        await SuiteWait.until("the Watch handler parks before acquiring its hold") { handlerParked.withLock { $0 } }
+        #expect(time.events(LiveComposition.watchIngestHold).isEmpty)
+
+        lifecycle.send(.cameForward)
+        await SuiteWait.until("the foreground scan finishes") { cameForwardDone.withLock { $0 } }
+        await SuiteWait.until("the scan hold is released") {
+            time.events(LiveComposition.watchIngestHold).count == 2
+        }
+        #expect(holdAtAssetMove.withLock { $0 } == true)
+        #expect(holdAtStoreIngest.withLock { $0 } == true)
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1", "release inbox=0"])
+
+        pauseHandler.resume()
+        await SuiteWait.until("the paused Watch handler completes") { handlerDone.withLock { $0 } }
+        let finalEvents = time.events(LiveComposition.watchIngestHold)
+        #expect(
+            finalEvents.count(where: { $0.hasPrefix("hold ") })
+                == finalEvents.count(where: { $0.hasPrefix("release ") }))
         await expectCapture(delivery.id, outcome: .stored, in: composition.environment.notes)
     }
 
@@ -272,7 +403,7 @@ import Testing
                 await pause.wait()
             } else if capture == incoming.id {
                 let events = time.events(LiveComposition.watchIngestHold)
-                holdActiveWhenIncomingIngested.withLock { $0 = (events == ["hold inbox=2"]) }
+                holdActiveWhenIncomingIngested.withLock { $0 = (events == ["hold inbox=1"]) }
             }
         }
         defer { pause.resume() }
@@ -292,15 +423,18 @@ import Testing
         await SuiteWait.until("the Watch delivery sees alreadyRunning and waits on the active scan") {
             waitingForScan.withLock { $0 }
         }
-        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=2"])
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1"])
         #expect(!watchHandled.withLock { $0 })
 
         pause.resume()
         await SuiteWait.until("the Watch delivery finishes after the rescan") { watchHandled.withLock { $0 } }
         await SuiteWait.until("the foreground scan finishes") { cameForwardDone.withLock { $0 } }
+        await SuiteWait.until("the shared hold is released") {
+            time.events(LiveComposition.watchIngestHold).count == 2
+        }
 
         #expect(holdActiveWhenIncomingIngested.withLock { $0 } == true)
-        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=2", "release inbox=0"])
+        #expect(time.events(LiveComposition.watchIngestHold) == ["hold inbox=1", "release inbox=0"])
         await expectCapture(existing.id, outcome: .stored, in: composition.environment.notes)
         await expectCapture(incoming.id, outcome: .stored, in: composition.environment.notes)
     }

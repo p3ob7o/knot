@@ -72,7 +72,10 @@ public final class LiveComposition: Sendable {
         /// Internal test hooks for deterministic Watch delivery and recovery ordering tests.
         var watchDeliveryHandled: (@Sendable () -> Void)?
         var watchDeliveryWaitingForScan: (@Sendable () -> Void)?
+        var beforeWatchDeliveryHold: (@Sendable () async -> Void)?
+        var beforeAssetMove: (@Sendable (AssetID) async -> Void)?
         var beforeStoreIngest: (@Sendable (CaptureID) async -> Void)?
+        var afterRecoveryHoldCheck: (@Sendable () async -> Void)?
         var afterRecoveryBeforeCatchUp: (@Sendable () async -> Void)?
 
         public init(
@@ -129,6 +132,10 @@ public final class LiveComposition: Sendable {
     public let launchStateSuite: String
     /// The background time held around the store's opening.
     let backgroundTime: any BackgroundTimeHold
+    /// Ref-counted background-time coordinator shared across Watch delivery, recovery, and
+    /// inbox-ingest writes so every Watch write runs under an active hold with no duplicate OS
+    /// tasks or leaked tokens.
+    let watchHolds: WatchIngestHolds
     /// The launch state, kept in `launchStateSuite`.
     let launchState: any LaunchStateStorage
     let clock: any WallClock
@@ -164,7 +171,10 @@ public final class LiveComposition: Sendable {
         self.gate = gate
         self.timings = timings
         self.launchID = ids.make()
-        self.backgroundTime = seams.backgroundTime ?? SystemBackgroundTime()
+        let backgroundTime = seams.backgroundTime ?? SystemBackgroundTime()
+        self.backgroundTime = backgroundTime
+        let watchHolds = WatchIngestHolds(backgroundTime, name: Self.watchIngestHold)
+        self.watchHolds = watchHolds
         #if os(iOS)
             self.processingBackgroundRunner = seams.processingBackgroundRunner ?? UIKitBackgroundRunner()
         #else
@@ -201,7 +211,7 @@ public final class LiveComposition: Sendable {
             // that failed to open answers with its, and so does a capture, which nothing can
             // keep: a milestone build whose group container is missing shows its true code.
             gate.fail(error)
-            environment.notes = GatedNoteStore(gate: gate, timings: timings, beforeIngest: seams.beforeStoreIngest)
+            environment.notes = GatedNoteStore(gate: gate, timings: timings)
             environment.assets = GatedAssetStore(gate: gate)
             environment.settings = GatedSettingsStore(gate: gate)
             environment.fetcher = GatedAssetFetcher(gate: gate)
@@ -232,7 +242,7 @@ public final class LiveComposition: Sendable {
         let deviceID = DeviceIdentity(storage: launchState).current(ids: ids)
         self.launchDeviceID = Mutex(deviceID)
 
-        environment.notes = GatedNoteStore(gate: gate, timings: timings, beforeIngest: seams.beforeStoreIngest)
+        environment.notes = GatedNoteStore(gate: gate, timings: timings)
         environment.assets = GatedAssetStore(gate: gate)
         environment.settings = GatedSettingsStore(gate: gate)
         environment.fetcher = GatedAssetFetcher(gate: gate)
@@ -254,23 +264,34 @@ public final class LiveComposition: Sendable {
         let launch = launchID
         let recoveryLatch = RecoveryLatch()
         self.recoveryLatch = recoveryLatch
+        let ingestBox = WeakIngestBox()
+        let ensureHoldForWrite: @Sendable () async -> Void = {
+            guard let ingest = ingestBox.value else { return }
+            await watchHolds.ensureHeldForScan(recoveryLatch: recoveryLatch, ingest: ingest)
+        }
+        let ingestNotes = GatedNoteStore(
+            gate: gate, timings: timings, beforeWrite: ensureHoldForWrite, beforeIngest: seams.beforeStoreIngest)
+        let ingestAssets = GatedAssetStore(
+            gate: gate, beforeWrite: ensureHoldForWrite, beforeMove: seams.beforeAssetMove)
         let ingest = InboxIngest(
-            notes: environment.notes, assets: environment.assets, recorder: environment.recorder, queue: gatedQueue,
+            notes: ingestNotes, assets: ingestAssets, recorder: environment.recorder, queue: gatedQueue,
             clock: clock, launchID: launchID, locations: locations, layer: layer,
             holds: { [recoveryLatch] manifest in recoveryLatch.holds(manifest, launch: launch) })
+        ingestBox.set(ingest)
         // A Watch file can wake the app in the background. Its ingest holds background time, so
         // that iOS does not suspend the app between the store's writes. The hold comes after the
         // guard: a delivery the store cannot take yet stays in `Inbox/` and holds nothing. If
         // recovery has not ended yet, the hold is handed to `recoveryLatch` so it stays held
         // across recovery and its catch-up scan. If another inbox scan is already in flight, wait
         // until that scan and its rescan finish before releasing the hold.
-        let backgroundTime = self.backgroundTime
         let watchDeliveryHandled = seams.watchDeliveryHandled
         let watchDeliveryWaitingForScan = seams.watchDeliveryWaitingForScan
+        let beforeWatchDeliveryHold = seams.beforeWatchDeliveryHold
         let receive: @Sendable (CaptureID) async -> Void = { capture in
             defer { watchDeliveryHandled?() }
             guard case .open = gate.phase, recoveryLatch.acceptsWatchHold else { return }
-            let held = await backgroundTime.hold(Self.watchIngestHold)
+            await beforeWatchDeliveryHold?()
+            let held = await watchHolds.acquire()
             switch recoveryLatch.handOffOrIngest(held) {
             case .handedOff:
                 return
@@ -546,6 +567,20 @@ final class RecoveryLatch: Sendable {
         }
     }
 
+    /// Adopts a background-time hold taken by an in-flight recovery inbox scan so `LaunchSequence`
+    /// releases it when recovery completes, fails, or is skipped, without forcing an extra catch-up.
+    func adoptWatchHold(_ hold: any BackgroundTimeRelease) -> Bool {
+        state.withLock { state in
+            switch state.phase {
+            case .notYet, .ran:
+                state.watchHolds.append(hold)
+                return true
+            case .ended, .skippedByBreaker, .failed:
+                return false
+            }
+        }
+    }
+
     /// Whether an event may ingest now. Before recovery has ended it may not, and the event is
     /// kept for `end()` to answer: the two are one step under the lock, so no event falls
     /// between them.
@@ -611,6 +646,108 @@ private final class LaunchSequenceBox: Sendable {
 
     var value: LaunchSequence {
         stored.withLock { $0! }  // Set in the composition's initialiser, before anyone can ask.
+    }
+}
+
+/// Weak reference to `InboxIngest` for write-time background-hold guards, avoiding a retain cycle.
+private final class WeakIngestBox: Sendable {
+    private struct WeakRef {
+        weak var value: InboxIngest?
+    }
+
+    private let stored = Mutex<WeakRef>(WeakRef())
+
+    func set(_ ingest: InboxIngest) { stored.withLock { $0.value = ingest } }
+
+    var value: InboxIngest? { stored.withLock { $0.value } }
+}
+
+/// Ref-counted background-time hold shared across Watch delivery, launch recovery, and inbox
+/// ingest writes. Acquires one underlying `BackgroundTimeHold` on 0 -> 1 and releases it once
+/// when every issued token has been released.
+actor WatchIngestHolds {
+    final class Token: BackgroundTimeRelease {
+        private let holds: WatchIngestHolds
+        private let released = Mutex(false)
+
+        fileprivate init(holds: WatchIngestHolds) {
+            self.holds = holds
+        }
+
+        func release() async {
+            let first = released.withLock { already -> Bool in
+                if already { return false }
+                already = true
+                return true
+            }
+            guard first else { return }
+            await holds.releaseOne()
+        }
+    }
+
+    private let backgroundTime: any BackgroundTimeHold
+    private let name: String
+    private var activeCount = 0
+    private var held: (any BackgroundTimeRelease)?
+    private var acquiring: Task<any BackgroundTimeRelease, Never>?
+
+    init(_ backgroundTime: any BackgroundTimeHold, name: String = LiveComposition.watchIngestHold) {
+        self.backgroundTime = backgroundTime
+        self.name = name
+    }
+
+    func acquire() async -> Token {
+        activeCount += 1
+        if held == nil {
+            let task: Task<any BackgroundTimeRelease, Never>
+            if let existing = acquiring {
+                task = existing
+            } else {
+                let backgroundTime = self.backgroundTime
+                let name = self.name
+                let created = Task { await backgroundTime.hold(name) }
+                acquiring = created
+                task = created
+            }
+            let release = await task.value
+            if acquiring == task {
+                acquiring = nil
+                if activeCount > 0 {
+                    held = release
+                } else {
+                    await release.release()
+                }
+            }
+        }
+        return Token(holds: self)
+    }
+
+    /// Ensures a scan-scoped background hold is active before the first asset move or store write
+    /// of an inbox scan, even if recovery or a foreground scan started before the Watch handler
+    /// acquired its own hold or another short-lived hold is about to release.
+    func ensureHeldForScan(recoveryLatch: RecoveryLatch, ingest: InboxIngest) async {
+        let token = await acquire()
+        if recoveryLatch.adoptWatchHold(token) {
+            return
+        }
+        guard recoveryLatch.current == .ended else {
+            await token.release()
+            return
+        }
+        Task {
+            _ = await ingest.ingestAllInLaunchOrder()
+            await token.release()
+        }
+    }
+
+    fileprivate func releaseOne() async {
+        guard activeCount > 0 else { return }
+        activeCount -= 1
+        guard activeCount == 0 else { return }
+        if let current = held {
+            held = nil
+            await current.release()
+        }
     }
 }
 
