@@ -189,16 +189,16 @@
         func activate(_ launch: FakeLinkTransport) {
             let id = launch.id
             let activation = state.withLock {
-                state -> ([CheckedContinuation<LinkSessionState, Never>], LinkSessionState, Bool)? in
+                state -> ([CheckedContinuation<LinkSessionState, Never>], LinkSessionState)? in
                 guard state.launches[launch.side] === launch else { return nil }
                 guard state.activated.insert(id).inserted else { return nil }
                 let waiters = state.activationWaiters.removeValue(forKey: id) ?? []
-                return (waiters, state.sessions[launch.side] ?? .inactive, true)
+                return (waiters, state.sessions[launch.side] ?? .inactive)
             }
-            guard let (waiters, session, current) = activation else { return }
+            guard let (waiters, session) = activation else { return }
             for waiter in waiters { waiter.resume(returning: session) }
             // What finished while the app was not running arrives straight after activation.
-            if current, !holdsEvents { releaseHeld(launch.side) }
+            if !holdsEvents { releaseHeld(launch.side) }
         }
 
         func waitForActivation(_ launch: FakeLinkTransport) async -> LinkSessionState {

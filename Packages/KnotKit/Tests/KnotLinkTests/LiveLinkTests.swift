@@ -128,9 +128,34 @@ import Testing
         #expect(!layer.exists(harness.locations.inboxPayload(newerCapture, kind: .voice)))
         #expect(!layer.exists(harness.locations.inboxManifest(newerCapture)))
 
+        // Wrapper FileLayer around PosixFileLayer must still enforce the bound without calling layer.read.
+        struct RefusingReadLayer: FileLayer {
+            let base = PosixFileLayer()
+            func createFolder(_ url: URL) throws(KnotError) { try base.createFolder(url) }
+            func write(_ data: Data, to url: URL) throws(KnotError) { try base.write(data, to: url) }
+            func syncFile(_ url: URL) throws(KnotError) { try base.syncFile(url) }
+            func rename(_ source: URL, to destination: URL) throws(KnotError) {
+                try base.rename(source, to: destination)
+            }
+            func syncFolder(_ url: URL) throws(KnotError) { try base.syncFolder(url) }
+            func remove(_ url: URL) throws(KnotError) { try base.remove(url) }
+            func read(_ url: URL) throws(KnotError) -> Data {
+                Issue.record("Oversized file should never fall back to unbounded layer.read")
+                throw KnotError.writeFailed
+            }
+            func exists(_ url: URL) -> Bool { base.exists(url) }
+            func entryKind(_ url: URL) -> FileEntryKind? { base.entryKind(url) }
+            func contents(of folder: URL) throws(KnotError) -> [String] { try base.contents(of: folder) }
+        }
+        let wrappedReceiver = WatchInboxReceiver(
+            locations: harness.locations, layer: RefusingReadLayer(), log: KnotLog(.link, sink: log))
+        #expect(wrappedReceiver.receive(ReceivedFile(url: sparse, manifest: try manifest.encoded())) == .rejected)
+        #expect(wrappedReceiver.receive(ReceivedFile(url: sparse, manifest: newerManifest)) == .rejected)
+
         #expect(
             log.lines("watch_inbox_payload_too_large").map(\.fields) == [
                 [.capture(capture)], [.capture(declaredOversized.captureID)], [.capture(newerCapture)],
+                [.capture(capture)], [.capture(newerCapture)],
             ])
     }
 

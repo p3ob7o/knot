@@ -69,9 +69,15 @@ final class WatchInboxReceiver: Sendable {
             log.capture(capture, "watch_inbox_invalid_manifest", level: .error)
             return .rejected
         }
-        if let declared = manifest.payloadByteCount, declared < 0 || declared > maxPayloadBytes {
-            log.capture(capture, "watch_inbox_payload_too_large", level: .error)
-            return .rejected
+        if let declared = manifest.payloadByteCount {
+            if declared < 0 {
+                log.capture(capture, "watch_inbox_invalid_manifest", level: .error)
+                return .rejected
+            }
+            if declared > maxPayloadBytes {
+                log.capture(capture, "watch_inbox_payload_too_large", level: .error)
+                return .rejected
+            }
         }
         let counter = locations.sharedRoot.appending(path: "WatchMismatchCounts", directoryHint: .isDirectory)
             .appending(path: capture.description, directoryHint: .notDirectory)
@@ -120,11 +126,12 @@ final class WatchInboxReceiver: Sendable {
         }
     }
 
-    /// Reads at most `maxPayloadBytes` from `url`. Returns `nil` when the file is larger,
-    /// checking file size before allocating on POSIX layers so corrupted oversized files cannot
-    /// exhaust background memory.
+    /// Reads at most `maxPayloadBytes` from `url`. Returns `nil` when the file is larger.
+    /// Any real file on disk is size-checked with `fstat` and streamed in 1 MiB chunks before
+    /// allocation, regardless of the destination `FileLayer`, so wrapper layers cannot bypass
+    /// the memory bound. Virtual test layers without a backing path fall back to `layer.read`.
     private func readBounded(_ url: URL, capture: CaptureID) throws(KnotError) -> Data? {
-        guard layer is PosixFileLayer else {
+        guard FileManager.default.fileExists(atPath: url.path) else {
             let data = try layer.read(url)
             return Int64(data.count) <= maxPayloadBytes ? data : nil
         }
@@ -142,9 +149,19 @@ final class WatchInboxReceiver: Sendable {
             }
             return data
         } catch {
-            let number = ((error as NSError).domain == NSPOSIXErrorDomain) ? Int32((error as NSError).code) : EIO
-            throw KnotError.writeFailed.with(ErrorContext(captureID: capture, posixError: number))
+            throw KnotError.writeFailed.with(ErrorContext(captureID: capture, posixError: Self.posixError(from: error)))
         }
+    }
+
+    private static func posixError(from error: any Error) -> Int32 {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain { return Int32(nsError.code) }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+            underlying.domain == NSPOSIXErrorDomain
+        {
+            return Int32(underlying.code)
+        }
+        return EIO
     }
 
     private func clearCounter(_ url: URL, capture: CaptureID) {

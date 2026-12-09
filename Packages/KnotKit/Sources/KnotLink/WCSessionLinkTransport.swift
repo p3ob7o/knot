@@ -1,3 +1,6 @@
+import Foundation
+import KnotCore
+
 /// The ordered acknowledgements waiting for a session's activation callback.
 struct PendingLinkMessages {
     enum Action: Equatable {
@@ -27,11 +30,18 @@ struct PendingLinkMessages {
         defer { messages.removeAll() }
         return messages
     }
+
+    /// Resolves the best available capture ID for receipt error logs, preferring the manifest.
+    static func captureID(fromManifest manifest: Data, fallback envelope: CaptureID?) -> CaptureID? {
+        do {
+            return try CaptureManifest.decode(manifest).captureID
+        } catch {
+            return error.context.captureID ?? envelope
+        }
+    }
 }
 
 #if os(iOS) || os(watchOS)
-    import Foundation
-    import KnotCore
     import Synchronization
     import WatchConnectivity
 
@@ -252,7 +262,8 @@ struct PendingLinkMessages {
                     return
                 }
                 guard let receive = storage.withLock({ $0.receive }) else {
-                    logReceipt(capture, "watch_file_missing_receiver", level: .error)
+                    let resolved = PendingLinkMessages.captureID(fromManifest: bytes, fallback: capture)
+                    logReceipt(resolved, "watch_file_missing_receiver", level: .error)
                     return
                 }
                 if let message = receive(ReceivedFile(url: file.fileURL, manifest: bytes, metadataCaptureID: capture)) {
