@@ -90,6 +90,7 @@ targets:
       - Sources/HotkeyGesture.swift
       - Sources/MacCaptureCoordinator.swift
       - Sources/MainWindowLifecycle.swift
+      - Sources/MainWindowTitle.swift
       - Sources/RecentlyDeletedUndo.swift
     settings:
       base:
