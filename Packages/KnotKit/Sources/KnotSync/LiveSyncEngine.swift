@@ -19,6 +19,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     private let notes: any NoteStore
     private let clock: any WallClock
     private let updates: SyncStatusUpdates
+    private let checkStoreChange: (@Sendable () async -> Bool)?
     private var run: Run?
     private var stopping: (id: UUID, task: Task<Void, Never>)?
     private var settingsWatch: Task<Void, Never>?
@@ -72,7 +73,8 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
     init(
         signed: SignedCloudConfiguration, store: @escaping @Sendable () throws(KnotError) -> SyncRepository,
         local: any AssetFetcher, files: any AssetStore, settings: any SettingsStore, notes: any NoteStore,
-        clock: any WallClock, log: KnotLog = KnotLog(.sync)
+        clock: any WallClock, log: KnotLog = KnotLog(.sync),
+        checkStoreChange: (@Sendable () async -> Bool)? = nil
     ) {
         self.signed = signed
         self.store = store
@@ -82,6 +84,7 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         self.notes = notes
         self.clock = clock
         self.updates = SyncStatusUpdates(log: log)
+        self.checkStoreChange = checkStoreChange
     }
 
     deinit {
@@ -119,12 +122,38 @@ actor LiveSyncEngine: SyncEngine, AssetFetcher {
         diagnostics.pending > diagnostics.recordTooLarge
     }
 
+    static func shouldWakeForStoreChange(
+        repository: SyncRepository, generation: () async -> SyncGeneration?
+    ) async -> Bool {
+        let diagnostics: SyncDiagnostics
+        do {
+            diagnostics = try await repository.diagnostics()
+        } catch {
+            // Diagnostics count pending rows before a zone is bound. A read failure still wakes sync.
+            return true
+        }
+        if shouldWakeForStoreChange(diagnostics) { return true }
+        guard let current = await generation() else { return false }
+        do {
+            return try await !repository.pendingAttachmentRemovals(generation: current).isEmpty
+        } catch  where error.code == KnotError.cancelled.code {
+            return await generation() != current
+        } catch {
+            return true
+        }
+    }
+
     private func storeChanged(counter: Int64) async {
-        guard let run else { return }
-        // Diagnostics count pending rows before a zone is bound. A read failure still wakes sync.
-        if let diagnostics = try? await run.repository.diagnostics(), !Self.shouldWakeForStoreChange(diagnostics) {
+        if let checkStoreChange {
+            guard await checkStoreChange() else { return }
+            wake(.storeChange(counter: counter))
             return
         }
+        guard let run else { return }
+        guard
+            await Self.shouldWakeForStoreChange(
+                repository: run.repository, generation: { await run.core.generation })
+        else { return }
         guard self.run?.id == run.id else { return }
         wake(.storeChange(counter: counter))
     }

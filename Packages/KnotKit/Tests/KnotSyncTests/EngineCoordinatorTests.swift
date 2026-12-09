@@ -129,6 +129,59 @@ struct EngineCoordinatorTests {
         await expectSyncError(.syncTransient) { try await coordinator.endFetch(operationError: nil) }
     }
 
+    @Test(arguments: [false, true])
+    func aLaterScheduledFetchCannotLeakIntoACoalescedCompletion(inventory: Bool) async throws {
+        let wakes = Mutex<[SyncWakeCause]>([])
+        let receivedRecords = Mutex(0)
+        let receivedStates = Mutex<[Data]>([])
+        let coordinator = makeCoordinator { cause in wakes.withLock { $0.append(cause) } }
+        let note = Note(id: NoteID(uuid: UUID()), createdAt: Date(timeIntervalSinceReferenceDate: 11))
+        let record = try WireRecord(.note(note)).cloudRecord()
+
+        // Case 1: scheduled fetch B starts after A completed and delivers records/state before endFetch.
+        try await coordinator.startFetch(inventory: inventory) { event in
+            switch event {
+            case .batch(let batch, _): receivedRecords.withLock { $0 += batch.count }
+            case .inventoryRemovals: break
+            case .state(let state): receivedStates.withLock { $0.append(state) }
+            }
+        }
+        await coordinator.beganFetch(scheduled: true)
+        if inventory { await coordinator.finishedZone(WireZone.stream.cloudID, failure: nil) }
+        await coordinator.finishedFetch(scheduled: true, streamHasChanges: false)
+
+        await coordinator.beganFetch(scheduled: true)
+        await coordinator.receivedRecords([(record, note.createdAt)], deleted: [])
+        await coordinator.receivedState(Data([9]))
+        await expectSyncError(.syncTransient) { try await coordinator.endFetch(operationError: nil) }
+        #expect(receivedRecords.withLock { $0 } == 0)
+        #expect(receivedStates.withLock { $0 }.isEmpty)
+        #expect(wakes.withLock { $0 } == [.recordsWithoutReceiver])
+        #expect(await coordinator.needsReplay())
+
+        // Case 2: scheduled fetch B is still in flight with no batch yet when endFetch runs.
+        let activeSecond = makeCoordinator()
+        try await activeSecond.startFetch(inventory: inventory) { _ in }
+        await activeSecond.beganFetch(scheduled: true)
+        if inventory { await activeSecond.finishedZone(WireZone.stream.cloudID, failure: nil) }
+        await activeSecond.finishedFetch(scheduled: true, streamHasChanges: false)
+        await activeSecond.beganFetch(scheduled: true)
+        await expectSyncError(.syncTransient) { try await activeSecond.endFetch(operationError: nil) }
+        #expect(await activeSecond.needsReplay())
+
+        // Case 3: for inventory, a later scheduled fetch cannot satisfy streamFinished for A.
+        if inventory {
+            let lateZone = makeCoordinator()
+            try await lateZone.startFetch(inventory: true) { _ in }
+            await lateZone.beganFetch(scheduled: true)
+            await lateZone.finishedFetch(scheduled: true, streamHasChanges: false)
+            await lateZone.beganFetch(scheduled: true)
+            await lateZone.finishedZone(WireZone.stream.cloudID, failure: nil)
+            await lateZone.finishedFetch(scheduled: true, streamHasChanges: false)
+            await expectSyncError(.syncFinal) { try await lateZone.endFetch(operationError: nil) }
+        }
+    }
+
     @Test func unconsumedScheduledChangesRequireReplayBeforePersistingState() async throws {
         let coordinator = makeCoordinator()
         await coordinator.beganFetch(scheduled: true)

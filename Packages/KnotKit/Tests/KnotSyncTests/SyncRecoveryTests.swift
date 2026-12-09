@@ -103,6 +103,48 @@ import Testing
         #expect(LiveSyncEngine.shouldWakeForStoreChange(mixed))
     }
 
+    @Test func aDueAttachmentRemovalStillWakesSyncWhenChangeLogIsEmpty() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let id: CaptureID = replica.ids.make()
+        let assetID: AssetID = replica.ids.make()
+        let file = try await replica.store.assets.place(Data([0x22, 0x33]), as: assetID, kind: .audio)
+        let asset = Asset(
+            id: assetID, segmentID: SegmentID(id), kind: .audio, byteCount: file.byteCount, sha256: file.sha256)
+        _ = try await replica.notes.record(
+            NewCapture(
+                id: id, kind: .voice, origin: .init(source: .device(replica.store.database.deviceID), surface: .app),
+                launchID: replica.ids.make(), placement: .newNote, startedAt: replica.clock.now(),
+                endedAt: replica.clock.now(), body: .file(asset, duration: .seconds(1)), revision: 1))
+        try await replica.sync()
+        let generation = try await replica.fence()
+        let repository = replica.store.sync
+        try await repository.beginAttachmentUpload(asset, generation: generation)
+        try await replica.edit(asset.segmentID, "Retain synthetic transcript")
+        _ = try await replica.notes.removeRecording(of: asset.segmentID)
+        // Acknowledge the edited segment without removing the orphaned attachment in iCloud,
+        // reproducing a recording removal right after a pass scanned for removals.
+        let send = try await repository.beginSend(generation: generation)
+        let pending = try await repository.nextPendingRecords(send: send, generation: generation) { _ in
+            .include(fieldBytes: 0)
+        }
+        try await repository.recordSentBatch(
+            pending.map {
+                SyncSentRecord($0, outcome: .saved(systemFields: Data([1]), serverDate: replica.clock.now()))
+            },
+            send: send, generation: generation)
+        try await repository.endSend(send, generation: generation)
+
+        #expect(try await repository.diagnostics().pending == 0)
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation) == [assetID])
+        #expect(await LiveSyncEngine.shouldWakeForStoreChange(repository: repository, generation: { generation }))
+
+        try await repository.finishAttachmentRemoval(assetID, cloudRecordMissing: false, generation: generation)
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation).isEmpty)
+        #expect(!(await LiveSyncEngine.shouldWakeForStoreChange(repository: repository, generation: { generation })))
+    }
+
     /// segment-record-arrives-before-its-note
     @Test("segment-record-arrives-before-its-note", .tags(.named))
     func keepsWaitingAcrossAZoneFailure() async throws {

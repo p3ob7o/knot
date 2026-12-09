@@ -120,7 +120,7 @@ actor EngineCoordinator {
     func receivedRecords(_ records: [(record: CKRecord, serverDate: Date?)], deleted: [WireAddress]) async {
         guard valid else { return }
         let deletions = deleted.filter { $0.zone == .stream }
-        guard let fetch, !fetch.finished else {
+        guard let fetch, !fetch.finished, !fetch.coalescedScheduledFinished else {
             if !deletions.isEmpty || records.contains(where: { $0.record.recordID.zoneID == WireZone.stream.cloudID }) {
                 replayRequired = true
                 wake(.recordsWithoutReceiver)
@@ -146,6 +146,7 @@ actor EngineCoordinator {
 
     func receivedState(_ state: Data) async {
         guard valid, !replayRequired, stateFailure == nil, fetch?.failure == nil else { return }
+        if let fetch, fetch.coalescedScheduledFinished, scheduledFetchCount > 0 { return }
         do throws(KnotError) {
             if let fetch {
                 try await fetch.receive(.state(state))
@@ -158,11 +159,12 @@ actor EngineCoordinator {
     }
 
     func finishedZone(_ zone: CKRecordZone.ID, failure: KnotError?) {
-        guard valid, zone == WireZone.stream.cloudID, fetch != nil else { return }
+        guard valid, zone == WireZone.stream.cloudID, let fetch, !fetch.finished, !fetch.coalescedScheduledFinished
+        else { return }
         if let failure {
-            if fetch?.failure == nil { fetch?.failure = failure }
+            if fetch.failure == nil { self.fetch?.failure = failure }
         } else {
-            fetch?.streamFinished = true
+            self.fetch?.streamFinished = true
         }
     }
 
@@ -171,7 +173,7 @@ actor EngineCoordinator {
         if scheduled {
             if scheduledFetchCount > 0 { scheduledFetchCount -= 1 }
             // CloudKit may satisfy the manual request with a scheduled fetch.
-            // Keep the receiver open in case CloudKit starts a manual fetch next.
+            // Close intake until an explicit manual fetch starts and reopens it.
             if !manualFetchActive { fetch?.coalescedScheduledFinished = true }
             if replayRequired || streamHasChanges { wake(.scheduledFetchReplay) }
         } else {
@@ -191,6 +193,9 @@ actor EngineCoordinator {
         if replayRequired { throw .syncTransient }
         if let operationError, operationError.code == KnotError.syncUnknownItem.code { throw operationError }
         if let failure = fetch?.failure ?? operationError { throw failure }
+        if let fetch, !fetch.finished, fetch.coalescedScheduledFinished, scheduledFetchCount > 0 {
+            throw .syncTransient
+        }
         guard let fetch, fetch.finished || fetch.coalescedScheduledFinished, !fetch.inventory || fetch.streamFinished
         else { throw .syncFinal }
         complete = true

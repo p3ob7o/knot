@@ -265,11 +265,14 @@ import Testing
         #expect(report.lastFailure?.at == clock.now())
     }
 
-    @Test func settingsAndForegroundLogTheirWakeSources() async throws {
+    @Test func monitorAndForegroundLogTheirWakeSources() async throws {
         let sink = Sink()
         let clock = FakeClock(SimulatedCloud.epoch)
+        let ids = SeededIDGenerator(seed: 29, clock: clock)
+        let notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: ids.make())
         let settings = InMemorySettingsStore()
         let ports = AppEnvironment.unavailable
+        let shouldWake = Mutex(false)
         let signed = try #require(
             SignedCloudConfiguration(
                 identifier: "iCloud.synthetic.knot",
@@ -280,18 +283,46 @@ import Testing
                 ]))
         let engine = LiveSyncEngine(
             signed: signed, store: { () throws(KnotError) in throw .storeNotOpen },
-            local: ports.fetcher, files: ports.assets, settings: settings, notes: ports.notes, clock: clock,
-            log: KnotLog(.sync, sink: sink))
+            local: ports.fetcher, files: ports.assets, settings: settings, notes: notes, clock: clock,
+            log: KnotLog(.sync, sink: sink), checkStoreChange: { shouldWake.withLock { $0 } })
         await engine.monitor()
+        let now = clock.now()
+        // First change is suppressed by the store-change filter.
+        _ = try await notes.record(
+            NewCapture(
+                id: ids.make(), kind: .typed, origin: CaptureOrigin(source: .cli, surface: .app), launchID: ids.make(),
+                placement: .newNote, startedAt: now, endedAt: now, body: .text("Synthetic suppressed capture"),
+                revision: 1))
+        let suppressedCursor = try await notes.cursor()
+        // Wait for the settings wake after the suppressed store change so the filter has run.
         var changed = Settings.defaults
         changed.cleanupEnabled.toggle()
         try await settings.save(changed)
+        let sawSettings = await SuiteWait.value("the settings wake after suppressed change") {
+            for await record in sink.events.stream
+            where record.line == "sync_wake cause=settings_change pass_running=false" {
+                return true
+            }
+            return false
+        }
+        #expect(sawSettings == true)
+        #expect(
+            !sink.records.contains {
+                $0.line == "sync_wake cause=store_change pass_running=false store_counter=\(suppressedCursor.counter)"
+            })
+
+        shouldWake.withLock { $0 = true }
+        _ = try await notes.record(
+            NewCapture(
+                id: ids.make(), kind: .typed, origin: CaptureOrigin(source: .cli, surface: .app), launchID: ids.make(),
+                placement: .newNote, startedAt: now, endedAt: now, body: .text("Synthetic wake capture"), revision: 1))
+        let cursor = try await notes.cursor()
         await KnotSyncLive.appCameForward(engine)
         let expected: Set<String> = [
-            "sync_wake cause=settings_change pass_running=false",
+            "sync_wake cause=store_change pass_running=false store_counter=\(cursor.counter)",
             "sync_wake cause=app_foreground pass_running=false",
         ]
-        let observed = await SuiteWait.value("the settings and foreground wakes") {
+        let observed = await SuiteWait.value("the store and foreground wakes") {
             var remaining = expected
             for await record in sink.events.stream {
                 remaining.remove(record.line)
@@ -302,13 +333,6 @@ import Testing
         await engine.close()
         #expect(observed == true)
         #expect(sink.records.allSatisfy { $0.category == .sync && $0.level == .notice })
-    }
-
-    @Test func storeChangeWakeLogsTheCounter() {
-        let sink = Sink()
-        let updates = SyncStatusUpdates(log: KnotLog(.sync, sink: sink))
-        updates.recordWake(.storeChange(counter: 42))
-        #expect(sink.records.map(\.line) == ["sync_wake cause=store_change pass_running=false store_counter=42"])
     }
 
     @Test func scheduledTransportWakesHaveDistinctCausesWhilePassIsRunning() async throws {
