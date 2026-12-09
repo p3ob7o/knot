@@ -151,6 +151,13 @@ import Testing
             locations: harness.locations, layer: RefusingReadLayer(), log: KnotLog(.link, sink: log))
         #expect(wrappedReceiver.receive(ReceivedFile(url: sparse, manifest: try manifest.encoded())) == .rejected)
         #expect(wrappedReceiver.receive(ReceivedFile(url: sparse, manifest: newerManifest)) == .rejected)
+        // Even when the URL does not exist on disk (e.g. a virtual/remapped path), the default
+        // reader never falls back to unbounded layer.read.
+        let unmapped = harness.root.appending(path: "missing-virtual.m4a", directoryHint: .notDirectory)
+        #expect(wrappedReceiver.receive(ReceivedFile(url: unmapped, manifest: try manifest.encoded())) == .rejected)
+        let readFailed = try #require(log.lines("watch_inbox_read_failed").last)
+        #expect(readFailed.fields.contains(.capture(capture)))
+        #expect(readFailed.fields.contains(.number("errno", Int(ENOENT))))
 
         #expect(
             log.lines("watch_inbox_payload_too_large").map(\.fields) == [
@@ -355,7 +362,12 @@ import Testing
         try DurableFile(layer: layer, root: source).place(data, at: url)
         layer.denyOpening(source)
 
-        let receiver = WatchInboxReceiver(locations: locations, layer: layer)
+        let receiver = WatchInboxReceiver(
+            locations: locations, layer: layer,
+            readSource: { url, limit, _ throws(KnotError) in
+                let bytes = try layer.read(url)
+                return Int64(bytes.count) <= limit ? bytes : nil
+            })
         try #require(receiver.receive(ReceivedFile(url: url, manifest: encoded)) == .verified(manifest.captureID))
         layer.cutPower()
         #expect(try layer.read(url) == data)

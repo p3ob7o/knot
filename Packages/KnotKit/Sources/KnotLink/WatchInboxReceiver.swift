@@ -16,21 +16,26 @@ final class WatchInboxReceiver: Sendable {
         case rejected
     }
 
+    typealias SourceReader = @Sendable (URL, Int64, CaptureID) throws(KnotError) -> Data?
+
     private let locations: StoreLocations
     private let layer: any FileLayer
     private let files: DurableFile
     private let receiptLock = Mutex(())
     private let log: KnotLog
     private let maxPayloadBytes: Int64
+    private let readSource: SourceReader
 
     init(
         locations: StoreLocations, layer: any FileLayer, log: KnotLog = KnotLog(.link),
-        maxPayloadBytes: Int64 = WatchInboxReceiver.defaultMaxPayloadBytes
+        maxPayloadBytes: Int64 = WatchInboxReceiver.defaultMaxPayloadBytes,
+        readSource: @escaping SourceReader = WatchInboxReceiver.readBoundedFile
     ) {
         self.locations = locations
         self.layer = layer
         self.log = log
         self.maxPayloadBytes = maxPayloadBytes
+        self.readSource = readSource
         files = DurableFile(layer: layer, root: locations.sharedRoot)
     }
 
@@ -69,15 +74,9 @@ final class WatchInboxReceiver: Sendable {
             log.capture(capture, "watch_inbox_invalid_manifest", level: .error)
             return .rejected
         }
-        if let declared = manifest.payloadByteCount {
-            if declared < 0 {
-                log.capture(capture, "watch_inbox_invalid_manifest", level: .error)
-                return .rejected
-            }
-            if declared > maxPayloadBytes {
-                log.capture(capture, "watch_inbox_payload_too_large", level: .error)
-                return .rejected
-            }
+        if let declared = manifest.payloadByteCount, declared > maxPayloadBytes {
+            log.capture(capture, "watch_inbox_payload_too_large", level: .error)
+            return .rejected
         }
         let counter = locations.sharedRoot.appending(path: "WatchMismatchCounts", directoryHint: .isDirectory)
             .appending(path: capture.description, directoryHint: .notDirectory)
@@ -126,25 +125,23 @@ final class WatchInboxReceiver: Sendable {
         }
     }
 
-    /// Reads at most `maxPayloadBytes` from `url`. Returns `nil` when the file is larger.
-    /// Any real file on disk is size-checked with `fstat` and streamed in 1 MiB chunks before
-    /// allocation, regardless of the destination `FileLayer`, so wrapper layers cannot bypass
-    /// the memory bound. Virtual test layers without a backing path fall back to `layer.read`.
     private func readBounded(_ url: URL, capture: CaptureID) throws(KnotError) -> Data? {
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            let data = try layer.read(url)
-            return Int64(data.count) <= maxPayloadBytes ? data : nil
-        }
+        try readSource(url, maxPayloadBytes, capture)
+    }
+
+    /// Reads at most `limit` bytes from a disk-backed file. Returns `nil` when the file is
+    /// larger, checking size with `fstat` and streaming in 1 MiB chunks before allocation.
+    static func readBoundedFile(_ url: URL, limit: Int64, capture: CaptureID) throws(KnotError) -> Data? {
         do {
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
             var info = stat()
-            if fstat(handle.fileDescriptor, &info) == 0, info.st_size > maxPayloadBytes {
+            if fstat(handle.fileDescriptor, &info) == 0, info.st_size > limit {
                 return nil
             }
             var data = Data()
             while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-                if Int64(data.count) + Int64(chunk.count) > maxPayloadBytes { return nil }
+                if Int64(data.count) + Int64(chunk.count) > limit { return nil }
                 data.append(chunk)
             }
             return data
