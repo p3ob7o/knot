@@ -493,7 +493,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 enum MainWindowOpener {
     /// The main window's title, which is also its item in the Window menu.
-    static let title = "Knot"
+    static let title = MainWindowTitle.resolve(
+        infoDictionary: Bundle.main.infoDictionary, flavour: LiveConfiguration.currentFlavour())
     /// The scene's ID. It names the window's saved frame, which the system writes into the
     /// standard defaults domain, so it carries the `v1.` prefix (docs/architecture.md §7).
     static let sceneID = "v1.main"

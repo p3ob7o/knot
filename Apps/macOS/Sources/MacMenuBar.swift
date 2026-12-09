@@ -25,10 +25,10 @@ final class MacMenuBar: NSObject, NSMenuDelegate {
         hotkeyItem.isHidden = true
         menu.addItem(hotkeyItem)
         menu.addItem(makeItem("New note", #selector(newNoteFromMenu)))
-        menu.addItem(makeItem("Open Knot", #selector(openFromMenu)))
+        menu.addItem(makeItem("Open \(MainWindowOpener.title)", #selector(openFromMenu)))
         menu.addItem(makeItem("Settings…", #selector(settingsFromMenu), key: ","))
         menu.addItem(.separator())
-        menu.addItem(makeItem("Quit Knot", #selector(quitFromMenu), key: "q"))
+        menu.addItem(makeItem("Quit \(MainWindowOpener.title)", #selector(quitFromMenu), key: "q"))
         item.menu = menu
     }
 
@@ -49,7 +49,8 @@ final class MacMenuBar: NSObject, NSMenuDelegate {
         image?.isTemplate = true
         image?.size = NSSize(width: 16, height: 16)
         item.button?.image = image
-        item.button?.setAccessibilityLabel(recording ? "Knot, recording" : "Knot")
+        item.button?.setAccessibilityLabel(
+            recording ? "\(MainWindowOpener.title), recording" : MainWindowOpener.title)
     }
 
     private func makeItem(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
