@@ -39,10 +39,110 @@ import Testing
         let b = try sim.replica(1)
         let receipt = try await a.capture("Synthetic remote note")
         try await a.sync()
+        let beforeFetch = try await b.notes.cursor()
+        await b.transport.afterNextFetchBatch { () throws(KnotError) in
+            let diagnostics = try await b.store.sync.diagnostics()
+            #expect(diagnostics.pending == 0)
+            #expect(!LiveSyncEngine.shouldWakeForStoreChange(diagnostics))
+        }
         try await b.sync()
+        #expect(try await b.notes.cursor().counter > beforeFetch.counter)
         #expect(try await b.notes.note(receipt.noteID)?.isShown == true)
         #expect(await b.transport.operations() == [.fetch(inventory: true)])
         #expect(try await b.store.sync.diagnostics().pending == 0)
+    }
+
+    @Test func aDraftCheckpointWakesSyncOnlyOnceFinalizedEvenBeforeZoneBinding() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let repository = replica.store.sync
+        let draft = NewCapture(
+            id: replica.ids.make(), kind: .typed,
+            origin: CaptureOrigin(source: .device(replica.store.database.deviceID), surface: .app),
+            launchID: replica.ids.make(), placement: .newNote, startedAt: replica.clock.now(),
+            body: .text("Synthetic draft"), revision: 1)
+        let receipt = try await replica.notes.record(draft)
+        let segment = try #require(receipt.segmentIDs.first)
+        let beforeCheckpoint = try await replica.notes.cursor()
+        let text = "Synthetic draft checkpoint"
+        _ = try await replica.notes.checkpoint(CaptureCheckpoint(captureID: draft.id, text: text, revision: 2))
+        #expect(try await replica.notes.segment(segment)?.segment.state == .typed(.draft))
+        #expect(try await replica.notes.cursor().counter > beforeCheckpoint.counter)
+        let draftDiagnostics = try await repository.diagnostics()
+        #expect(draftDiagnostics.pending == 0)
+        #expect(!LiveSyncEngine.shouldWakeForStoreChange(draftDiagnostics))
+
+        _ = try await replica.notes.end(
+            CaptureEnd(captureID: draft.id, endedAt: replica.clock.now(), outcome: .stored(.text(text)), revision: 3))
+        #expect(try await repository.sendableWorkCount() == 0)
+        let finalizedDiagnostics = try await repository.diagnostics()
+        #expect(finalizedDiagnostics.pending > 0)
+        #expect(LiveSyncEngine.shouldWakeForStoreChange(finalizedDiagnostics))
+    }
+
+    @Test func isolatedOversizeAloneDoesNotWakeSync() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let receipt = try await replica.capture("Synthetic record that the transport rejects as oversized")
+        let segment = try #require(receipt.segmentIDs.first)
+        await replica.transport.rejectOversized(WireAddress(.segment, segment.description))
+        try await replica.sync()
+
+        let repository = replica.store.sync
+        let isolated = try await repository.diagnostics()
+        #expect(isolated.pending == 1)
+        #expect(isolated.recordTooLarge == isolated.pending)
+        #expect(!LiveSyncEngine.shouldWakeForStoreChange(isolated))
+
+        _ = try await replica.capture("Synthetic sendable record")
+        let mixed = try await repository.diagnostics()
+        #expect(mixed.recordTooLarge == isolated.recordTooLarge)
+        #expect(mixed.pending > mixed.recordTooLarge)
+        #expect(LiveSyncEngine.shouldWakeForStoreChange(mixed))
+    }
+
+    @Test func aDueAttachmentRemovalStillWakesSyncWhenChangeLogIsEmpty() async throws {
+        let sim = try ReplicaSimulation()
+        defer { sim.close() }
+        let replica = try sim.replica(0)
+        let id: CaptureID = replica.ids.make()
+        let assetID: AssetID = replica.ids.make()
+        let file = try await replica.store.assets.place(Data([0x22, 0x33]), as: assetID, kind: .audio)
+        let asset = Asset(
+            id: assetID, segmentID: SegmentID(id), kind: .audio, byteCount: file.byteCount, sha256: file.sha256)
+        _ = try await replica.notes.record(
+            NewCapture(
+                id: id, kind: .voice, origin: .init(source: .device(replica.store.database.deviceID), surface: .app),
+                launchID: replica.ids.make(), placement: .newNote, startedAt: replica.clock.now(),
+                endedAt: replica.clock.now(), body: .file(asset, duration: .seconds(1)), revision: 1))
+        try await replica.sync()
+        let generation = try await replica.fence()
+        let repository = replica.store.sync
+        try await repository.beginAttachmentUpload(asset, generation: generation)
+        try await replica.edit(asset.segmentID, "Retain synthetic transcript")
+        _ = try await replica.notes.removeRecording(of: asset.segmentID)
+        // Acknowledge the edited segment without removing the orphaned attachment in iCloud,
+        // reproducing a recording removal right after a pass scanned for removals.
+        let send = try await repository.beginSend(generation: generation)
+        let pending = try await repository.nextPendingRecords(send: send, generation: generation) { _ in
+            .include(fieldBytes: 0)
+        }
+        try await repository.recordSentBatch(
+            pending.map {
+                SyncSentRecord($0, outcome: .saved(systemFields: Data([1]), serverDate: replica.clock.now()))
+            },
+            send: send, generation: generation)
+        try await repository.endSend(send, generation: generation)
+
+        #expect(try await repository.diagnostics().pending == 0)
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation) == [assetID])
+        #expect(await LiveSyncEngine.shouldWakeForStoreChange(repository: repository, generation: { generation }))
+
+        try await repository.finishAttachmentRemoval(assetID, cloudRecordMissing: false, generation: generation)
+        #expect(try await repository.pendingAttachmentRemovals(generation: generation).isEmpty)
+        #expect(!(await LiveSyncEngine.shouldWakeForStoreChange(repository: repository, generation: { generation })))
     }
 
     /// segment-record-arrives-before-its-note

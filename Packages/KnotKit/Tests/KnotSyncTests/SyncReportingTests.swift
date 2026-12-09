@@ -272,6 +272,8 @@ import Testing
         let notes = InMemoryNoteStore(clock: clock, ids: ids, deviceID: ids.make())
         let settings = InMemorySettingsStore()
         let ports = AppEnvironment.unavailable
+        let shouldWake = Mutex(false)
+        let (checked, checkedContinuation) = AsyncStream<Bool>.makeStream()
         let signed = try #require(
             SignedCloudConfiguration(
                 identifier: "iCloud.synthetic.knot",
@@ -283,25 +285,43 @@ import Testing
         let engine = LiveSyncEngine(
             signed: signed, store: { () throws(KnotError) in throw .storeNotOpen },
             local: ports.fetcher, files: ports.assets, settings: settings, notes: notes, clock: clock,
-            log: KnotLog(.sync, sink: sink))
+            log: KnotLog(.sync, sink: sink),
+            checkStoreChange: {
+                let allowed = shouldWake.withLock { $0 }
+                checkedContinuation.yield(allowed)
+                return allowed
+            })
         await engine.monitor()
-        var changed = Settings.defaults
-        changed.cleanupEnabled.toggle()
-        try await settings.save(changed)
         let now = clock.now()
+        // First change is evaluated and suppressed by the store-change filter.
         _ = try await notes.record(
             NewCapture(
                 id: ids.make(), kind: .typed, origin: CaptureOrigin(source: .cli, surface: .app), launchID: ids.make(),
-                placement: .newNote,
-                startedAt: now, endedAt: now, body: .text("Synthetic wake capture"), revision: 1))
+                placement: .newNote, startedAt: now, endedAt: now, body: .text("Synthetic suppressed capture"),
+                revision: 1))
+        let suppressedCursor = try await notes.cursor()
+        let suppressed = await SuiteWait.value("the suppressed store-change evaluation") {
+            for await value in checked { return !value }
+            return false
+        }
+        #expect(suppressed == true)
+
+        var changed = Settings.defaults
+        changed.cleanupEnabled.toggle()
+        try await settings.save(changed)
+        shouldWake.withLock { $0 = true }
+        _ = try await notes.record(
+            NewCapture(
+                id: ids.make(), kind: .typed, origin: CaptureOrigin(source: .cli, surface: .app), launchID: ids.make(),
+                placement: .newNote, startedAt: now, endedAt: now, body: .text("Synthetic wake capture"), revision: 1))
         let cursor = try await notes.cursor()
         await KnotSyncLive.appCameForward(engine)
         let expected: Set<String> = [
-            "sync_wake cause=store_change pass_running=false store_counter=\(cursor.counter)",
             "sync_wake cause=settings_change pass_running=false",
+            "sync_wake cause=store_change pass_running=false store_counter=\(cursor.counter)",
             "sync_wake cause=app_foreground pass_running=false",
         ]
-        let observed = await SuiteWait.value("the store, settings and foreground wakes") {
+        let observed = await SuiteWait.value("the settings, store and foreground wakes") {
             var remaining = expected
             for await record in sink.events.stream {
                 remaining.remove(record.line)
@@ -311,6 +331,12 @@ import Testing
         }
         await engine.close()
         #expect(observed == true)
+        // Because changeWatch processes storeChanges serially, seeing the later store_change wake
+        // proves the suppressed first change finished without logging a wake.
+        #expect(
+            !sink.records.contains {
+                $0.line == "sync_wake cause=store_change pass_running=false store_counter=\(suppressedCursor.counter)"
+            })
         #expect(sink.records.allSatisfy { $0.category == .sync && $0.level == .notice })
     }
 
