@@ -141,6 +141,8 @@ public actor LaunchSequence {
             report.storeProblem = KnotError.storeNotOpen.code
         }
         guard case .open(let ports) = composition.gate.phase else {
+            let abandoned = composition.recoveryLatch.finishWithoutRecovery(skippedByBreaker: false)
+            for held in abandoned { await held.release() }
             for step in [LaunchStep.recovery, .resumeJobs, .purge, .startSync] {
                 skip(step, .storeNotOpen, into: &report)
             }
@@ -150,10 +152,13 @@ public actor LaunchSequence {
         let recovery = await step(.recovery, into: &report) { () throws(KnotError) -> Void in
             self.composition.recoveryLatch.recoveryRuns()
             recovered = try await self.recover(ports)
+            await self.composition.seams.afterRecoveryBeforeCatchUp?()
         }
-        if recovery == .skipped(.diedTwice) { composition.recoveryLatch.recoverySkipped() }
         report.recovered = recovered
         guard recovery == .done else {
+            let abandoned = composition.recoveryLatch.finishWithoutRecovery(
+                skippedByBreaker: recovery == .skipped(.diedTwice))
+            for held in abandoned { await held.release() }
             skip(.resumeJobs, .recoveryDidNotEnd, into: &report)
             skip(.purge, .recoveryDidNotEnd, into: &report)
             skip(.startSync, .recoveryDidNotEnd, into: &report)
@@ -163,7 +168,19 @@ public actor LaunchSequence {
         // recovery ran ingested nothing, so that recovery's own ingest took the earlier launches'
         // items in its order; it is answered now, once, for an item that came after recovery's own
         // ingest had looked (`RecoveryLatch.end()`).
-        if composition.recoveryLatch.end() { _ = await composition.ingest?.ingestAll() }
+        // Any Watch delivery that arrived before recovery ended already handed its background-time
+        // hold to `recoveryLatch`; keep those holds active until `ingestAllInLaunchOrder()` finishes
+        // any overlapping scan and its own catch-up pass.
+        let catchUp = composition.recoveryLatch.end()
+        if catchUp.eventWaits, let ingest = composition.ingest {
+            let extraHold: (any BackgroundTimeRelease)? =
+                catchUp.watchHolds.isEmpty && inboxHasItems()
+                ? await composition.watchHolds.acquire()
+                : nil
+            _ = await ingest.ingestAllInLaunchOrder()
+            if let extraHold { await extraHold.release() }
+        }
+        for held in catchUp.watchHolds { await held.release() }
         await watchForecast()
         _ = await step(.resumeJobs, into: &report) { () throws(KnotError) -> Void in
             try await self.resumeJobs()
@@ -265,15 +282,41 @@ public actor LaunchSequence {
         }
     }
 
+    private static func inboxHasItems(_ composition: LiveComposition) -> Bool {
+        guard let locations = composition.locations,
+            composition.layer.entryKind(locations.inbox) == .folder
+        else { return false }
+        return !((try? composition.layer.contents(of: locations.inbox)) ?? []).isEmpty
+    }
+
+    private func inboxHasItems() -> Bool {
+        Self.inboxHasItems(composition)
+    }
+
     private func recover(_ ports: StoreGate.Ports) async throws(KnotError) -> [String: Int] {
         guard let locations = composition.locations, let ingest = composition.ingest else {
             throw KnotError.storeNotOpen
         }
+        // Keep one continuous Watch background hold across recovery whenever the Watch link is
+        // wired or `Inbox/` already holds items, so a Watch delivery arriving mid-recovery with a
+        // delayed handler cannot lose background time between `assets.move` and `notes.ingest`.
+        let held: (any BackgroundTimeRelease)? =
+            (composition.phoneWatchLink != nil || inboxHasItems())
+            ? await composition.watchHolds.acquire()
+            : nil
+        await composition.seams.afterRecoveryHoldCheck?()
         let recovery = LaunchRecovery(
             notes: ports.notes, assets: ports.assets, recorder: composition.environment.recorder,
             queue: composition.environment.queue, launchID: composition.launchID, locations: locations,
             layer: composition.layer)
-        let outcomes = try await recovery.run(ingest: ingest)
+        let outcomes: [CaptureID: LaunchRecovery.Outcome]
+        do throws(KnotError) {
+            outcomes = try await recovery.run(ingest: ingest)
+        } catch {
+            if let held { await held.release() }
+            throw error
+        }
+        if let held { await held.release() }
         var counts: [String: Int] = [:]
         for outcome in outcomes.values {
             let name: String =
@@ -332,8 +375,15 @@ public actor LaunchSequence {
         lifecycleWatch = Task { [weak self, weak composition = self.composition] in
             for await event in events where event == .cameForward {
                 guard let composition else { return }
-                if case .open = composition.gate.phase, composition.recoveryLatch.ingestsOnEvent() {
-                    _ = await composition.ingest?.ingestAll()
+                if case .open = composition.gate.phase, composition.recoveryLatch.ingestsOnEvent(),
+                    let ingest = composition.ingest
+                {
+                    let held: (any BackgroundTimeRelease)? =
+                        (composition.phoneWatchLink != nil || Self.inboxHasItems(composition))
+                        ? await composition.watchHolds.acquire()
+                        : nil
+                    _ = await ingest.ingestAll()
+                    if let held { await held.release() }
                 }
                 await self?.refreshWatchForecast()
                 await composition.gatedQueue?.wake()
