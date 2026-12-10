@@ -569,9 +569,19 @@ def entry(p):
     mode, _, sha = meta.decode().split()
     return mode, sha
 
-def inspect_entry(p):
+def inspect_entry(parent, part):
+    nxt = posixpath.join(parent, part) if parent else part
     if not commit:
-        full = os.path.join(root, p)
+        parent_dir = os.path.join(root, parent) if parent else root
+        try:
+            names = os.listdir(parent_dir)
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.ENOTDIR):
+                return None
+            raise
+        if part not in names:
+            return None
+        full = os.path.join(parent_dir, part)
         try:
             st = os.lstat(full)
         except OSError as err:
@@ -585,7 +595,7 @@ def inspect_entry(p):
         if stat.S_ISREG(st.st_mode):
             return ("file", None)
         return ("other", None)
-    found = entry(p)
+    found = entry(nxt)
     if found is None:
         return None
     mode, sha = found
@@ -598,11 +608,13 @@ def inspect_entry(p):
     return ("other", None)
 
 def resolve_path(p, depth=0):
-    if depth > 16:
+    if depth > 40:
         sys.exit("symlink loop at %s" % p)
     if p.startswith("/"):
         sys.exit("absolute path %s" % p)
-    parts = [part for part in p.split("/") if part and part != "."]
+    raw_parts = [part for part in p.split("/") if part]
+    requires_dir = p.endswith("/") or (bool(raw_parts) and raw_parts[-1] in (".", ".."))
+    parts = [part for part in raw_parts if part != "."]
     if not parts:
         return ("dir", "")
     cur = ""
@@ -616,7 +628,7 @@ def resolve_path(p, depth=0):
                 cur = ""
             continue
         nxt = posixpath.join(cur, part) if cur else part
-        info = inspect_entry(nxt)
+        info = inspect_entry(cur, part)
         if info is None:
             return None
         kind, target = info
@@ -631,11 +643,15 @@ def resolve_path(p, depth=0):
                 sys.exit("dangling symlink at %s" % nxt)
             rkind, rpath = resolved
             if is_last:
+                if requires_dir and rkind != "dir":
+                    return None
                 return (rkind, rpath)
             if rkind != "dir":
                 return None
             cur = rpath
         elif is_last:
+            if requires_dir and kind != "dir":
+                return None
             return (kind, nxt)
         elif kind == "dir":
             cur = nxt
@@ -676,6 +692,9 @@ elif command == "has":
     if resolved is None:
         print("no")
     elif resolved[0] == "file":
+        if not commit:
+            with open(os.path.join(root, resolved[1]), "rb"):
+                pass
         print("yes")
     else:
         sys.exit("%s is not a regular file (%s)" % (path, resolved[0]))
@@ -1453,6 +1472,12 @@ def signed_entitlements(part):
     fail("signatures", rel(part), "its entitlements cannot be read from its signature, or are empty")
     return None
 
+def fmt_entitlement_value(value):
+    try:
+        return json.dumps(value)
+    except TypeError:
+        return repr(value)
+
 def check_mac_sandbox(part, entitlements):
     if entitlements.get("com.apple.security.app-sandbox") is not True:
         fail("signatures", rel(part), "no enabled app sandbox entitlement")
@@ -1467,7 +1492,7 @@ def check_mac_sandbox(part, entitlements):
     else:
         for key in sorted(MAC_UNRESTRICTED_SANDBOX - {"com.apple.security.app-sandbox"}):
             if key in entitlements and entitlements[key] is not True:
-                fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, json.dumps(entitlements[key])))
+                fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, fmt_entitlement_value(entitlements[key])))
     if entitlements.get("com.apple.security.application-groups") != [group]:
         fail("signatures", rel(part), "its app group is not %s alone" % group)
     if any(key in entitlements for key in ("get-task-allow", "com.apple.security.get-task-allow")):
@@ -1533,7 +1558,7 @@ def check_signatures():
         for key, value in e.items():
             if mac and key in MAC_UNRESTRICTED_SANDBOX:
                 if value is not True:
-                    fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, json.dumps(value)))
+                    fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, fmt_entitlement_value(value)))
                 elif key in permits and not allowed(value, permits[key]):
                     fail("signatures", rel(part), "it is signed with %s, which its provisioning profile does not allow" % key)
                 continue
