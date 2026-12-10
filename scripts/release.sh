@@ -550,10 +550,10 @@ fi
 # A symbolic link is followed inside the tree. With png it prints, for each PNG file of a folder,
 # its path, its colour type and whether it holds a tRNS chunk, tab-separated. Any failure to read
 # exits non-zero. With mac-png, ImageIO reads every PNG and checks the App Store icon size. With
-# has, it prints yes when the tree holds the file and no when it does not; a failure to look exits
-# non-zero.
+# has, it prints yes when the tree holds a regular file at that path (resolving in-tree symlinks)
+# and no only on confirmed absence; directories, invalid symlinks and unreadable paths exit non-zero.
 read -r -d '' TREE_PY <<'PY' || true
-import os, posixpath, re, struct, subprocess, sys, tempfile
+import errno, os, posixpath, re, stat, struct, subprocess, sys, tempfile
 root, commit, command, path = sys.argv[1:5]
 
 def git(*args):
@@ -563,9 +563,85 @@ def entry(p):
     out = git("ls-tree", "-z", commit, "--", p).split(b"\0")[0]
     if not out:
         return None
-    meta, _ = out.split(b"\t", 1)
+    meta, name = out.split(b"\t", 1)
+    if name.decode("utf-8") != p:
+        return None
     mode, _, sha = meta.decode().split()
     return mode, sha
+
+def inspect_entry(p):
+    if not commit:
+        full = os.path.join(root, p)
+        try:
+            st = os.lstat(full)
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.ENOTDIR):
+                return None
+            raise
+        if stat.S_ISLNK(st.st_mode):
+            return ("link", os.readlink(full))
+        if stat.S_ISDIR(st.st_mode):
+            return ("dir", None)
+        if stat.S_ISREG(st.st_mode):
+            return ("file", None)
+        return ("other", None)
+    found = entry(p)
+    if found is None:
+        return None
+    mode, sha = found
+    if mode == "120000":
+        return ("link", git("cat-file", "blob", sha).decode("utf-8"))
+    if mode == "040000":
+        return ("dir", None)
+    if mode in ("100644", "100755"):
+        return ("file", None)
+    return ("other", None)
+
+def resolve_path(p, depth=0):
+    if depth > 16:
+        sys.exit("symlink loop at %s" % p)
+    if p.startswith("/"):
+        sys.exit("absolute path %s" % p)
+    parts = [part for part in p.split("/") if part and part != "."]
+    if not parts:
+        return ("dir", "")
+    cur = ""
+    for idx, part in enumerate(parts):
+        is_last = idx == len(parts) - 1
+        if part == "..":
+            if not cur:
+                sys.exit("path escapes tree: %s" % p)
+            cur = posixpath.dirname(cur)
+            if cur == ".":
+                cur = ""
+            continue
+        nxt = posixpath.join(cur, part) if cur else part
+        info = inspect_entry(nxt)
+        if info is None:
+            return None
+        kind, target = info
+        if kind == "link":
+            if not target:
+                sys.exit("empty symlink at %s" % nxt)
+            if target.startswith("/"):
+                sys.exit("absolute symlink at %s" % nxt)
+            joined = posixpath.join(cur, target) if cur else target
+            resolved = resolve_path(joined, depth + 1)
+            if resolved is None:
+                sys.exit("dangling symlink at %s" % nxt)
+            rkind, rpath = resolved
+            if is_last:
+                return (rkind, rpath)
+            if rkind != "dir":
+                return None
+            cur = rpath
+        elif is_last:
+            return (kind, nxt)
+        elif kind == "dir":
+            cur = nxt
+        else:
+            return None
+    return ("dir", cur)
 
 def read(p, depth=0):
     if not commit:
@@ -596,7 +672,13 @@ if command == "cat":
         sys.exit(1)
     sys.stdout.buffer.write(data)
 elif command == "has":
-    print("no" if read(path) is None else "yes")
+    resolved = resolve_path(path)
+    if resolved is None:
+        print("no")
+    elif resolved[0] == "file":
+        print("yes")
+    else:
+        sys.exit("%s is not a regular file (%s)" % (path, resolved[0]))
 elif command == "mac-png":
     large = path + "/icon_512x512@2x.png"
     paths = [p for p in listing(path) if p.endswith(".png")]
@@ -1382,6 +1464,10 @@ def check_mac_sandbox(part, entitlements):
         if mac_cli_installer and entitlements.get("com.apple.security.files.user-selected.executable") is not True:
             fail("signatures", rel(part), "no user-selected-executables sandbox entitlement, com.apple.security.files.user-selected.executable, "
                  "which the command-line installer of the tree needs")
+    else:
+        for key in sorted(MAC_UNRESTRICTED_SANDBOX - {"com.apple.security.app-sandbox"}):
+            if key in entitlements and entitlements[key] is not True:
+                fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, json.dumps(entitlements[key])))
     if entitlements.get("com.apple.security.application-groups") != [group]:
         fail("signatures", rel(part), "its app group is not %s alone" % group)
     if any(key in entitlements for key in ("get-task-allow", "com.apple.security.get-task-allow")):
