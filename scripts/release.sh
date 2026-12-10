@@ -607,9 +607,9 @@ def inspect_entry(parent, part):
         return ("file", None)
     return ("other", None)
 
-def resolve_path(p, depth=0):
-    if depth > 40:
-        sys.exit("symlink loop at %s" % p)
+def resolve_path(p, links=None):
+    if links is None:
+        links = [0]
     if p.startswith("/"):
         sys.exit("absolute path %s" % p)
     raw_parts = [part for part in p.split("/") if part]
@@ -633,12 +633,15 @@ def resolve_path(p, depth=0):
             return None
         kind, target = info
         if kind == "link":
+            links[0] += 1
+            if links[0] > 32:
+                sys.exit("symlink loop at %s" % nxt)
             if not target:
                 sys.exit("empty symlink at %s" % nxt)
             if target.startswith("/"):
                 sys.exit("absolute symlink at %s" % nxt)
             joined = posixpath.join(cur, target) if cur else target
-            resolved = resolve_path(joined, depth + 1)
+            resolved = resolve_path(joined, links)
             if resolved is None:
                 sys.exit("dangling symlink at %s" % nxt)
             rkind, rpath = resolved
