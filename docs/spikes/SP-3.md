@@ -80,7 +80,7 @@ The code half inspected the installed bundles and public delivery instructions. 
 
 The shipping Mac store lives at `~/Library/Group Containers/group.com.p3ob7o.knot/KnotStore/knot.sqlite`. Team-signed local development uses `~/Library/Group Containers/<team>.com.p3ob7o.knot.dev/KnotStore/knot.sqlite`, subject to the development worktree isolation rules. Ad hoc builds without an app group keep the app's store in its own container, where the tool cannot open it. The spike used a synthetic SQLite store under `SP3-spike/`. WP-10 still verifies second-process operation with the real `KnotStore/` layout and `fullfsync`. Copying a store between group forms was outside the verified checks. See [architecture §7](../architecture.md#7-storage).
 
-`knot export` writes its payload to stdout, where the caller can redirect it or pipe it to an unpacker. The spike streamed one Markdown file. The production archive or stream format remains an implementation detail. The product spec's missing-asset rules and stderr diagnostics still apply. See [product spec §10](../product-spec.md#10-command-line-and-mcp-mac).
+`knot export` writes its payload to stdout, where the caller can redirect it or pipe it to an unpacker. The spike streamed one Markdown file. The production archive or stream format remains an implementation detail. The product spec's missing-asset rules and stderr diagnostics still apply. See [product spec §10](../product-spec.md#10-command-line-mac).
 
 ## SDK declarations
 
