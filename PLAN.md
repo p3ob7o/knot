@@ -62,7 +62,7 @@ These are Paolo's. D1 to D31 are from 2026-11-18, D32 to D36 from 2026-11-19, an
 | D35 | The one internal TestFlight upload of the SP-3 spike app is a planned part of G1. At G1 the owner creates an App Store Connect record for the development identifier and an API key, and hands the key over. The upload runs only then. Knot's own record, for `com.p3ob7o.knot`, is created by the owner at G5. |
 | D36 | The build Mac holds no real notes while the build runs. From the M4 milestone build the owner's real notes on a Mac live on his other Mac. |
 | D37 | v1 has no MCP server. Agents use the `knot` command. In his words: "I don't want MCP, only CLI." WP-34 PR 3 had shipped a server, and WP-34 PR 5 removes it. |
-| D38 | Turning on command-line access on the Mac asks whether to install the `knot` command, then installs it, and Settings shows no shell commands to paste. In his words: "Enabling CLI access should proceed with asking if it's ok to install the CLI, then install it, not ask users to read a wall of bash instructions." WP-33b builds it. |
+| D38 | Turning on command-line access on the Mac asks whether to install the `knot` command, then installs it, and Settings shows no shell commands to paste. In his words: "Enabling CLI access should proceed with asking if it's ok to install the CLI, then install it, not ask users to read a wall of bash instructions." WP-33b builds the installer and adds `com.apple.security.files.user-selected.executable` to the Mac entitlements; WP-43c allows and requires that entitlement in `scripts/release.sh`. |
 
 Beside D14: on 2026-11-26 Paolo asked for agents on GPT 6.2 Sol, the Codex provider's `gpt-6.2-sol`, to implement the design, and the implementers that build from the design round's handoff run on it. D14 holds for every other package, and whether later packages run on it too is his to say.
 
@@ -126,7 +126,7 @@ A milestone build is made from `main` in a fresh worktree by the thread of the o
 | M1 | WP-22 PR 1 | WP-05; WP-06 PR 1; WP-06a; WP-10 PR 1; WP-12 PR 1; WP-17 PR 1; WP-21 PR 1; WP-30 PR 1; WP-32 PR 1; WP-33 PR 1 |
 | M2 | WP-30 PR 2 | WP-11 PR 2; WP-11 PR 3; WP-12 PR 3; WP-13 PR 1; WP-14; WP-15 PR 2; WP-19 PR 2; WP-31 PR 1; WP-22 PR 2; SP-1; the design direction |
 | M3 | WP-32 PR 2 | WP-17 PR 2; WP-19 PR 3; SP-2 |
-| M4 | WP-33 PR 2 | WP-16 PR 2; WP-33b; WP-34 PR 5; SP-3; SP-4; SP-5 |
+| M4 | WP-33 PR 2 | WP-16 PR 2; WP-33b; WP-34 PR 5; WP-43c; SP-3; SP-4; SP-5 |
 | M5 | WP-35 | WP-18; WP-11 PR 4; WP-16 PR 2; WP-19 PR 4; WP-31 PR 2 |
 | M6 | WP-40 | WP-40a; WP-40b; WP-40c; WP-40d; WP-41; WP-42; WP-32 PR 3; WP-31 PR 2 if M5 is cut |
 | M7 | WP-43 | WP-44; M6; WP-40a; WP-40b; WP-40c; WP-40d; WP-41; WP-42 |
@@ -297,7 +297,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-33 | 1 | A skeleton that does not depend on the design direction: a line typed on the Mac is found in the stream after relaunch | WP-21 PR 1 |
 | WP-33 | 2 | The Mac app, built from the direction's structure sheet: the hotkey, the panel, hold-to-record, the menu bar item, the main window and Settings | the design direction; SP-5; WP-21 PR 2; WP-22 PR 1 |
 | WP-33 | 33a | Wire `RecentlyDeletedView` from both Mac entry points with synchronous Undo reconciliation and move `MacAbout` storage actions behind `MacAboutActions` | WP-33 PR 2; WP-21d; WP-22g |
-| WP-33 | 33b | Command-line access asks whether to install the command and installs it through the system's folder picker, and Settings drops the copyable shell command and the MCP setup | WP-33 PR 2; the owner's decision of 2026-12-10 |
+| WP-33 | 33b | Command-line access asks whether to install the command and installs it through the system's folder picker with `com.apple.security.files.user-selected.executable`, and Settings drops the copyable shell command and the MCP setup | WP-33 PR 2; the owner's decision of 2026-12-10 |
 | WP-34 | 1 | `status`, `add`, `list`, the error contract and the access switch | WP-05 |
 | WP-34 | 2 | The other commands | WP-10 PR 2; WP-20; the contract pull request for what the tool shows that KnotCore gives no source for |
 | WP-34 | 3 | The tool embedded in the Mac app, an MCP server that WP-34 PR 5 removes, and CLI guide updates | WP-34 PR 2; WP-10f |
@@ -313,6 +313,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-42 | 1 | The measurements, and the report that sets them against the targets | the ruling; WP-22 PR 2 |
 | WP-43 | 43a | The release script and what App Store Connect checks at an upload, so that the iPhone app, with its Watch app and its widgets, can go to TestFlight on the owner's word: `scripts/release.sh` with a rehearsal, a dry run, a validation and an upload, the milestone build's archive, an App Store icon with no alpha channel, and the encryption declaration of the three apps | the owner's word of 2026-11-26 on TestFlight; the milestone build's script, on main since pull request 116 |
 | WP-43 | 43b | The two widget extensions carry a display name, which App Store Connect's validation requires of every bundle: `CFBundleDisplayName` in the `Info.plist` of the iPhone's and of the Watch's widget extension | WP-43a; App Store Connect's refusal of the first candidate on 2026-11-27 |
+| WP-43 | 43c | Allow and require `com.apple.security.files.user-selected.executable` for the Mac app in `scripts/release.sh` and update its self-test | WP-43b; the owner's decision of 2026-12-10 |
 | WP-43 | 1 | The rest of release readiness, after WP-43a: the privacy manifests, the usage strings, the entitlement audit, the icon sets for every platform, the release script's levels that open sync and its Mac product, the documents and the notices | WP-43a; the ruling; M5 or, if M5 is cut, M4 |
 | WP-44 | Campaign | QA at each milestone, continuously from M1 | M1 |
 
