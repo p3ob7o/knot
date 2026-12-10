@@ -21,7 +21,7 @@ An agent working on one package reads `AGENTS.md`, the product spec, the archite
 
 ## 2. Decisions
 
-These are Paolo's. D1 to D31 are from 2026-11-18, and D32 to D36 from 2026-11-19.
+These are Paolo's. D1 to D31 are from 2026-11-18, D32 to D36 from 2026-11-19, and D37 and D38 from 2026-12-10.
 
 | ID | Decision |
 |---|---|
@@ -35,7 +35,7 @@ These are Paolo's. D1 to D31 are from 2026-11-18, and D32 to D36 from 2026-11-19
 | D8 | Photo and video come later. |
 | D9 | The Mac has one hotkey: pressed, it opens the floating text panel; held, it records in that panel. The other devices follow the proposal in product spec §6. |
 | D10 | Test devices: iPhone 17 Pro, the latest iPad mini with Apple Pencil Pro, Apple Watch Ultra 2, MacBook Pro, Mac Studio. |
-| D11 | A database on each device, synced through CloudKit. Notes are editable only in Knot and through an MCP server or a CLI. |
+| D11 | A database on each device, synced through CloudKit. Notes are editable only in Knot and through an MCP server or a CLI. D37 removed the MCP server. |
 | D12 | Built to App Store standard, for Paolo alone to begin with, and open source. |
 | D13 | Design comes from Claude Design, from a written brief. |
 | D14 | The build runs as T3 Code threads and worktrees with parallel Opus 5.5 agents. gstack reviews and refines the plan. |
@@ -49,7 +49,7 @@ These are Paolo's. D1 to D31 are from 2026-11-18, and D32 to D36 from 2026-11-19
 | D22 | On the Mac, Knot does not type into other apps. |
 | D23 | Siri and Shortcuts actions exist on every platform. |
 | D24 | The interface is English-only, with VoiceOver and Dynamic Type. |
-| D25 | The database is the only store. There is no Markdown mirror. Notes leave through export, the CLI and the MCP server. |
+| D25 | The database is the only store. There is no Markdown mirror. Notes leave through export, the CLI and the MCP server. D37 removed the MCP server. |
 | D26 | Agents push branches and open PRs. A second agent reviews. The orchestrator thread merges on green. Paolo gates milestones on hardware. Independent features get their own worktrees, so several branches are open at once. |
 | D27 | Holding the Mac hotkey is push-to-talk: releasing it stops the recording. The key is set in Settings. |
 | D28 | The append window defaults to 5 minutes. |
@@ -61,6 +61,8 @@ These are Paolo's. D1 to D31 are from 2026-11-18, and D32 to D36 from 2026-11-19
 | D34 | Milestone builds reuse the retired app's bundle identifier, `com.p3ob7o.knot`, with the app group `group.com.p3ob7o.knot` and the iCloud container `iCloud.com.p3ob7o.knot`. The retired app does not live beside them: the first milestone build installed on a device replaces it there. At G3 the owner confirmed the same `group.` form for the Mac milestone and shipping builds. Team-signed local Mac development uses the Team-ID form. [SP-3 decision](docs/spikes/SP-3.md#decision). |
 | D35 | The one internal TestFlight upload of the SP-3 spike app is a planned part of G1. At G1 the owner creates an App Store Connect record for the development identifier and an API key, and hands the key over. The upload runs only then. Knot's own record, for `com.p3ob7o.knot`, is created by the owner at G5. |
 | D36 | The build Mac holds no real notes while the build runs. From the M4 milestone build the owner's real notes on a Mac live on his other Mac. |
+| D37 | v1 has no MCP server. Agents use the `knot` command. In his words: "I don't want MCP, only CLI." WP-34 PR 3 had shipped a server, and WP-34 PR 5 removes it. |
+| D38 | Turning on command-line access on the Mac asks whether to install the `knot` command, then installs it, and Settings shows no shell commands to paste. In his words: "Enabling CLI access should proceed with asking if it's ok to install the CLI, then install it, not ask users to read a wall of bash instructions." WP-43c lands first to allowlist `com.apple.security.files.user-selected.executable` in `scripts/release.sh` and require it on installer-capable Mac candidates; WP-33b then builds the installer (`Apps/macOS/Sources/CommandLineInstaller.swift`) and adds the entitlement to the Mac entitlement files. |
 
 Beside D14: on 2026-11-26 Paolo asked for agents on GPT 6.2 Sol, the Codex provider's `gpt-6.2-sol`, to implement the design, and the implementers that build from the design round's handoff run on it. D14 holds for every other package, and whether later packages run on it too is his to say.
 
@@ -80,7 +82,7 @@ In v1, by device:
 
 - **iPhone:** typing, voice with live text, the stream, search, editing, the Action Button and Lock Screen controls, widgets, Live Activity, Siri and Shortcuts.
 - **iPad:** everything on iPhone, plus the Pencil canvas, a side-by-side layout and keyboard shortcuts.
-- **Mac:** the one hotkey, the floating panel, hold-to-record, the main window, the menu bar item, the `knot` command and the MCP server.
+- **Mac:** the one hotkey, the floating panel, hold-to-record, the main window, the menu bar item and the `knot` command.
 - **Watch:** one-tap recording from a complication, widget, control or Double Tap, and delivery to the iPhone.
 - **Everywhere but the watch:** on-device transcription and cleanup, optional iCloud sync, export.
 
@@ -93,7 +95,7 @@ If the build has to shrink, at the keep-gate sitting or at a later milestone sit
 1. iPad Pencil: WP-35; the rest of WP-18, and beside it the fourth PR of WP-11, which runs drawings through the engine; the Sketch control and intent; and M5. The iPad then keeps the iPhone's layout, which it has had since M1, and has no canvas, no side-by-side layout, no hardware-keyboard shortcuts and no menu bar. Ink stays a kind the store knows, so a later version can add it without a migration.
 2. System surfaces beyond the first of each kind: the Watch complication families beyond one, the Smart Stack widget, and the Home Screen and Lock Screen widgets of the iPhone. The Action Button, the controls and one complication stay.
 
-A part that is cut is not started. The orchestrator writes each cut to `TODOS.md` with what would bring it back, and updates the briefs in `docs/plan/` and the checklists in one PR. If M5 is cut, every condition that names M5 names M4: the deployment of the CloudKit production schema, which then also needs a recording made on one device to play on the other, and the start of WP-43. Anything beyond these two steps is a new decision of the owner's.
+A part that is cut is not started. The orchestrator writes each cut to `TODOS.md` with what would bring it back, and updates the briefs in `docs/plan/` and the checklists in one PR. If M5 is cut, every condition that names M5 names M4: the deployment of the CloudKit production schema, which then also needs a recording made on one device to play on the other, and the start of WP-43 PR 1 (WP-43a, WP-43b and WP-43c run ahead of the hold and are not affected). Anything beyond these two steps is a new decision of the owner's.
 
 ## 5. Milestones
 
@@ -105,7 +107,7 @@ Each milestone is something Paolo can do on a device. Hardware checks come from 
 | M1 | Skeleton on four devices | Type a line on iPhone, iPad and Mac and find it in the stream after relaunch. Record on the Watch and see "Saved" on the Watch. Local only, system-default look. |
 | M2 | iPhone voice and text | Press the Action Button, speak, and find a cleaned, titled note. Type notes, watch the append window work, search, edit, delete and undo. Kill the app while recording and lose nothing. |
 | M3 | Watch voice | Tap the complication, record with the wrist down, and find the note transcribed on the iPhone, including after the phone was away. |
-| M4 | Mac and sync | Tap the hotkey to type and hold it to record, over a full-screen app. Use `knot` and the MCP server from Claude Code. See notes sync both ways between iPhone and Mac. |
+| M4 | Mac and sync | Tap the hotkey to type and hold it to record, over a full-screen app. Use `knot` from Claude Code. See notes sync both ways between iPhone and Mac. |
 | M5 | iPad Pencil | Write by hand, search the handwriting, copy it as text, and see the drawing on the Mac and iPhone. |
 | M6 | Designed | See the Claude Design handoff applied on all four devices, with accessibility and speed targets met. |
 | M7 | TestFlight v1 | Install Knot from TestFlight on every device. |
@@ -124,7 +126,7 @@ A milestone build is made from `main` in a fresh worktree by the thread of the o
 | M1 | WP-22 PR 1 | WP-05; WP-06 PR 1; WP-06a; WP-10 PR 1; WP-12 PR 1; WP-17 PR 1; WP-21 PR 1; WP-30 PR 1; WP-32 PR 1; WP-33 PR 1 |
 | M2 | WP-30 PR 2 | WP-11 PR 2; WP-11 PR 3; WP-12 PR 3; WP-13 PR 1; WP-14; WP-15 PR 2; WP-19 PR 2; WP-31 PR 1; WP-22 PR 2; SP-1; the design direction |
 | M3 | WP-32 PR 2 | WP-17 PR 2; WP-19 PR 3; SP-2 |
-| M4 | WP-33 PR 2 | WP-16 PR 2; WP-34 PR 4; SP-3; SP-4; SP-5 |
+| M4 | WP-33 PR 2 | WP-16 PR 2; WP-33b; WP-34 PR 5; WP-43c; SP-3; SP-4; SP-5 |
 | M5 | WP-35 | WP-18; WP-11 PR 4; WP-16 PR 2; WP-19 PR 4; WP-31 PR 2 |
 | M6 | WP-40 | WP-40a; WP-40b; WP-40c; WP-40d; WP-41; WP-42; WP-32 PR 3; WP-31 PR 2 if M5 is cut |
 | M7 | WP-43 | WP-44; M6; WP-40a; WP-40b; WP-40c; WP-40d; WP-41; WP-42 |
@@ -295,10 +297,12 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-33 | 1 | A skeleton that does not depend on the design direction: a line typed on the Mac is found in the stream after relaunch | WP-21 PR 1 |
 | WP-33 | 2 | The Mac app, built from the direction's structure sheet: the hotkey, the panel, hold-to-record, the menu bar item, the main window and Settings | the design direction; SP-5; WP-21 PR 2; WP-22 PR 1 |
 | WP-33 | 33a | Wire `RecentlyDeletedView` from both Mac entry points with synchronous Undo reconciliation and move `MacAbout` storage actions behind `MacAboutActions` | WP-33 PR 2; WP-21d; WP-22g |
+| WP-33 | 33b | Command-line access asks whether to install the command and installs it through the system's folder picker with `com.apple.security.files.user-selected.executable`, and Settings drops the copyable shell command and the MCP setup | WP-33 PR 2; WP-43c; the owner's decision of 2026-12-10 |
 | WP-34 | 1 | `status`, `add`, `list`, the error contract and the access switch | WP-05 |
 | WP-34 | 2 | The other commands | WP-10 PR 2; WP-20; the contract pull request for what the tool shows that KnotCore gives no source for |
-| WP-34 | 3 | The MCP server, conformance tests, and CLI guide updates | WP-34 PR 2; WP-10f |
+| WP-34 | 3 | The tool embedded in the Mac app, an MCP server that WP-34 PR 5 removes, and CLI guide updates | WP-34 PR 2; WP-10f |
 | WP-34 | 4 | Mac Settings `exec` shim and the development-signed two-process app/tool gate (`two-process-app-and-tool-share-a-store`) | WP-34 PR 3; WP-22i; SP-3 |
+| WP-34 | 5 | The MCP server removed: `knot mcp`, its tools and their tests, with the CLI guide updated | WP-34 PR 4; the owner's decision of 2026-12-10 |
 | WP-35 | 1 | The whole package, built from the direction's structure sheet for the iPad. Held until the keep-gate ruling. | the ruling; WP-18 PR 1; WP-11 PR 4; WP-21 PR 2; WP-30 PR 2 |
 | WP-40 | 1 | The theme: the tokens translated from the handoff, and `DESIGN.md` | the accepted handoff |
 | WP-40 | 40a | The iPhone's screens matched to the handoff | the accepted handoff; WP-40 PR 1; WP-30a |
@@ -309,6 +313,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-42 | 1 | The measurements, and the report that sets them against the targets | the ruling; WP-22 PR 2 |
 | WP-43 | 43a | The release script and what App Store Connect checks at an upload, so that the iPhone app, with its Watch app and its widgets, can go to TestFlight on the owner's word: `scripts/release.sh` with a rehearsal, a dry run, a validation and an upload, the milestone build's archive, an App Store icon with no alpha channel, and the encryption declaration of the three apps | the owner's word of 2026-11-26 on TestFlight; the milestone build's script, on main since pull request 116 |
 | WP-43 | 43b | The two widget extensions carry a display name, which App Store Connect's validation requires of every bundle: `CFBundleDisplayName` in the `Info.plist` of the iPhone's and of the Watch's widget extension | WP-43a; App Store Connect's refusal of the first candidate on 2026-11-27 |
+| WP-43 | 43c | Allowlist `com.apple.security.files.user-selected.executable` in `scripts/release.sh` and require it on installer-capable Mac candidates (`Apps/macOS/Sources/CommandLineInstaller.swift`), with self-test coverage for pre-installer and installer-capable candidates | WP-43b; the owner's decision of 2026-12-10 |
 | WP-43 | 1 | The rest of release readiness, after WP-43a: the privacy manifests, the usage strings, the entitlement audit, the icon sets for every platform, the release script's levels that open sync and its Mac product, the documents and the notices | WP-43a; the ruling; M5 or, if M5 is cut, M4 |
 | WP-44 | Campaign | QA at each milestone, continuously from M1 | M1 |
 
@@ -327,9 +332,9 @@ These rules sit beside the table:
 
 ### The hold until the ruling
 
-Until the keep-gate ruling, nothing that the cut order names is built, and wave 4 does not start. That holds back WP-35; everything in WP-18 after its proof step; the fourth PR of WP-11, which runs drawings through the engine; the Sketch control of WP-31 and the OpenSketch intent of WP-19; the Home Screen and Lock Screen widgets of WP-31; WP-32's complication families beyond the first and its Smart Stack widget; and WP-40, WP-41, WP-42 and WP-43.
+Until the keep-gate ruling, nothing that the cut order names is built, and wave 4 does not start. That holds back WP-35; everything in WP-18 after its proof step; the fourth PR of WP-11, which runs drawings through the engine; the Sketch control of WP-31 and the OpenSketch intent of WP-19; the Home Screen and Lock Screen widgets of WP-31; WP-32's complication families beyond the first and its Smart Stack widget; and WP-40, WP-41, WP-42 and WP-43 PR 1.
 
-Two parts of WP-40 go ahead of the ruling, on the owner's word of 2026-11-26. Of its first PR, the theme, he said "Yes, the theme can merge ahead of the keep gate", and it merged that day as pull request 126. Of the iPhone's screens he said "Yes, the iPhone design package can start after 129", so WP-40a starts after WP-30a, which pull request 129 made. WP-40b, WP-40c and WP-40d keep the hold until he says otherwise.
+Two parts of WP-40 go ahead of the ruling, on the owner's word of 2026-11-26. Of its first PR, the theme, he said "Yes, the theme can merge ahead of the keep gate", and it merged that day as pull request 126. Of the iPhone's screens he said "Yes, the iPhone design package can start after 129", so WP-40a starts after WP-30a, which pull request 129 made. WP-40b, WP-40c and WP-40d keep the hold until he says otherwise. Three slices of WP-43 also go ahead of the ruling: WP-43a and WP-43b for early TestFlight uploads, and WP-43c for the Mac installer entitlement of D38; only WP-43 PR 1 waits for the ruling and M5 (or M4 if M5 is cut).
 
 The hold names PRs, so that no milestone waits for a held part. Each held part of WP-11, WP-19, WP-31 and WP-32 is that package's last PR:
 
@@ -389,7 +394,7 @@ Each package has a brief in `docs/plan/`: one file per package, named by its ID,
 | WP-31 | iPhone system surfaces | M | 3 | Its own thread | [docs/plan/WP-31.md](docs/plan/WP-31.md) |
 | WP-32 | Watch app | L | 3 | Its own thread | [docs/plan/WP-32.md](docs/plan/WP-32.md) |
 | WP-33 | Mac app | L | 3 | Its own thread | [docs/plan/WP-33.md](docs/plan/WP-33.md) |
-| WP-34 | CLI and MCP | L | 3 | Its own thread | [docs/plan/WP-34.md](docs/plan/WP-34.md) |
+| WP-34 | CLI | L | 3 | Its own thread | [docs/plan/WP-34.md](docs/plan/WP-34.md) |
 | WP-35 | iPad | M | 3 | Its own thread | [docs/plan/WP-35.md](docs/plan/WP-35.md) |
 | WP-40 | Design system | L | 4 | Its own thread | [docs/plan/WP-40.md](docs/plan/WP-40.md) |
 | WP-41 | Accessibility | M | 4 | Its own thread | [docs/plan/WP-41.md](docs/plan/WP-41.md) |
@@ -563,7 +568,7 @@ gstack reviews of the plan came first: `/plan-ceo-review` for scope, `/plan-eng-
 | G4 | M2 | Checklist in three sittings, with locked and unlocked rows for each trigger, and the rows for Shortcuts, Siri and the live cue | 60 |
 | G4 | Seven days after the M2 checklist has passed | The keep-gate sitting (§5) | 30 |
 | G4 | M3 | Checklist | 30 |
-| G4 | M4 | Checklist in three sittings: hotkey, CLI and MCP, two-device sync | 45 |
+| G4 | M4 | Checklist in three sittings: hotkey, command line, two-device sync | 45 |
 | G4 | M5 | Checklist | 20 |
 | G4 | M6 | Checklist with the regression rows, and sign-off of the applied design | 90 |
 | G4 | M2 to M5 | The VoiceOver rows, one per capture path | 5 each |

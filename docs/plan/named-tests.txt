@@ -149,15 +149,8 @@ WP-33	ui-smoke-move-segment-and-undo-mac	The UI smoke test on the Mac moves a se
 WP-34	revision-from-before-a-restore	A revision from before a restore.
 WP-34	emptied-note-appears-in-knot-changes	An emptied note that appears in `knot changes`.
 WP-34	golden-tests-run-on-both-stores	WP-34's golden tests run on both the in-memory `NoteStore` and the real one.
-WP-34	mcp-conformance-both-kinds-of-client	Conformance tests of the MCP server cover both kinds of client.
-WP-34	mcp-conformance-unknown-method	Conformance tests of the MCP server cover an unknown method.
-WP-34	mcp-conformance-unsupported-version	Conformance tests of the MCP server cover an unsupported version.
-WP-34	mcp-conformance-stdout-protocol-messages-only	Conformance tests of the MCP server cover standard output that holds protocol messages only.
-WP-34	mcp-conformance-exit-at-end-of-input	Conformance tests of the MCP server cover exit at end of input.
 WP-34	two-process-app-and-tool-share-a-store	After G1 and SP-3, the gate has one development-signed step for a PR that touches KnotAgent, `knot`, the Mac app or KnotStore: the sandboxed app and `knot-dev` share a store, the tool writes and the app shows it.
 WP-34	golden-every-error-no-terminal-stdin-closed	WP-34 has a golden test for every error, run with no terminal and with standard input closed.
-WP-34	mcp-access-switched-off	Tests of `knot mcp` cover access switched off.
-WP-34	mcp-store-migrated-while-server-connected	Tests of `knot mcp` cover a store migrated while a server is connected.
 WP-34	every-example-in-cli-docs-runs	A test runs every example in `docs/cli.md`.
 WP-34	golden-unsettled-note-carries-settle-time	A golden test covers the addition that an unsettled note carries the time at which it will settle.
 WP-34	golden-deletion-reportable-after-the-purge	A golden test covers the addition that a deletion stays reportable after the purge.

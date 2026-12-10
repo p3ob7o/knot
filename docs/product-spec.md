@@ -33,7 +33,7 @@ Three promises, in priority order:
 
 A note is a series of captures made close together.
 
-1. When a capture that follows the window starts, Knot looks at the most recent capture in this device's copy of the stream. If that capture ended less than X minutes ago, the new one becomes the next segment of the same note. Otherwise it starts a new note. Recordings from the Watch, the Action Button, a widget, a Lock Screen or Control Center control, Siri and Shortcuts follow the window, and so does text from the command line and MCP. A capture started in the app does not (rule 4). The owner decided it on 2026-12-06.
+1. When a capture that follows the window starts, Knot looks at the most recent capture in this device's copy of the stream. If that capture ended less than X minutes ago, the new one becomes the next segment of the same note. Otherwise it starts a new note. Recordings from the Watch, the Action Button, a widget, a Lock Screen or Control Center control, Siri and Shortcuts follow the window, and so does text from the command line. A capture started in the app does not (rule 4). The owner decided it on 2026-12-06.
 2. X is a setting, in minutes. The default is 5. Zero turns appending off, so every capture is its own note. The one exception is a capture that ends an open one on the same device (rules 13 and 15): it stays in that capture's note.
 3. The gap runs from the end of the previous capture to the start of the new one. A long recording keeps its note open while it runs. A gap that comes out negative, because a clock moved back, counts as inside the window when it is negative by less than X. A larger negative gap starts a new note.
 4. In the app a new note is a new note, inside the window too: New note and Record on Notes, the capture surface when it opens, the Mac panel and the Mac's held key each start one. While the capture surface stays open on the note it made, or on a recording that began elsewhere, the next capture there adds to that note. "New note" starts another, and is one action away wherever the surface shows a note: the iPhone and iPad capture surface, the Mac panel and an open note. To add to an earlier note, open it (rule 5). A capture started from the Action Button, a control or the Watch follows the window, and its surface shows whether it continues a note or starts a new one, without showing any text. A capture made from inside a note that "New note" closed joins that note, by rule 5, and does not reopen it: the next capture that follows the window still starts a new note.
@@ -47,7 +47,7 @@ A note is a series of captures made close together.
 12. A draft found after a crash becomes a finished typed segment at relaunch.
 13. A typed capture starts at its first keystroke, not when the surface appears, and the note it joins is decided then. Holding the Mac hotkey while typing ends the typed capture and starts a recording as the next segment of the same note.
 14. A capture never joins a deleted note, and a note with no segment left counts as deleted (rule 11). A deleted capture does not count for the window, with one exception that comes first. If the most recent capture of all, deleted or not, belongs to a deleted note, a new note starts, and Knot does not fall back to an older note. In every other case the window looks at the most recent capture that has not been deleted. A capture inside the window joins that capture's note, unless that note is deleted: then a new note starts, and Knot looks no further back. A deleted note counts here only until it is purged, 30 days after it was deleted or left empty: from then on its captures no longer count for the window.
-15. One capture is open at a time on a device. Starting a capture of another kind, or on another surface, ends the open one, and the new capture is the next segment of the same note. A recording is the exception: while it runs, no capture surface on that device accepts typing or Pencil. Text added through the command line or MCP does not end an open capture. It is placed by the window like any other capture.
+15. One capture is open at a time on a device. Starting a capture of another kind, or on another surface, ends the open one, and the new capture is the next segment of the same note. A recording is the exception: while it runs, no capture surface on that device accepts typing or Pencil. Text added through the command line does not end an open capture. It is placed by the window like any other capture.
 16. Knot never regroups notes by itself. You can: "Move to its own note" takes one segment out of a note (section 7). A move does not reset the window. The window still looks at the most recent capture, in whichever note now holds it, so a capture made within the window of a segment you have just moved out joins that segment's new note.
 
 ## 4. Capturing
@@ -174,7 +174,7 @@ Everything the iPhone does, plus:
 | Menu bar icon | A click opens the menu: New Note, Open Knot, Settings and Quit. The icon shows when Knot is recording. |
 | Main window | The stream, search and the open note. |
 | Siri, Shortcuts | The same actions as on iPhone. |
-| `knot` command and MCP server | See section 10. |
+| `knot` command | See section 10. |
 
 In Settings, choose a key with at least one modifier or a function key. Settings asks for another shortcut if another app registered that shortcut exclusively. If the other app registered it as an ordinary shortcut, Knot gets the shortcut and the other app stops receiving it while Knot holds the registration.
 
@@ -221,14 +221,14 @@ Use the foreground Watch app to start recording. WP-19 PR 3 still needs to verif
 - New text enters through the capture field, which is the last element of every open note. Capturing in an older note looks the same as capturing in a new one, and a capture surface that shows a note is that note with its field focused.
 - A title is the heading of the note. It is edited in place and can be cleared.
 - "Show original" shows the raw transcript and returns to the text as it was, your edits included.
-- A segment written through the command line or MCP carries a quiet mark. A segment made by a newer Knot says so and asks for an update.
+- A segment written through the command line carries a quiet mark. A segment made by a newer Knot says so and asks for an update.
 - Search is full text over titles, segment text and recognised handwriting. It filters the stream as you type.
 - Delete works on a segment or a whole note. It can be undone at once, and deleted items stay recoverable for 30 days.
 - "Move to its own note" takes one segment out of a note and makes it a note by itself. It repairs a grouping the window got wrong. It is offered on a segment when its note holds another capture that is not deleted, and never on a capture still in progress. The segments of one capture that was too long for one segment move together. The segment keeps its text, its recording or drawing, and any work still pending on it. The new note is dated by that capture, so it takes its place in the stream by its own time, and the note it left stays open in front of you. Titles stay where they are. A title you typed is never touched, and a title that Knot generated is dropped if it no longer fits the note it is on, which then shows its first line. The move can be undone at once, like a delete. In the app, a move that is not undone at once stays: v1 does not put a segment into another existing note. The command line can return a moved segment for 30 days (section 10).
 - If a note you have open is deleted on another device, the note says so and offers to restore it.
 - "Remove recording" keeps a voice segment's text and deletes its audio. The text stays, without a player. It is offered once the segment has text: until then the recording is all there is.
 - If a late save of a capture reaches Knot after you changed that capture's text, your text stays, and the late save is added beside it, marked as a conflict, as for an edit made on two devices (section 9).
-- Notes are edited in Knot, or through the command line and MCP server. Nothing else writes to them.
+- Notes are edited in Knot, or through the command line. Nothing else writes to them.
 
 ## 8. Getting notes out
 
@@ -236,7 +236,7 @@ Use the foreground Watch app to start recording. WP-19 PR 3 still needs to verif
 - Export everything to a folder of Markdown files with their recordings and drawings. Export first downloads any that are still on another device, and lists those it could not get.
 - An export writes the notes the stream shows. A deleted note, a note with no live segment and a deleted segment stay behind.
 - On the Mac, drag a note out of the window. It drops as text into another app, or as a Markdown file into Finder. Recordings and drawings stay behind; Share sends those.
-- On the Mac, the command line and MCP server read and write notes.
+- On the Mac, the command line reads and writes notes.
 - There is no continuous mirror into a folder and no Obsidian integration.
 
 ## 9. Sync
@@ -255,9 +255,9 @@ Use the foreground Watch app to start recording. WP-19 PR 3 still needs to verif
 - Sync sits behind a feature gate so that it can become a paid feature later. In v1 the gate is open and there is no purchase flow.
 - The watch does not use iCloud. It talks to its iPhone directly, so it works with sync off.
 
-## 10. Command line and MCP (Mac)
+## 10. Command line (Mac)
 
-`knot` ships inside the Mac app and works whether or not the app is running. It stays off until you turn on command-line access in Settings. Its main user is an agent acting for you, so every command finishes without asking anything.
+`knot` ships inside the Mac app and works whether or not the app is running. It stays off until you turn on command-line access in Settings. Its main user is an agent acting for you, so every command finishes without asking anything. v1 has no MCP server: an agent uses the command. The owner decided it on 2026-12-10.
 
 | Command | Does |
 |---|---|
@@ -273,7 +273,6 @@ Use the foreground Watch app to start recording. WP-19 PR 3 still needs to verif
 | `knot delete <id>`, `knot restore <id>` | Deletes a note or segment, and undoes that. `restore` also brings back text that `edit` replaced. |
 | `knot export` | Streams the export to standard output. |
 | `knot status` | Shows the store, how current it is, the open window and the versions in use. |
-| `knot mcp` | Runs the MCP server on standard input and output. |
 
 Rules:
 
@@ -287,14 +286,12 @@ Rules:
 - **Is a note finished.** Each note says whether it is settled: its window has closed, and nothing is still being transcribed, cleaned or downloaded. A segment whose step failed waits for a person and not for work, so it does not keep its note unsettled. Neither does a segment that shows "Kept, no text", which is a final state on this device (section 5). A settled note can still gain a late capture, or text that another device makes, and then it appears in `knot changes` again. Settling by time alone writes nothing, so an unsettled note carries the time at which it will settle if nothing else happens, or no time while work still runs, and an agent reads it again then. Each segment carries its state, in the six names of section 5 or as made by a newer Knot, where its text came from and its revision.
 - **Is the store current.** Every result says whether Knot is running, whether sync is on, and when it last synced. Text output adds one line on standard error when the store may be behind. That is information, never an error.
 - **Export.** The command streams its payload to standard output and writes diagnostics to standard error. It downloads nothing. If a recording or drawing is still on another device, it writes no payload and reports what is missing. Pass `--skip-missing` to export the rest and list what was left out.
-- **Installing.** The owner chose to keep a copyable shell command in Command-line access in Settings. Paste it into your shell to put an `exec` shim on your PATH as `knot`, or `knot-dev` in development. The shim runs the tool at its real path inside the app.
-- **MCP clients.** Use an unsandboxed client. Settings gives the absolute path to the installed executable and the `mcp` argument. The default paths are `/Applications/Knot.app/Contents/MacOS/knot-cli` and `/Applications/Knot Dev.app/Contents/MacOS/knot-dev`.
+- **Installing.** Turning on command-line access in Settings asks whether to install the `knot` command, or `knot-dev` in development, unless a working command for this build is installed already, and then installs it. The question is the system's folder picker, opened at a suggested folder (such as `/opt/homebrew/bin` when present and user-owned, otherwise `~/.local/bin`), with an Install button, because a sandboxed app writes outside its container only where you choose. Knot puts there an `exec` shim that runs the tool at its real path inside the app, and updates an older Knot shim if one points elsewhere. If an unrelated file already uses that name in the chosen folder, Knot leaves it untouched, says so and lets you pick another folder. Settings then says where the command is installed, checks the chosen folder against the system's ordered `PATH` configuration, warns in plain words if the folder is not in that default `PATH` or is shadowed by an earlier command of the same name, and lets you choose another folder. Settings shows no shell commands to paste. If you cancel a folder change, or the new folder cannot be written or holds an unrelated file, any working command already installed in an earlier folder keeps its verified status (with the failure reason shown when not cancelled); only when no working command is installed does Settings say that the command is not installed and offer to install it again. The owner decided it on 2026-12-10.
+- **Agents.** An agent runs `knot` from a process that is not sandboxed itself, such as a shell: the tool has its own sandbox, and it stops at once when a sandboxed program starts it.
 - **Errors.** Every error says what failed, the fix, whether a retry is safe and what was written, under a stable code. With `--json` it is one object on standard error. Exit codes: 0 done, 1 unexpected, 2 usage, 3 ID not found or ambiguous, 4 access off, 5 conflict, 6 store busy, 7 the store needs the owner, 8 incomplete.
-- **Compatibility.** JSON output carries a schema number that changes only on a breaking change. A renamed flag or tool keeps working for one release, with a warning. A code never changes its meaning.
-- A segment written this way is marked as coming from the command line or from MCP.
-- A delete made through them can be undone for 30 days, like any other.
-
-The MCP server offers the same operations as tools, except export. A capture made by an agent follows the append window unless the agent asks for a new note, and the tool makes it say which. While command-line access is off the server still answers, and each tool call fails with the reason.
+- **Compatibility.** JSON output carries a schema number that changes only on a breaking change. A renamed flag or command keeps working for one release, with a warning. A code never changes its meaning.
+- A segment written this way is marked as coming from the command line.
+- A delete made through it can be undone for 30 days, like any other.
 
 ## 11. Settings
 
@@ -304,7 +301,7 @@ This is the complete list.
 - Clean up transcripts, on or off. When cleanup is unavailable on the device, the row says why.
 - English variant used for transcription. It follows the device region by default and falls back to US English.
 - iCloud sync, on or off, with its status.
-- On Mac, the hotkey, launch at login, and command-line access. Command-line access shows the copyable command that installs the PATH shim for `knot` or `knot-dev`, plus setup for MCP clients (§10).
+- On Mac, the hotkey, launch at login, and command-line access. Turning command-line access on asks whether to install the `knot` command, or `knot-dev` in development, and installs it, with no shell commands to paste (§10).
 - Export all notes.
 - Recently deleted.
 - About: version, licence and source link. In test builds, a diagnostics export that holds no note text, an export of the store as it is, and a restore of a kept copy.

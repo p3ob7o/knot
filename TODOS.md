@@ -176,7 +176,7 @@ Items deferred from Knot v1 by the plan review of 2026-11-19, and by the owner's
 
 **Why:** Agents get each capture pushed to them, instead of polling with `knot list --since`.
 
-**Context:** v1 gives agents pull access through the `knot` command and the MCP server. Push needs a new setting, and a sandboxed app cannot run arbitrary commands freely, so the design has to be worked out. Running a Shortcut is the likely route. Start with the processing queue's "ready" transition and the result of spike SP-3.
+**Context:** v1 gives agents pull access through the `knot` command. Push needs a new setting, and a sandboxed app cannot run arbitrary commands freely, so the design has to be worked out. Running a Shortcut is the likely route. Start with the processing queue's "ready" transition and the result of spike SP-3.
 
 **Effort:** M
 **Priority:** P2
