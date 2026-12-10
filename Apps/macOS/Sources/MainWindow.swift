@@ -49,8 +49,9 @@ struct MainWindow: View {
                     openMicrophoneSettings: MacMicrophone.openPrivacySettings, shareSegment: shareSegment,
                     observesRecordings: false
                 )
+                .disabled(shell.isDeletingDetail)
                 .background {
-                    if !searchPresented, !shell.searchRequested {
+                    if !searchPresented, !shell.searchRequested, !shell.isDeletingDetail {
                         let detail = shell.detail
                         MacCaptureFocusRequest(model: shell.detailModel) {
                             shell.captureFocusReady(for: detail)
@@ -120,6 +121,27 @@ struct MainWindow: View {
         .task(id: shell.sidebarDeletion.model?.undoOffer) {
             await shell.observeSidebarDeletionUndo()
         }
+        .onChange(of: shell.detailModel.fieldText) { _, text in
+            if !text.isEmpty {
+                shell.sidebarDeletion.dismissForDetailActivity(
+                    fieldText: text, typedCapture: shell.detailModel.typedCapture,
+                    recording: shell.detailModel.recording)
+            }
+        }
+        .onChange(of: shell.detailModel.typedCapture) { _, capture in
+            if capture != nil {
+                shell.sidebarDeletion.dismissForDetailActivity(
+                    fieldText: shell.detailModel.fieldText, typedCapture: capture,
+                    recording: shell.detailModel.recording)
+            }
+        }
+        .onChange(of: shell.detailModel.recording) { _, phase in
+            if phase != .idle {
+                shell.sidebarDeletion.dismissForDetailActivity(
+                    fieldText: shell.detailModel.fieldText, typedCapture: shell.detailModel.typedCapture,
+                    recording: phase)
+            }
+        }
         .sheet(item: $sharedFile) { file in
             VStack(spacing: 16) {
                 ShareLink(item: file.url) { Label("Share file", systemImage: "square.and.arrow.up") }
@@ -149,6 +171,7 @@ struct MainWindow: View {
         NoteActionsButton(
             record: record, timeZone: timeZone,
             openRecentlyDeleted: { shell.showsRecentlyDeleted = true },
+            canDelete: { shell.detailModel.recording == .idle && !shell.detailModel.isEnding },
             deleteNote: { shell.deleteNote(record.note.id) })
     }
 
@@ -176,6 +199,8 @@ private struct NoteActionsButton: View {
     let record: NoteRecord
     let timeZone: TimeZone
     let openRecentlyDeleted: () -> Void
+    /// Whether the note can be deleted now: not while a recording runs or an end is in flight.
+    let canDelete: () -> Bool
     let deleteNote: () -> Void
     @State private var presenter = NoteActionsMenuPresenter()
 
@@ -184,22 +209,23 @@ private struct NoteActionsButton: View {
             presenter.present(
                 for: record, timeZone: timeZone,
                 openRecentlyDeleted: openRecentlyDeleted,
-                deleteNote: deleteNote)
+                canDelete: canDelete(), deleteNote: deleteNote)
         }
         .help("Note actions")
     }
 }
 
 @MainActor
-private final class NoteActionsMenuPresenter: NSObject {
+private final class NoteActionsMenuPresenter: NSObject, NSMenuItemValidation {
     private var activePicker: NSSharingServicePicker?
     private var copyAction: (() -> Void)?
     private var recentlyDeletedAction: (() -> Void)?
     private var deleteAction: (() -> Void)?
+    private var allowsDelete = true
 
     func present(
         for record: NoteRecord, timeZone: TimeZone,
-        openRecentlyDeleted: @escaping () -> Void, deleteNote: @escaping () -> Void
+        openRecentlyDeleted: @escaping () -> Void, canDelete: Bool, deleteNote: @escaping () -> Void
     ) {
         guard let window = MainWindowOpener.window ?? NSApp.keyWindow,
             let content = window.contentView
@@ -211,6 +237,7 @@ private final class NoteActionsMenuPresenter: NSObject {
         }
         recentlyDeletedAction = openRecentlyDeleted
         deleteAction = deleteNote
+        allowsDelete = canDelete
 
         let menu = NSMenu(title: String(localized: "Note actions"))
         let copyItem = NSMenuItem(
@@ -269,6 +296,11 @@ private final class NoteActionsMenuPresenter: NSObject {
             point = NSPoint(x: host.bounds.maxX - 48, y: host.isFlipped ? 48 : host.bounds.maxY - 48)
         }
         menu.popUp(positioning: nil, at: point, in: host)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(performDelete(_:)) { return allowsDelete }
+        return true
     }
 
     @objc private func performCopy(_ sender: Any?) { copyAction?() }

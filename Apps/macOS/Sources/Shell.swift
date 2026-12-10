@@ -62,6 +62,11 @@ final class Shell {
             mainWindowSheetOpen: showsRecentlyDeleted)
     }
     var detailModel: NoteViewModel { openNote ?? capture }
+    /// True while the note currently shown in the detail column is being deleted.
+    var isDeletingDetail: Bool {
+        guard let id = sidebarDeletion.deletingNote else { return false }
+        return detailModel.mode == .note(id) || detailModel.noteID == id
+    }
     var isTestLaunch: Bool {
         #if DEBUG
             ProcessSigns.current.holds(.agent) || ProcessSigns.current.holds(.test)
@@ -180,13 +185,39 @@ final class Shell {
         changingNote = true
         defer { changingNote = false }
         let current = detailModel
-        await sidebarDeletion.delete(id, detail: current) {
-            NoteViewModel(
-                environment: environment, context: composition.context, surface: .macWindow, opening: id,
-                followsAppendWindow: false, announcer: VoiceOverAnnouncer())
-        }
+        await sidebarDeletion.delete(
+            id, detail: current, commitEdits: commitFieldEditors,
+            closeOpenNote: { [weak self] in self?.closeDeletedOpenNote(current) },
+            makeModel: {
+                NoteViewModel(
+                    environment: environment, context: composition.context, surface: .macWindow, opening: id,
+                    followsAppendWindow: false, announcer: VoiceOverAnnouncer())
+            })
         if !search.query.isEmpty { search.setQuery(search.query) }
         await drainPendingOpens(ignoring: id)
+    }
+
+    /// Ends editing in the main window, so that a title or segment being edited commits before
+    /// its note is deleted rather than when its view goes away. Returns `false` if AppKit refuses
+    /// to end editing or focus stays in a text editor.
+    private func commitFieldEditors() async -> Bool {
+        guard let window = MainWindowOpener.window, window.firstResponder is NSTextView else { return true }
+        guard window.makeFirstResponder(nil) else { return false }
+        // Let SwiftUI observe focus leaving the field editor and enqueue its commit before settle().
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(50))
+        return !(window.firstResponder is NSTextView)
+    }
+
+    /// The note open in the detail column was deleted here: the column shows a blank capture
+    /// surface, and the sidebar keeps the deleted note's undo offer.
+    private func closeDeletedOpenNote(_ model: NoteViewModel) {
+        guard openNote === model else { return }
+        openNote = nil
+        mainWindowLifecycle.trackOpenNote(nil)
+        focusedDetail = nil
+        detail = .capture
+        capture.prepareNewCapture()
     }
 
     func undoSidebarDeletion() {
@@ -194,6 +225,9 @@ final class Shell {
         model.undo()
         Task {
             await model.settle()
+            if sidebarDeletion.model === model, model.undoOffer == nil, model.problem == nil {
+                sidebarDeletion.dismiss()
+            }
             if !search.query.isEmpty { search.setQuery(search.query) }
         }
     }
@@ -326,10 +360,7 @@ final class Shell {
         return models.allSatisfy { captureFinished($0) }
     }
 
-    private func captureFinished(_ model: NoteViewModel) -> Bool {
-        if case .couldNotSave = model.problem { return false }
-        return model.typedCapture == nil && model.fieldText.isEmpty
-    }
+    private func captureFinished(_ model: NoteViewModel) -> Bool { model.captureFinished }
 
     func prepareRestore() async -> Bool {
         await recording.stopAndSettle()

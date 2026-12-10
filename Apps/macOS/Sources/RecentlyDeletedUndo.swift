@@ -48,23 +48,100 @@ final class RecentlyDeletedUndo: Announcer {
 @Observable
 final class SidebarNoteDeletion {
     private(set) var model: NoteViewModel?
+    /// Non-nil while the detail column's own note is being deleted, so `MainWindow` disables
+    /// typing and editing in the outgoing view until the delete settles.
+    private(set) var deletingNote: NoteID?
+    @ObservationIgnored private var dismissGeneration: UInt64 = 0
+    @ObservationIgnored private var lastFailedDelete: (note: NoteID, problem: SurfaceProblem)?
 
-    func delete(_ id: NoteID, detail: NoteViewModel, makeModel: () -> NoteViewModel) async {
+    /// Deletes note `id`. When the detail column shows it, the detail's own model deletes it,
+    /// after its field editors commit and its typed capture is saved and ended: a note is never
+    /// deleted under a recording, an end in flight, an edit conflict, an unresolved editor error,
+    /// or text that did not save. An open note that closes leaves the column through
+    /// `closeOpenNote`, and its model stays here to offer the undo in the sidebar unless the offer
+    /// was dismissed while the delete ran. A capture surface that showed the note offers the undo
+    /// itself.
+    func delete(
+        _ id: NoteID, detail: NoteViewModel, commitEdits: () async -> Bool = { true },
+        closeOpenNote: () -> Void = {}, makeModel: () -> NoteViewModel
+    ) async {
         dismiss()
-        let target: NoteViewModel
-        if detail.mode == .note(id) || detail.noteID == id {
-            target = detail
-        } else {
-            target = makeModel()
-            model = target
+        let generation = dismissGeneration
+        guard detail.mode == .note(id) || detail.noteID == id else {
+            await deleteElsewhere(id, generation: generation, makeModel: makeModel)
+            return
         }
+        guard detail.recording == .idle, !detail.isEnding, detail.editConflicts.isEmpty else { return }
+        // Keep an unresolved editor/save failure visible instead of clearing it before deletion.
+        // Only clear a problem recorded by an earlier failed delete of this same note so retry works.
+        if let existing = detail.problem {
+            guard let previous = lastFailedDelete, previous.note == id, previous.problem == existing else {
+                return
+            }
+            detail.dismissProblem()
+        }
+        lastFailedDelete = nil
+        deletingNote = id
+        defer { if deletingNote == id { deletingNote = nil } }
+        guard await commitEdits() else { return }
+        detail.endCapture()
+        await detail.settle()
+        guard detail.recording == .idle, detail.captureFinished, detail.editConflicts.isEmpty,
+            detail.problem == nil
+        else { return }
+        guard detail.mode == .note(id) || detail.noteID == id else {
+            await deleteElsewhere(id, generation: generation, makeModel: makeModel)
+            return
+        }
+        detail.deleteNote()
+        await detail.settle()
+        if detail.mode == .note(id) {
+            if detail.isClosed {
+                guard detail.captureFinished else { return }
+                if dismissGeneration == generation {
+                    model = detail
+                } else {
+                    detail.dismissUndo()
+                }
+                closeOpenNote()
+            } else if let problem = detail.problem {
+                lastFailedDelete = (id, problem)
+            }
+        } else {
+            if let problem = detail.problem {
+                lastFailedDelete = (id, problem)
+            }
+            if dismissGeneration != generation {
+                detail.dismissUndo()
+            }
+        }
+    }
+
+    private func deleteElsewhere(_ id: NoteID, generation: UInt64, makeModel: () -> NoteViewModel) async {
+        let target = makeModel()
+        model = target
         target.deleteNote()
         await target.settle()
+        if dismissGeneration != generation {
+            target.dismissUndo()
+            if model === target { model = nil }
+        }
     }
 
     func dismiss() {
+        dismissGeneration &+= 1
         model?.dismissUndo()
         model = nil
+    }
+
+    /// Clears a sidebar Undo offer when the person starts typing or recording on the detail
+    /// surface, so the offer lasts until the next action even when the detail owns a different
+    /// model than the deleted note.
+    func dismissForDetailActivity(fieldText: String, typedCapture: CaptureID?, recording: KnotUI.RecordingPhase) {
+        guard model != nil else { return }
+        if !fieldText.isEmpty || typedCapture != nil || recording != .idle {
+            dismiss()
+        }
     }
 
     /// Clears the sidebar Undo offer if the note was restored or purged outside this model.
@@ -86,6 +163,14 @@ final class SidebarNoteDeletion {
             guard !Task.isCancelled, model?.undoOffer != nil else { return }
             await reconcile(using: notes)
         }
+    }
+}
+
+extension NoteViewModel {
+    /// The field's typed capture is saved and ended, with nothing left in the field.
+    var captureFinished: Bool {
+        if case .couldNotSave = problem { return false }
+        return typedCapture == nil && fieldText.isEmpty
     }
 }
 
