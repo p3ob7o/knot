@@ -53,7 +53,7 @@ struct MainWindow: View {
                 .background {
                     if !searchPresented, !shell.searchRequested, !shell.isDeletingDetail {
                         let detail = shell.detail
-                        MacCaptureFocusRequest(model: shell.detailModel) {
+                        MacCaptureFocusRequest(model: shell.detailModel, request: shell.captureFocusRequest) {
                             shell.captureFocusReady(for: detail)
                         }
                     }
@@ -127,6 +127,10 @@ struct MainWindow: View {
                     fieldText: text, typedCapture: shell.detailModel.typedCapture,
                     recording: shell.detailModel.recording)
             }
+        }
+        .onChange(of: shell.detailModel.isNewNote) { _, isNew in
+            // New note, from the menu or from the note's own button, leaves the focus in the field.
+            if isNew { shell.requestCaptureFocus() }
         }
         .onChange(of: shell.detailModel.typedCapture) { _, capture in
             if capture != nil {

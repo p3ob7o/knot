@@ -75,6 +75,8 @@ final class Shell {
         #endif
     }
     private(set) var detail: Detail = .capture
+    /// Each change asks for the keyboard focus in the detail column's capture field.
+    private(set) var captureFocusRequest = 0
     /// The model of the note in the detail column, while one is open.
     private(set) var openNote: NoteViewModel?
     @ObservationIgnored private(set) var focusedDetail: Detail?
@@ -82,6 +84,11 @@ final class Shell {
     func captureFocusReady(for target: Detail) {
         guard target == detail else { return }
         focusedDetail = target
+    }
+
+    /// Puts the keyboard focus in the detail column's capture field once it takes typing.
+    func requestCaptureFocus() {
+        captureFocusRequest += 1
     }
 
     init() {
@@ -102,7 +109,7 @@ final class Shell {
         let panelModel = NoteViewModel(
             environment: environment, context: context, surface: .macPanel, followsAppendWindow: false,
             announcer: VoiceOverAnnouncer(), fetchAttachmentMetadata: composition.attachmentMetadata)
-        panel = CapturePanel(model: panelModel)
+        panel = CapturePanel(model: panelModel, openMicrophoneSettings: MacMicrophone.openPrivacySettings)
         let recording = MacCaptureCoordinator(
             panel: panel, environment: environment,
             onboardingDefaults: composition.live.flatMap { UserDefaults(suiteName: $0.configuration.settingsSuite) })
@@ -302,6 +309,7 @@ final class Shell {
     func newNote() {
         sidebarDeletion.dismiss()
         detailModel.newNote()
+        requestCaptureFocus()
     }
 
     /// Clears a capture surface when the main window closes. A live recording stays undisturbed,

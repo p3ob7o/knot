@@ -5,8 +5,10 @@ import KnotUI
 import Observation
 import SwiftUI
 
+/// Open to a subclass only so that unit tests can stand in for the window server: a test panel
+/// never takes the keyboard and never shows.
 @MainActor
-final class CapturePanelWindow: NSPanel {
+class CapturePanelWindow: NSPanel {
     var onInteraction: (() -> Void)?
     var onEscape: (() -> Void)?
     var onDone: (() -> Void)?
@@ -49,13 +51,31 @@ final class CapturePanelWindow: NSPanel {
         super.sendEvent(event)
     }
 
+    enum Shortcut: Equatable {
+        case done
+        case newNote
+    }
+
+    /// ⌘↩ (Return, or Enter on the keypad) is Done and ⌘N is New note. Caps Lock makes
+    /// `charactersIgnoringModifiers` upper case, and changes neither.
+    static func shortcut(characters: String?, flags: NSEvent.ModifierFlags) -> Shortcut? {
+        guard Hotkey.Modifiers(eventFlags: flags) == .command else { return nil }
+        switch characters?.lowercased() {
+        case "\r", "\u{3}": return .done
+        case "n": return .newNote
+        default: return nil
+        }
+    }
+
+    /// Either shortcut counts as an interaction, like a key typed in the panel.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = Hotkey.Modifiers(eventFlags: event.modifierFlags)
-        guard flags == .command else { return super.performKeyEquivalent(with: event) }
-        switch event.charactersIgnoringModifiers {
-        case "\r": onDone?()
-        case "n": onNewNote?()
-        default: return super.performKeyEquivalent(with: event)
+        guard event.type == .keyDown,
+            let shortcut = Self.shortcut(characters: event.charactersIgnoringModifiers, flags: event.modifierFlags)
+        else { return super.performKeyEquivalent(with: event) }
+        onInteraction?()
+        switch shortcut {
+        case .done: onDone?()
+        case .newNote: onNewNote?()
         }
         return true
     }
@@ -67,7 +87,9 @@ final class CapturePanelWindow: NSPanel {
 @Observable
 final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     let model: NoteViewModel
-    private let window = CapturePanelWindow()
+    let openMicrophoneSettings: @MainActor () -> Void
+    private let window: CapturePanelWindow
+    private let watchesOutsideClicks: Bool
     private var dismissal = PanelDismissal()
     private var screen: NSScreen?
     private var draggedCenters: [UInt32: NSPoint] = [:]
@@ -86,7 +108,10 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     private var hideTask: Task<Void, Never>?
     private var closeTask: Task<Void, Never>?
     private(set) var presentation: PanelPresentation = .typing
+    /// Each change asks for the keyboard focus in the field (`MacCaptureFocusRequest`).
     private(set) var focusRequest = 0
+    /// The window's `acceptsKeyboard`, where SwiftUI can see it.
+    private(set) var takesKeyboard = false
     private(set) var maxHeight: CGFloat = 380
     private(set) var held = false
     private(set) var continuesNote: Bool?
@@ -98,10 +123,20 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     var openSettings: (() -> Void)?
     var isVisible: Bool { window.isVisible }
     var isKey: Bool { window.isKeyWindow }
+    /// The field may hold the keyboard focus: the panel takes the keyboard and is not closing.
+    var fieldMayTakeFocus: Bool { takesKeyboard && closeTask == nil }
     private var outcomeRecord: NoteRecord?
 
-    init(model: NoteViewModel) {
+    /// `watchesOutsideClicks` is false only in unit tests, which must not hear the owner's
+    /// clicks in other apps.
+    init(
+        model: NoteViewModel, openMicrophoneSettings: @escaping @MainActor () -> Void,
+        window: CapturePanelWindow = CapturePanelWindow(), watchesOutsideClicks: Bool = true
+    ) {
         self.model = model
+        self.openMicrophoneSettings = openMicrophoneSettings
+        self.window = window
+        self.watchesOutsideClicks = watchesOutsideClicks
         super.init()
         window.delegate = self
         window.onInteraction = { [weak self] in self?.interact() }
@@ -195,7 +230,7 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
         }
         self.presentation = presentation
         dismissal.show(presentation)
-        window.acceptsKeyboard = presentation.takesKeyboard
+        acceptKeyboard(presentation.takesKeyboard)
         if presentation.takesKeyboard {
             window.makeKeyAndOrderFront(nil)
             focusRequest += 1
@@ -205,16 +240,33 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
         monitorOutsideClicks()
     }
 
+    /// ⌘↩: Done means done. The typed capture ends and the panel closes once it is saved. A
+    /// capture that could not be saved keeps the panel open with its text and the reason
+    /// (`close()`).
     func done() {
-        guard model.fieldAcceptsTyping else { return }
-        model.endCapture()
+        guard model.fieldAcceptsTyping, closeTask == nil else { return }
+        close()
     }
 
+    /// Return in the field ends the typed capture and keeps the panel open; ⌘↩ is Done.
+    func submit() {
+        guard model.fieldAcceptsTyping, closeTask == nil else { return }
+        model.endCapture()
+        if window.acceptsKeyboard { focusRequest += 1 }
+    }
+
+    /// ⌘N. The field gives up the focus while the typed capture ends, and takes it back after.
+    /// A close under way wins: its reset makes the next capture a new note anyway.
     func newNote() {
-        guard model.fieldAcceptsTyping else { return }
+        guard model.fieldAcceptsTyping, closeTask == nil else { return }
         finished = nil
         model.newNote()
-        if window.isKeyWindow { focusRequest += 1 }
+        if window.acceptsKeyboard { focusRequest += 1 }
+    }
+
+    private func acceptKeyboard(_ accepts: Bool) {
+        window.acceptsKeyboard = accepts
+        takesKeyboard = accepts
     }
 
     func edit(_ text: String) {
@@ -228,7 +280,7 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
         hideTask?.cancel()
         hideTask = nil
         if !window.acceptsKeyboard {
-            window.acceptsKeyboard = true
+            acceptKeyboard(true)
             if model.recording == .idle { window.makeKey() }
         }
     }
@@ -242,6 +294,9 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
             guard !Task.isCancelled else { return }
             if case .couldNotSave = model.problem {
                 closeTask = nil
+                // The panel stays with the text and the reason. The field gets the keyboard back
+                // only while the panel has it: a close by a click elsewhere leaves that focus alone.
+                if window.isKeyWindow { focusRequest += 1 }
                 return
             }
             // Process the reset before hiding so the next hold starts a new note.
@@ -254,7 +309,7 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
             closeTask = nil
             stopMonitoringClicks()
             window.orderOut(nil)
-            window.acceptsKeyboard = false
+            acceptKeyboard(false)
             finished = nil
             hideTask?.cancel()
             hideTask = nil
@@ -292,7 +347,7 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     }
 
     private func monitorOutsideClicks() {
-        guard localMouse == nil, globalMouse == nil else { return }
+        guard watchesOutsideClicks, localMouse == nil, globalMouse == nil else { return }
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         localMouse = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
             if let self, event.window !== window, presentation == .typing { close() }
@@ -335,7 +390,7 @@ private struct CapturePanelPage: View {
                 let micRefused = problem == .couldNotStartRecording(KnotError.microphonePermissionRefused.code)
                 Banner(problem.message, symbol: micRefused ? "mic.slash" : "exclamationmark.triangle", role: .failed) {
                     if micRefused {
-                        Button("Open Settings", action: MacMicrophone.openPrivacySettings)
+                        Button("Open Settings", action: panel.openMicrophoneSettings)
                             .modifier(NoticeActionStyle())
                     }
                 }
@@ -376,16 +431,27 @@ private struct CapturePanelPage: View {
         .fixedSize(horizontal: false, vertical: true)
         .glassEffect(in: RoundedRectangle(cornerRadius: theme.radii.radiusXl))
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { panel.resize($0) }
+        .background {
+            // SwiftUI builds this view at the panel's first showing, after that showing asked:
+            // it asks on appear too, while the panel takes the keyboard.
+            MacCaptureFocusRequest(
+                fieldReady: !showsLive && model.fieldAcceptsTyping, allowed: panel.fieldMayTakeFocus,
+                request: panel.focusRequest, requireKeyWindow: true
+            ) { fieldFocused = true }
+        }
         .onChange(of: panel.focusRequest, initial: true) { _, request in
-            if request > 0 { fieldFocused = true }
+            if request > 0, panel.fieldMayTakeFocus { fieldFocused = true }
         }
         .onChange(of: panel.finalSegment?.state) { _, _ in panel.updateAutoHide() }
         .task { await model.observeStore() }
         .task { await model.followWindow(every: .seconds(5)) }
     }
 
+    /// The live recording shows in the field's place.
+    private var showsLive: Bool { panel.liveSince != nil || phase.isRecording || phase == .stopping }
+
     @ViewBuilder private var page: some View {
-        if panel.liveSince != nil || phase.isRecording || phase == .stopping {
+        if showsLive {
             let final = model.liveTranscript.final
             let volatile = model.liveTranscript.volatile
             if let continues = panel.continuesNote {
@@ -420,7 +486,7 @@ private struct CapturePanelPage: View {
             }
             CaptureField(
                 text: model.fieldText, acceptsTyping: model.fieldAcceptsTyping, isFocused: $fieldFocused,
-                typeRole: .captureField, onChange: panel.edit, onSubmit: panel.done
+                typeRole: .captureField, onChange: panel.edit, onSubmit: panel.submit
             )
             .lineLimit(1...maxLines)
         }
