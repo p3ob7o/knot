@@ -48,14 +48,19 @@ final class RecentlyDeletedUndo: Announcer {
 @Observable
 final class SidebarNoteDeletion {
     private(set) var model: NoteViewModel?
+    /// Non-nil while the detail column's own note is being deleted, so `MainWindow` disables
+    /// typing and editing in the outgoing view until the delete settles.
+    private(set) var deletingNote: NoteID?
     @ObservationIgnored private var dismissGeneration: UInt64 = 0
+    @ObservationIgnored private var lastFailedDelete: (note: NoteID, problem: SurfaceProblem)?
 
     /// Deletes note `id`. When the detail column shows it, the detail's own model deletes it,
     /// after its field editors commit and its typed capture is saved and ended: a note is never
-    /// deleted under a recording, an end in flight, an edit conflict, or text that did not save.
-    /// An open note that closes leaves the column through `closeOpenNote`, and its model stays
-    /// here to offer the undo in the sidebar unless the offer was dismissed while the delete ran.
-    /// A capture surface that showed the note offers the undo itself.
+    /// deleted under a recording, an end in flight, an edit conflict, an unresolved editor error,
+    /// or text that did not save. An open note that closes leaves the column through
+    /// `closeOpenNote`, and its model stays here to offer the undo in the sidebar unless the offer
+    /// was dismissed while the delete ran. A capture surface that showed the note offers the undo
+    /// itself.
     func delete(
         _ id: NoteID, detail: NoteViewModel, commitEdits: () async -> Bool = { true },
         closeOpenNote: () -> Void = {}, makeModel: () -> NoteViewModel
@@ -67,7 +72,17 @@ final class SidebarNoteDeletion {
             return
         }
         guard detail.recording == .idle, !detail.isEnding, detail.editConflicts.isEmpty else { return }
-        detail.dismissProblem()
+        // Keep an unresolved editor/save failure visible instead of clearing it before deletion.
+        // Only clear a problem recorded by an earlier failed delete of this same note so retry works.
+        if let existing = detail.problem {
+            guard let previous = lastFailedDelete, previous.note == id, previous.problem == existing else {
+                return
+            }
+            detail.dismissProblem()
+        }
+        lastFailedDelete = nil
+        deletingNote = id
+        defer { if deletingNote == id { deletingNote = nil } }
         guard await commitEdits() else { return }
         detail.endCapture()
         await detail.settle()
@@ -80,15 +95,25 @@ final class SidebarNoteDeletion {
         }
         detail.deleteNote()
         await detail.settle()
-        if detail.mode == .note(id), detail.isClosed {
-            if dismissGeneration == generation {
-                model = detail
-            } else {
+        if detail.mode == .note(id) {
+            if detail.isClosed {
+                guard detail.captureFinished else { return }
+                if dismissGeneration == generation {
+                    model = detail
+                } else {
+                    detail.dismissUndo()
+                }
+                closeOpenNote()
+            } else if let problem = detail.problem {
+                lastFailedDelete = (id, problem)
+            }
+        } else {
+            if let problem = detail.problem {
+                lastFailedDelete = (id, problem)
+            }
+            if dismissGeneration != generation {
                 detail.dismissUndo()
             }
-            closeOpenNote()
-        } else if dismissGeneration != generation {
-            detail.dismissUndo()
         }
     }
 

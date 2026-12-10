@@ -62,6 +62,11 @@ final class Shell {
             mainWindowSheetOpen: showsRecentlyDeleted)
     }
     var detailModel: NoteViewModel { openNote ?? capture }
+    /// True while the note currently shown in the detail column is being deleted.
+    var isDeletingDetail: Bool {
+        guard let id = sidebarDeletion.deletingNote else { return false }
+        return detailModel.mode == .note(id) || detailModel.noteID == id
+    }
     var isTestLaunch: Bool {
         #if DEBUG
             ProcessSigns.current.holds(.agent) || ProcessSigns.current.holds(.test)

@@ -49,8 +49,9 @@ struct MainWindow: View {
                     openMicrophoneSettings: MacMicrophone.openPrivacySettings, shareSegment: shareSegment,
                     observesRecordings: false
                 )
+                .disabled(shell.isDeletingDetail)
                 .background {
-                    if !searchPresented, !shell.searchRequested {
+                    if !searchPresented, !shell.searchRequested, !shell.isDeletingDetail {
                         let detail = shell.detail
                         MacCaptureFocusRequest(model: shell.detailModel) {
                             shell.captureFocusReady(for: detail)
