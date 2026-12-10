@@ -48,48 +48,75 @@ final class RecentlyDeletedUndo: Announcer {
 @Observable
 final class SidebarNoteDeletion {
     private(set) var model: NoteViewModel?
+    @ObservationIgnored private var dismissGeneration: UInt64 = 0
 
     /// Deletes note `id`. When the detail column shows it, the detail's own model deletes it,
     /// after its field editors commit and its typed capture is saved and ended: a note is never
-    /// deleted under a recording, an end in flight, or text that did not save. An open note that
-    /// closes leaves the column through `closeOpenNote`, and its model stays here to offer the
-    /// undo in the sidebar. A capture surface that showed the note offers the undo itself.
+    /// deleted under a recording, an end in flight, an edit conflict, or text that did not save.
+    /// An open note that closes leaves the column through `closeOpenNote`, and its model stays
+    /// here to offer the undo in the sidebar unless the offer was dismissed while the delete ran.
+    /// A capture surface that showed the note offers the undo itself.
     func delete(
-        _ id: NoteID, detail: NoteViewModel, commitEdits: () async -> Void = {}, closeOpenNote: () -> Void = {},
-        makeModel: () -> NoteViewModel
+        _ id: NoteID, detail: NoteViewModel, commitEdits: () async -> Bool = { true },
+        closeOpenNote: () -> Void = {}, makeModel: () -> NoteViewModel
     ) async {
         dismiss()
+        let generation = dismissGeneration
         guard detail.mode == .note(id) || detail.noteID == id else {
-            await deleteElsewhere(id, makeModel: makeModel)
+            await deleteElsewhere(id, generation: generation, makeModel: makeModel)
             return
         }
-        guard detail.recording == .idle, !detail.isEnding else { return }
-        await commitEdits()
+        guard detail.recording == .idle, !detail.isEnding, detail.editConflicts.isEmpty else { return }
+        detail.dismissProblem()
+        guard await commitEdits() else { return }
         detail.endCapture()
         await detail.settle()
-        guard detail.recording == .idle, detail.captureFinished else { return }
+        guard detail.recording == .idle, detail.captureFinished, detail.editConflicts.isEmpty,
+            detail.problem == nil
+        else { return }
         guard detail.mode == .note(id) || detail.noteID == id else {
-            await deleteElsewhere(id, makeModel: makeModel)
+            await deleteElsewhere(id, generation: generation, makeModel: makeModel)
             return
         }
         detail.deleteNote()
         await detail.settle()
         if detail.mode == .note(id), detail.isClosed {
-            model = detail
+            if dismissGeneration == generation {
+                model = detail
+            } else {
+                detail.dismissUndo()
+            }
             closeOpenNote()
+        } else if dismissGeneration != generation {
+            detail.dismissUndo()
         }
     }
 
-    private func deleteElsewhere(_ id: NoteID, makeModel: () -> NoteViewModel) async {
+    private func deleteElsewhere(_ id: NoteID, generation: UInt64, makeModel: () -> NoteViewModel) async {
         let target = makeModel()
         model = target
         target.deleteNote()
         await target.settle()
+        if dismissGeneration != generation {
+            target.dismissUndo()
+            if model === target { model = nil }
+        }
     }
 
     func dismiss() {
+        dismissGeneration &+= 1
         model?.dismissUndo()
         model = nil
+    }
+
+    /// Clears a sidebar Undo offer when the person starts typing or recording on the detail
+    /// surface, so the offer lasts until the next action even when the detail owns a different
+    /// model than the deleted note.
+    func dismissForDetailActivity(fieldText: String, typedCapture: CaptureID?, recording: KnotUI.RecordingPhase) {
+        guard model != nil else { return }
+        if !fieldText.isEmpty || typedCapture != nil || recording != .idle {
+            dismiss()
+        }
     }
 
     /// Clears the sidebar Undo offer if the note was restored or purged outside this model.

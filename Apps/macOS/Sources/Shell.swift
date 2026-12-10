@@ -193,12 +193,15 @@ final class Shell {
     }
 
     /// Ends editing in the main window, so that a title or segment being edited commits before
-    /// its note is deleted rather than when its view goes away.
-    private func commitFieldEditors() async {
-        guard let window = MainWindowOpener.window, window.firstResponder is NSTextView else { return }
-        window.makeFirstResponder(nil)
-        // The editors see the focus leave on the next view update.
+    /// its note is deleted rather than when its view goes away. Returns `false` if AppKit refuses
+    /// to end editing or focus stays in a text editor.
+    private func commitFieldEditors() async -> Bool {
+        guard let window = MainWindowOpener.window, window.firstResponder is NSTextView else { return true }
+        guard window.makeFirstResponder(nil) else { return false }
+        // Let SwiftUI observe focus leaving the field editor and enqueue its commit before settle().
+        await Task.yield()
         try? await Task.sleep(for: .milliseconds(50))
+        return !(window.firstResponder is NSTextView)
     }
 
     /// The note open in the detail column was deleted here: the column shows a blank capture
