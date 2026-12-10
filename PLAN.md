@@ -302,7 +302,7 @@ Each brief says what its package starts after, with one row for each PR. This ta
 | WP-34 | 2 | The other commands | WP-10 PR 2; WP-20; the contract pull request for what the tool shows that KnotCore gives no source for |
 | WP-34 | 3 | The tool embedded in the Mac app, an MCP server that WP-34 PR 5 removes, and CLI guide updates | WP-34 PR 2; WP-10f |
 | WP-34 | 4 | Mac Settings `exec` shim and the development-signed two-process app/tool gate (`two-process-app-and-tool-share-a-store`) | WP-34 PR 3; WP-22i; SP-3 |
-| WP-34 | 5 | The MCP server removed: `knot mcp`, its tools and their tests, with the CLI guide and the error entry that name it | WP-34 PR 4; the owner's decision of 2026-12-10 |
+| WP-34 | 5 | The MCP server removed: `knot mcp`, its tools and their tests, with the CLI guide updated | WP-34 PR 4; the owner's decision of 2026-12-10 |
 | WP-35 | 1 | The whole package, built from the direction's structure sheet for the iPad. Held until the keep-gate ruling. | the ruling; WP-18 PR 1; WP-11 PR 4; WP-21 PR 2; WP-30 PR 2 |
 | WP-40 | 1 | The theme: the tokens translated from the handoff, and `DESIGN.md` | the accepted handoff |
 | WP-40 | 40a | The iPhone's screens matched to the handoff | the accepted handoff; WP-40 PR 1; WP-30a |
