@@ -87,6 +87,19 @@ import Testing
         }
     }
 
+    /// The built tool serves no MCP: `mcp` is an unknown command like any other word, answered
+    /// before the access switch and before any store, and nothing waits on standard input.
+    @Test func theBuiltToolRefusesMCPAsAnUnknownCommand() async throws {
+        for words in [["mcp"], ["mcp", "--json"]] {
+            let run = try await Tool.run(words)
+            #expect(run.status == ExitStatus.usage.rawValue, "\(words): \(run.errors)")
+            #expect(run.output.isEmpty)
+            let code = "usage_unknown_command"
+            let expected = words.contains("--json") ? #""code":"\#(code)""# : "knot: error[\(code)]"
+            #expect(run.errors.contains(expected), "\(words): \(run.errors)")
+        }
+    }
+
     @Test func aConfiguredInstallUsesItsAppGroupDefaultsSuite() throws {
         let group = "group.example.knot.dev"
         let tool = ToolInfo(name: "knot-dev", version: "1", flavour: "dev")
@@ -160,7 +173,7 @@ import Testing
         #expect(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)) == before)
     }
 
-    final class ToolStore {
+    private final class ToolStore {
         let root: URL
         let database: StoreDatabase
         private let suite: String
@@ -179,11 +192,9 @@ import Testing
             self.suite = suite
         }
 
-        func turnOnAccess() throws { try setAccess(true) }
-
-        func setAccess(_ enabled: Bool) throws {
+        func turnOnAccess() throws {
             let defaults = try #require(UserDefaults(suiteName: suite))
-            defaults.set(enabled, forKey: SettingKey.commandLineAccess.rawValue)
+            defaults.set(true, forKey: SettingKey.commandLineAccess.rawValue)
             #expect(defaults.synchronize())
         }
 

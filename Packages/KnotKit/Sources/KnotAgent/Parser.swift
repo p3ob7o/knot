@@ -22,8 +22,6 @@ struct Arguments: Equatable {
     var from: String?
     var revision: StampedRevision?
     var cursor: StoreCursor?
-    var noteListCursor: NoteListCursor?
-    var noteSearchCursor: NoteSearchCursor?
     var flags: Set<String> = []
     var integers: [String: Int] = [:]
     var times: [String: Date] = [:]

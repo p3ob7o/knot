@@ -2,10 +2,6 @@ import Foundation
 import KnotAgent
 import KnotCore
 
-#if os(macOS)
-    import KnotStore
-#endif
-
 let info = Bundle.main.infoDictionary ?? [:]
 let arguments = Array(CommandLine.arguments.dropFirst())
 let tool = ToolInfo(
@@ -21,12 +17,6 @@ if let refusal = Agent.refusal(flavour: tool.flavour, environment: environment) 
 
 #if os(macOS)
     let configuration = LiveTool(info: info, tool: tool, environment: environment)
-    if arguments == [CommandTable.mcp.name] {
-        await MCPServer.run(tool: tool, schemaVersion: StoreSchema.currentVersion) { () throws(KnotError) in
-            try configuration.open(output: output, refreshAccess: true)
-        }
-        exit(0)
-    }
     exit(
         await Agent.run(arguments, tool: tool, output: output) { () throws(KnotError) in
             try configuration.open(output: output)

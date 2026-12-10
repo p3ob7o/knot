@@ -1,6 +1,6 @@
 import KnotCore
 
-/// The live entry point of KnotAgent. It provides the commands and the MCP server.
+/// The live entry point of KnotAgent. It provides the commands.
 ///
 /// Until the package that owns KnotAgent fills it in, it returns the environment it is given,
 /// whose ports from this module are still the unavailable ones. KnotApp calls it when it
