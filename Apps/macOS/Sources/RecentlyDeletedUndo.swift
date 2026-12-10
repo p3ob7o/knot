@@ -49,15 +49,40 @@ final class RecentlyDeletedUndo: Announcer {
 final class SidebarNoteDeletion {
     private(set) var model: NoteViewModel?
 
-    func delete(_ id: NoteID, detail: NoteViewModel, makeModel: () -> NoteViewModel) async {
+    /// Deletes note `id`. When the detail column shows it, the detail's own model deletes it,
+    /// after its field editors commit and its typed capture is saved and ended: a note is never
+    /// deleted under a recording, an end in flight, or text that did not save. An open note that
+    /// closes leaves the column through `closeOpenNote`, and its model stays here to offer the
+    /// undo in the sidebar. A capture surface that showed the note offers the undo itself.
+    func delete(
+        _ id: NoteID, detail: NoteViewModel, commitEdits: () async -> Void = {}, closeOpenNote: () -> Void = {},
+        makeModel: () -> NoteViewModel
+    ) async {
         dismiss()
-        let target: NoteViewModel
-        if detail.mode == .note(id) || detail.noteID == id {
-            target = detail
-        } else {
-            target = makeModel()
-            model = target
+        guard detail.mode == .note(id) || detail.noteID == id else {
+            await deleteElsewhere(id, makeModel: makeModel)
+            return
         }
+        guard detail.recording == .idle, !detail.isEnding else { return }
+        await commitEdits()
+        detail.endCapture()
+        await detail.settle()
+        guard detail.recording == .idle, detail.captureFinished else { return }
+        guard detail.mode == .note(id) || detail.noteID == id else {
+            await deleteElsewhere(id, makeModel: makeModel)
+            return
+        }
+        detail.deleteNote()
+        await detail.settle()
+        if detail.mode == .note(id), detail.isClosed {
+            model = detail
+            closeOpenNote()
+        }
+    }
+
+    private func deleteElsewhere(_ id: NoteID, makeModel: () -> NoteViewModel) async {
+        let target = makeModel()
+        model = target
         target.deleteNote()
         await target.settle()
     }
@@ -86,6 +111,14 @@ final class SidebarNoteDeletion {
             guard !Task.isCancelled, model?.undoOffer != nil else { return }
             await reconcile(using: notes)
         }
+    }
+}
+
+extension NoteViewModel {
+    /// The field's typed capture is saved and ended, with nothing left in the field.
+    var captureFinished: Bool {
+        if case .couldNotSave = problem { return false }
+        return typedCapture == nil && fieldText.isEmpty
     }
 }
 

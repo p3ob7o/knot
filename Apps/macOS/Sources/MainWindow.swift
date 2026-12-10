@@ -149,6 +149,7 @@ struct MainWindow: View {
         NoteActionsButton(
             record: record, timeZone: timeZone,
             openRecentlyDeleted: { shell.showsRecentlyDeleted = true },
+            canDelete: { shell.detailModel.recording == .idle && !shell.detailModel.isEnding },
             deleteNote: { shell.deleteNote(record.note.id) })
     }
 
@@ -176,6 +177,8 @@ private struct NoteActionsButton: View {
     let record: NoteRecord
     let timeZone: TimeZone
     let openRecentlyDeleted: () -> Void
+    /// Whether the note can be deleted now: not while a recording runs or an end is in flight.
+    let canDelete: () -> Bool
     let deleteNote: () -> Void
     @State private var presenter = NoteActionsMenuPresenter()
 
@@ -184,7 +187,7 @@ private struct NoteActionsButton: View {
             presenter.present(
                 for: record, timeZone: timeZone,
                 openRecentlyDeleted: openRecentlyDeleted,
-                deleteNote: deleteNote)
+                canDelete: canDelete(), deleteNote: deleteNote)
         }
         .help("Note actions")
     }
@@ -199,7 +202,7 @@ private final class NoteActionsMenuPresenter: NSObject {
 
     func present(
         for record: NoteRecord, timeZone: TimeZone,
-        openRecentlyDeleted: @escaping () -> Void, deleteNote: @escaping () -> Void
+        openRecentlyDeleted: @escaping () -> Void, canDelete: Bool, deleteNote: @escaping () -> Void
     ) {
         guard let window = MainWindowOpener.window ?? NSApp.keyWindow,
             let content = window.contentView
@@ -213,6 +216,7 @@ private final class NoteActionsMenuPresenter: NSObject {
         deleteAction = deleteNote
 
         let menu = NSMenu(title: String(localized: "Note actions"))
+        menu.autoenablesItems = false
         let copyItem = NSMenuItem(
             title: String(localized: "Copy note"), action: #selector(performCopy(_:)), keyEquivalent: "")
         copyItem.target = self
@@ -253,6 +257,7 @@ private final class NoteActionsMenuPresenter: NSObject {
             title: String(localized: "Delete note"), action: #selector(performDelete(_:)), keyEquivalent: "")
         deleteItem.target = self
         deleteItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        deleteItem.isEnabled = canDelete
         menu.addItem(deleteItem)
 
         let host = content.superview ?? content

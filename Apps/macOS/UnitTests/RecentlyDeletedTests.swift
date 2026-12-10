@@ -61,7 +61,7 @@ import Testing
         }
 
         @Test
-        func sidebarDeletionOfOpenNoteUsesTheDetailModel() async throws {
+        func sidebarDeletionOfOpenNoteClosesItAndKeepsItsUndoInTheSidebar() async throws {
             let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
             defer { try? FileManager.default.removeItem(at: root) }
             let environment = AppEnvironment.makePreview(root: root)
@@ -71,22 +71,207 @@ import Testing
                 environment: environment, context: context, surface: .macWindow, opening: id,
                 announcer: RecordingAnnouncer())
             let deletion = SidebarNoteDeletion()
+            var commits = 0
+            var closes = 0
 
             // The explicit detail selection is known even before its first read.
-            await deletion.delete(id, detail: detail) {
-                Issue.record("The selected note already has a model.")
-                return detail
-            }
+            await deletion.delete(
+                id, detail: detail, commitEdits: { commits += 1 }, closeOpenNote: { closes += 1 },
+                makeModel: {
+                    Issue.record("The selected note already has a model.")
+                    return detail
+                })
 
-            #expect(deletion.model == nil)
+            #expect(commits == 1)
+            #expect(closes == 1)
+            #expect(deletion.model === detail)
             #expect(detail.isClosed)
             #expect(!detail.isDeletedElsewhere)
+            #expect(deletion.model?.undoOffer == .deletedNote(id))
+            #expect(try await environment.notes.note(id)?.note.deletedAt != nil)
+
+            // The deleted note's view goes away, which ends its capture: the undo offer stays.
+            detail.endCapture()
+            await detail.settle()
             #expect(detail.undoOffer == .deletedNote(id))
-            detail.undo()
+            #expect(detail.problem == nil)
+
+            try #require(deletion.model).undo()
             await detail.settle()
             #expect(!detail.isClosed)
             #expect(detail.record?.isShown == true)
             #expect(detail.undoOffer == nil)
+            #expect(detail.problem == nil)
+        }
+
+        @Test
+        func sidebarDeletionOfOpenNoteThatTheStoreRefusesLeavesItOpen() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            var environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let id = try await record("Synthetic open note", in: environment, context: context).noteID
+            environment.notes = RefuseDeleteStore(notes: environment.notes)
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: id,
+                announcer: RecordingAnnouncer())
+            await detail.refresh()
+            let deletion = SidebarNoteDeletion()
+            var closes = 0
+
+            await deletion.delete(
+                id, detail: detail, closeOpenNote: { closes += 1 },
+                makeModel: {
+                    Issue.record("The selected note already has a model.")
+                    return detail
+                })
+
+            #expect(closes == 0)
+            #expect(deletion.model == nil)
+            #expect(!detail.isClosed)
+            guard case .actionRefused(let code) = detail.problem else {
+                Issue.record("The refused delete shows no problem.")
+                return
+            }
+            #expect(code == KnotError.portUnavailable.code)
+            #expect(detail.undoOffer == nil)
+            #expect(detail.record?.isShown == true)
+        }
+
+        @Test
+        func sidebarDeletionOfOpenNoteSavesItsDraftFirst() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let id = try await record("Synthetic open note", in: environment, context: context).noteID
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: id,
+                announcer: RecordingAnnouncer())
+            await detail.refresh()
+            let deletion = SidebarNoteDeletion()
+            var closes = 0
+
+            detail.fieldChanged("Synthetic draft line")
+            await deletion.delete(
+                id, detail: detail, closeOpenNote: { closes += 1 },
+                makeModel: {
+                    Issue.record("The selected note already has a model.")
+                    return detail
+                })
+
+            #expect(closes == 1)
+            #expect(deletion.model === detail)
+            #expect(detail.isClosed)
+            #expect(detail.typedCapture == nil)
+            #expect(detail.fieldText.isEmpty)
+            #expect(detail.undoOffer == .deletedNote(id))
+            let deleted = try #require(try await environment.notes.note(id))
+            #expect(deleted.note.deletedAt != nil)
+            #expect(deleted.liveSegments.count == 2)
+        }
+
+        @Test
+        func sidebarDeletionOfOpenNoteWhoseDraftCannotSaveRefuses() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            var environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let id = try await record("Synthetic open note", in: environment, context: context).noteID
+            // No engine takes the typed capture, so the field's text cannot be saved.
+            environment.engine = UnavailableCaptureEngine()
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: id,
+                announcer: RecordingAnnouncer())
+            await detail.refresh()
+            let deletion = SidebarNoteDeletion()
+            var closes = 0
+
+            detail.fieldChanged("Synthetic draft that cannot save")
+            await deletion.delete(
+                id, detail: detail, closeOpenNote: { closes += 1 },
+                makeModel: {
+                    Issue.record("The selected note already has a model.")
+                    return detail
+                })
+
+            #expect(closes == 0)
+            #expect(deletion.model == nil)
+            #expect(!detail.isClosed)
+            #expect(detail.fieldText == "Synthetic draft that cannot save")
+            guard case .couldNotSave = detail.problem else {
+                Issue.record("The unsaved draft shows no problem.")
+                return
+            }
+            #expect(detail.undoOffer == nil)
+            #expect(try await environment.notes.note(id)?.isShown == true)
+        }
+
+        @Test
+        func sidebarDeletionOfOpenNoteWaitsForAnEndInFlight() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let id = try await record("Synthetic open note", in: environment, context: context).noteID
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: id,
+                announcer: RecordingAnnouncer())
+            await detail.refresh()
+            let deletion = SidebarNoteDeletion()
+            var commits = 0
+            var closes = 0
+
+            detail.fieldChanged("Synthetic line being ended")
+            detail.endCapture()
+            try #require(detail.isEnding)
+            await deletion.delete(
+                id, detail: detail, commitEdits: { commits += 1 }, closeOpenNote: { closes += 1 },
+                makeModel: {
+                    Issue.record("The selected note already has a model.")
+                    return detail
+                })
+            await detail.settle()
+
+            #expect(commits == 0)
+            #expect(closes == 0)
+            #expect(deletion.model == nil)
+            #expect(!detail.isClosed)
+            #expect(detail.undoOffer == nil)
+            #expect(try await environment.notes.note(id)?.isShown == true)
+        }
+
+        @Test
+        func sidebarDeletionOfTheNoteOnTheCaptureSurfaceClearsIt() async throws {
+            let root = FileManager.default.temporaryDirectory.appending(path: "KnotMacRules-\(UUID())")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let detail = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
+                announcer: RecordingAnnouncer())
+            detail.fieldChanged("Synthetic captured line")
+            detail.endCapture()
+            await detail.settle()
+            let id = try #require(detail.noteID)
+            try #require(detail.mode == .capture)
+            let deletion = SidebarNoteDeletion()
+            var closes = 0
+
+            await deletion.delete(
+                id, detail: detail, closeOpenNote: { closes += 1 },
+                makeModel: {
+                    Issue.record("The capture surface shows the note already.")
+                    return detail
+                })
+
+            #expect(closes == 0)
+            #expect(deletion.model == nil)
+            #expect(!detail.isClosed)
+            #expect(detail.record == nil)
+            #expect(detail.items.isEmpty)
+            #expect(detail.undoOffer == .deletedNote(id))
+            #expect(try await environment.notes.note(id)?.note.deletedAt != nil)
         }
 
         @Test(arguments: [false, true])
@@ -103,13 +288,18 @@ import Testing
             let deletion = SidebarNoteDeletion()
             await detail.refresh()
 
-            await deletion.delete(rowID, detail: detail) {
-                NoteViewModel(
-                    environment: environment, context: context, surface: .macWindow, opening: rowID,
-                    announcer: RecordingAnnouncer())
-            }
+            var closes = 0
+            await deletion.delete(
+                rowID, detail: detail, closeOpenNote: { closes += 1 },
+                makeModel: {
+                    NoteViewModel(
+                        environment: environment, context: context, surface: .macWindow, opening: rowID,
+                        announcer: RecordingAnnouncer())
+                })
 
+            #expect(closes == 0)
             let model = try #require(deletion.model)
+            #expect(model !== detail)
             #expect(model.undoOffer == .deletedNote(rowID))
             #expect(try await environment.notes.note(rowID)?.note.deletedAt != nil)
             if restoreFromList {
@@ -305,6 +495,76 @@ import Testing
         func jobs(for segment: SegmentID?) async throws(KnotError) -> [Job] { throw missing }
         func purge(before date: Date) async throws(KnotError) -> PurgeResult { throw missing }
         func removeRecording(of segment: SegmentID) async throws(KnotError) -> Asset { throw missing }
+    }
+
+    /// Forwards every call to `notes`, except that deleting a note is refused.
+    private struct RefuseDeleteStore: NoteStore {
+        let notes: any NoteStore
+
+        func delete(_ target: StoreTarget) async throws(KnotError) -> StoreCursor {
+            if case .note = target { throw .portUnavailable }
+            return try await notes.delete(target)
+        }
+
+        func cursor() async throws(KnotError) -> StoreCursor { try await notes.cursor() }
+        func changeSignals() -> AsyncStream<StoreCursor> { notes.changeSignals() }
+        func predictPlacement(_ request: AppendRequest, kind: SegmentKind, surface: CaptureSurface)
+            async throws(KnotError) -> AppendDecision
+        { try await notes.predictPlacement(request, kind: kind, surface: surface) }
+        func ingest(_ capture: NewCapture) async throws(KnotError) -> IngestResult { try await notes.ingest(capture) }
+        func recordKeptItem(_ item: KeptInboxItem) async throws(KnotError) -> IngestResult {
+            try await notes.recordKeptItem(item)
+        }
+        func record(_ capture: NewCapture) async throws(KnotError) -> CaptureReceipt { try await notes.record(capture) }
+        func checkpoint(_ checkpoint: CaptureCheckpoint) async throws(KnotError) -> CheckpointResult {
+            try await notes.checkpoint(checkpoint)
+        }
+        func end(_ end: CaptureEnd) async throws(KnotError) -> CaptureReceipt { try await notes.end(end) }
+        func openCaptures() async throws(KnotError) -> [Capture] { try await notes.openCaptures() }
+        func capture(_ id: CaptureID) async throws(KnotError) -> Capture? { try await notes.capture(id) }
+        func note(_ id: NoteID) async throws(KnotError) -> NoteRecord? { try await notes.note(id) }
+        func segment(_ id: SegmentID) async throws(KnotError) -> SegmentRead? { try await notes.segment(id) }
+        func asset(_ id: AssetID) async throws(KnotError) -> Asset? { try await notes.asset(id) }
+        func stream(after position: StreamPosition?, limit: Int) async throws(KnotError) -> StreamPage {
+            try await notes.stream(after: position, limit: limit)
+        }
+        func search(_ query: String, limit: Int) async throws(KnotError) -> [NoteID] {
+            try await notes.search(query, limit: limit)
+        }
+        func recentlyDeleted() async throws(KnotError) -> [DeletedItem] { try await notes.recentlyDeleted() }
+        func changes(after cursor: StoreCursor?, limit: Int) async throws(KnotError) -> ChangePage {
+            try await notes.changes(after: cursor, limit: limit)
+        }
+        func replaceText(_ replacement: TextReplacement) async throws(KnotError) -> TextReplacementResult {
+            try await notes.replaceText(replacement)
+        }
+        func setTitle(_ title: String?, of note: NoteID, ifRevision: StampedRevision?) async throws(KnotError)
+            -> NoteRead
+        { try await notes.setTitle(title, of: note, ifRevision: ifRevision) }
+        func restore(_ target: RestoreTarget) async throws(KnotError) -> StoreCursor { try await notes.restore(target) }
+        func clearArrivalMarks(in note: NoteID) async throws(KnotError) { try await notes.clearArrivalMarks(in: note) }
+        func move(_ segment: SegmentID, from note: NoteID) async throws(KnotError) -> MoveResult {
+            try await notes.move(segment, from: note)
+        }
+        func returnToFormerNote(_ segment: SegmentID, from note: NoteID) async throws(KnotError) -> MoveOutcome {
+            try await notes.returnToFormerNote(segment, from: note)
+        }
+        func setState(_ state: SegmentState, of segment: SegmentID) async throws(KnotError) -> SegmentRead {
+            try await notes.setState(state, of: segment)
+        }
+        func appendTranscript(_ run: TranscriptionRun, to segment: SegmentID, job: JobID) async throws(KnotError)
+            -> SegmentRead
+        { try await notes.appendTranscript(run, to: segment, job: job) }
+        func applyCleanup(_ result: CleanupResult, to segment: SegmentID) async throws(KnotError)
+            -> CleanupApplied
+        { try await notes.applyCleanup(result, to: segment) }
+        @discardableResult
+        func saveJob(_ job: Job) async throws(KnotError) -> Job { try await notes.saveJob(job) }
+        func jobs(for segment: SegmentID?) async throws(KnotError) -> [Job] { try await notes.jobs(for: segment) }
+        func purge(before date: Date) async throws(KnotError) -> PurgeResult { try await notes.purge(before: date) }
+        func removeRecording(of segment: SegmentID) async throws(KnotError) -> Asset {
+            try await notes.removeRecording(of: segment)
+        }
     }
 
     /// Suspends `note(_:)` for one note ID until the test releases it.
