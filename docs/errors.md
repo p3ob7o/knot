@@ -846,7 +846,7 @@ An append window outside its range.
 
 ## Usage
 
-A command line, or an MCP tool call, that does not fit its command. Nothing is written. `knot help` prints the commands, and `knot help <command>` the usage of one.
+A command line that does not fit its command. Nothing is written. `knot help` prints the commands, and `knot help <command>` the usage of one.
 
 ### `usage_missing_text`
 
