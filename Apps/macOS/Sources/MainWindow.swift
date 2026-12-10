@@ -59,6 +59,13 @@ struct MainWindow: View {
                         shell.captureFocusReady(for: detail)
                     }
                 }
+                .onChange(of: shell.detailModel.isNewNote) { wasNew, isNew in
+                    // New note from NoteView's own button or ⌘N shortcut dismisses Search and
+                    // moves focus to the capture field, matching Shell.newNote(). Because this
+                    // sits inside .id(shell.detail), switching detail to a fresh capture surface
+                    // does not trigger it.
+                    if !wasNew, isNew { shell.dismissSearchAndFocusCapture() }
+                }
                 .id(shell.detail)
                 .frame(maxWidth: theme.sizes.readableWidth)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -131,10 +138,6 @@ struct MainWindow: View {
                     fieldText: text, typedCapture: shell.detailModel.typedCapture,
                     recording: shell.detailModel.recording)
             }
-        }
-        .onChange(of: shell.detailModel.isNewNote) { _, isNew in
-            // New note, from the menu or from the note's own button, leaves the focus in the field.
-            if isNew { shell.requestCaptureFocus() }
         }
         .onChange(of: shell.detailModel.typedCapture) { _, capture in
             if capture != nil {

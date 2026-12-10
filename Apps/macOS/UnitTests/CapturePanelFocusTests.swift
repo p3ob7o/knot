@@ -260,6 +260,27 @@ import Testing
             #expect(!editing.happened)
         }
 
+        @Test func doneWhileReturnSubmitIsStillSavingClosesOnceSaved() async throws {
+            let gate = EndGate()
+            let harness = PanelHarness { HeldEndEngine(base: $0.engine, gate: gate) }
+            defer { harness.tearDown() }
+            try await harness.showTyping()
+            harness.panel.edit("Synthetic line submitted then finished with Done")
+            await harness.model.settle()
+
+            // Return starts saving; ⌘↩ arrives while that end is still in flight.
+            harness.panel.submit()
+            #expect(await FocusProbe.eventually { !harness.model.fieldAcceptsTyping })
+            #expect(harness.window.handleShortcut(characters: "\r", flags: .command))
+
+            await gate.release()
+            await harness.model.settle()
+
+            #expect(await FocusProbe.eventually { !harness.panel.isVisible })
+            #expect(!harness.window.acceptsKeyboard)
+            #expect(try await harness.storedTexts() == [["Synthetic line submitted then finished with Done"]])
+        }
+
         @Test func doneWithUnfinishedDraftAfterNoErrorEndKeepsPanelOpenAndFocused() async throws {
             let harness = PanelHarness { HigherRevisionEndEngine(base: $0.engine) }
             defer { harness.tearDown() }

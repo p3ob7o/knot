@@ -92,6 +92,14 @@ final class Shell {
         captureFocusRequest += 1
     }
 
+    /// Dismisses toolbar search and moves keyboard focus to the detail column's capture field once
+    /// it takes typing. Shared by the menu's ⌘N command and NoteView's own New note action.
+    func dismissSearchAndFocusCapture() {
+        searchRequested = false
+        searchPresented = false
+        requestCaptureFocus()
+    }
+
     init() {
         let surfaces = MacSurfaceRouter()
         let cues = MacCues()
@@ -309,10 +317,8 @@ final class Shell {
 
     func newNote() {
         sidebarDeletion.dismiss()
-        searchRequested = false
-        searchPresented = false
         detailModel.newNote()
-        requestCaptureFocus()
+        dismissSearchAndFocusCapture()
     }
 
     /// Clears a capture surface when the main window closes. A live recording stays undisturbed,

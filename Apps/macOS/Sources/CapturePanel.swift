@@ -258,9 +258,10 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     }
 
     /// ⌘↩: Done means done. The typed capture ends and the panel closes once it is saved. A
-    /// capture that did not finish keeps the panel open with its text (`close()`).
+    /// capture that did not finish keeps the panel open with its text (`close()`). When a prior
+    /// submit is still ending, `close()` queues behind it and applies the same checks before hiding.
     func done() {
-        guard model.fieldAcceptsTyping, !isRecordingActive, closeTask == nil else { return }
+        guard !isRecordingActive, closeTask == nil else { return }
         close()
     }
 

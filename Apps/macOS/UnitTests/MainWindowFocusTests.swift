@@ -239,6 +239,76 @@ import Testing
             #expect(!state.searchPresented)
             #expect(!FocusProbe.hasFocus(searchField, in: window))
         }
+
+        @Test(arguments: [false, true])
+        func noteViewNewNoteButtonDismissesSearchAndMovesFocusToCaptureField(slowSave: Bool) async throws {
+            let root = FocusProbe.temporaryRoot("KnotSearchNoteViewNewNote")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let gate = EndGate()
+            var environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let now = environment.clock.now()
+            let noteID = try await environment.notes.record(
+                NewCapture(
+                    id: environment.ids.make(), kind: .typed,
+                    origin: CaptureOrigin(source: .device(context.thisDevice), surface: .macWindow),
+                    launchID: environment.ids.make(), placement: .newNote, startedAt: now, endedAt: now,
+                    body: .text("Existing synthetic note in detail"))
+            ).noteID
+            if slowSave { environment.engine = HeldEndEngine(base: environment.engine, gate: gate) }
+            let model = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, opening: noteID,
+                followsAppendWindow: false, announcer: RecordingAnnouncer())
+            await model.refresh()
+            if slowSave {
+                model.fieldChanged("Unsaved synthetic line before NoteView New note")
+                await model.settle()
+            }
+            let state = SearchableDetailState()
+            state.searchPresented = true
+            let window = TestKeyWindow.hosting(
+                SearchableDetailHost(model: model, player: PlayerViewModel(player: environment.player), state: state),
+                toolbar: true)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            func findSearchField() -> NSSearchField? {
+                for item in window.toolbar?.items ?? [] {
+                    if let searchItem = item as? NSSearchToolbarItem { return searchItem.searchField }
+                }
+                func walk(_ view: NSView) -> NSSearchField? {
+                    if let sf = view as? NSSearchField { return sf }
+                    for child in view.subviews {
+                        if let sf = walk(child) { return sf }
+                    }
+                    return nil
+                }
+                return window.contentView?.superview.flatMap(walk)
+            }
+
+            try #require(
+                await FocusProbe.eventually {
+                    FocusProbe.captureField(in: window) != nil && findSearchField() != nil
+                })
+            let searchField = try #require(findSearchField())
+            try #require(window.makeFirstResponder(searchField))
+            try #require(FocusProbe.hasFocus(searchField, in: window))
+
+            // Simulate NoteView's own New note button / ⌘N shortcut calling model.newNote() directly
+            // without touching Search state from the test.
+            model.newNote()
+            if slowSave {
+                #expect(await FocusProbe.eventually { !model.fieldAcceptsTyping })
+                await gate.release()
+            }
+            await model.settle()
+
+            #expect(await FocusProbe.eventually { !state.searchPresented })
+            #expect(await FocusProbe.eventually { MacCaptureFocusRequest.captureHasFocus(in: window) })
+            #expect(!FocusProbe.hasFocus(searchField, in: window))
+        }
     }
 
     @MainActor
@@ -297,6 +367,13 @@ import Testing
                             fieldReady: model.fieldAcceptsTyping,
                             allowed: !state.searchPresented && !state.searchRequested,
                             request: state.captureFocusRequest)
+                    }
+                    .onChange(of: model.isNewNote) { wasNew, isNew in
+                        if !wasNew, isNew {
+                            state.searchRequested = false
+                            state.searchPresented = false
+                            state.captureFocusRequest += 1
+                        }
                     }
             }
             .searchable(text: $state.query, isPresented: $state.searchPresented, placement: .toolbar, prompt: "Search")
