@@ -1,5 +1,4 @@
 import AppKit
-import Carbon
 import Foundation
 import KnotCore
 import KnotUI
@@ -34,8 +33,8 @@ import Testing
             harness.panel.edit("A synthetic line before New note")
             await harness.model.settle()
 
-            // ⌘N reaches the panel's window as a key equivalent.
-            #expect(harness.window.performKeyEquivalent(with: try Keys.commandN()))
+            // ⌘N reaches the panel's window through its shortcut handler.
+            #expect(harness.window.handleShortcut(characters: "n", flags: .command))
             await harness.model.settle()
 
             #expect(await FocusProbe.eventually { harness.fieldHasFocus })
@@ -120,7 +119,7 @@ import Testing
             harness.panel.edit("A synthetic line finished with Done")
             await harness.model.settle()
 
-            #expect(harness.window.performKeyEquivalent(with: try Keys.commandReturn()))
+            #expect(harness.window.handleShortcut(characters: "\r", flags: .command))
 
             #expect(await FocusProbe.eventually { !harness.panel.isVisible })
             #expect(!harness.window.acceptsKeyboard)
@@ -261,7 +260,94 @@ import Testing
             #expect(!editing.happened)
         }
 
-        @Test func keyEquivalentsReachDoneAndNewNote() throws {
+        @Test func doneWithUnfinishedDraftAfterNoErrorEndKeepsPanelOpenAndFocused() async throws {
+            let harness = PanelHarness { HigherRevisionEndEngine(base: $0.engine) }
+            defer { harness.tearDown() }
+            try await harness.showTyping()
+            harness.panel.edit("A synthetic draft that stays unfinished")
+            await harness.model.settle()
+
+            harness.panel.done()
+            await harness.model.settle()
+            await FocusProbe.quiet()
+
+            #expect(harness.panel.isVisible)
+            #expect(harness.model.problem == nil)
+            #expect(!harness.model.captureFinished)
+            #expect(harness.model.fieldText == "A synthetic draft that stays unfinished")
+            #expect(await FocusProbe.eventually { harness.fieldHasFocus })
+        }
+
+        @Test func menuBarNewNoteDuringSlowDoneStartsANewNote() async throws {
+            let gate = EndGate()
+            let harness = PanelHarness { HeldEndEngine(base: $0.engine, gate: gate) }
+            defer { harness.tearDown() }
+            try await harness.showTyping()
+            harness.panel.edit("First synthetic note before slow Done")
+            await harness.model.settle()
+
+            // Done starts closing; menu-bar New note cancels the close while the end is in flight.
+            harness.panel.done()
+            #expect(await FocusProbe.eventually { !harness.model.fieldAcceptsTyping })
+            harness.panel.showTyping()
+            harness.panel.newNote()
+
+            await gate.release()
+            await harness.model.settle()
+
+            #expect(harness.panel.isVisible)
+            #expect(harness.model.isNewNote)
+            #expect(harness.model.noteID == nil)
+            #expect(await FocusProbe.eventually { harness.fieldHasFocus })
+
+            harness.panel.edit("Second synthetic note after menu New note")
+            harness.panel.done()
+            #expect(await FocusProbe.eventually { !harness.panel.isVisible })
+            let notes = try await harness.stream()
+            #expect(notes.count == 2)
+            #expect(Set(notes.map(\.note.id)).count == 2)
+        }
+
+        @Test func doneAndCloseRespectLiveRecordingCueBeforePanelModelAdopts() async throws {
+            let harness = PanelHarness()
+            defer { harness.tearDown() }
+            try await harness.showTyping()
+
+            // First-buffer cue arrives from coordinator before panel.model adopts recording.
+            harness.panel.setRecordingLive(true)
+            #expect(harness.model.recording == .idle)
+            #expect(harness.panel.isRecordingActive)
+
+            harness.panel.done()
+            harness.panel.close()
+            harness.panel.newNote()
+            harness.panel.toggleTyping(.typing)
+            await FocusProbe.quiet()
+
+            #expect(harness.panel.isVisible)
+            #expect(harness.panel.liveSince != nil)
+        }
+
+        @Test func closeAbortsIfLiveRecordingCueArrivesWhileEnding() async throws {
+            let gate = EndGate()
+            let harness = PanelHarness { HeldEndEngine(base: $0.engine, gate: gate) }
+            defer { harness.tearDown() }
+            try await harness.showTyping()
+            harness.panel.edit("Synthetic text before cue arrives")
+            await harness.model.settle()
+
+            harness.panel.done()
+            #expect(await FocusProbe.eventually { !harness.model.fieldAcceptsTyping })
+            harness.panel.setRecordingLive(true)
+            await gate.release()
+            await harness.model.settle()
+            await FocusProbe.quiet()
+
+            #expect(harness.panel.isVisible)
+            #expect(harness.panel.liveSince != nil)
+        }
+
+        @Test func shortcutHandlerReachesDoneAndNewNote() {
             let window = CapturePanelWindow()
             defer { window.close() }
             var done = 0
@@ -271,23 +357,21 @@ import Testing
             window.onNewNote = { newNote += 1 }
             window.onInteraction = { interactions += 1 }
 
-            #expect(window.performKeyEquivalent(with: try Keys.commandN()))
-            #expect(window.performKeyEquivalent(with: try Keys.commandN(capsLock: true)))
+            #expect(window.handleShortcut(characters: "n", flags: .command))
+            #expect(window.handleShortcut(characters: "N", flags: [.command, .capsLock]))
             #expect(newNote == 2)
-            #expect(window.performKeyEquivalent(with: try Keys.commandReturn()))
-            #expect(window.performKeyEquivalent(with: try Keys.commandKeypadEnter()))
+            #expect(window.handleShortcut(characters: "\r", flags: .command))
+            #expect(window.handleShortcut(characters: "\u{3}", flags: [.command, .numericPad]))
             #expect(done == 2)
             #expect(interactions == 4)
 
-            let shiftN = try Keys.make("N", flags: [.command, .shift], keyCode: kVK_ANSI_N)
-            #expect(!window.performKeyEquivalent(with: shiftN))
-            #expect(!window.performKeyEquivalent(with: try Keys.make("n", flags: [], keyCode: kVK_ANSI_N)))
+            #expect(!window.handleShortcut(characters: "N", flags: [.command, .shift]))
+            #expect(!window.handleShortcut(characters: "n", flags: []))
             #expect(newNote == 2)
             #expect(done == 2)
             #expect(interactions == 4)
         }
 
-        /// A key event built in a test always reads lower case, so Caps Lock is checked here.
         @Test func capsLockAndTheKeypadDoNotChangeTheShortcuts() {
             typealias Panel = CapturePanelWindow
             #expect(Panel.shortcut(characters: "n", flags: .command) == .newNote)
@@ -370,25 +454,35 @@ import Testing
         func stop() { observation = nil }
     }
 
-    /// Key events as AppKit builds them, handed to a window's key equivalent method. None is
-    /// posted to the system.
-    enum Keys {
-        static func make(_ characters: String, flags: NSEvent.ModifierFlags, keyCode: Int) throws -> NSEvent {
-            try #require(
-                NSEvent.keyEvent(
-                    with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
-                    characters: characters, charactersIgnoringModifiers: characters, isARepeat: false,
-                    keyCode: UInt16(keyCode)))
+    /// Returns a higher durable revision from `end` without throwing, leaving the draft text in
+    /// the field when the store has no matching segment text (`!model.captureFinished`).
+    private struct HigherRevisionEndEngine: CaptureEngine {
+        let base: any CaptureEngine
+
+        func begin(_ request: CaptureRequest) async throws(KnotError) -> CaptureState {
+            try await base.begin(request)
         }
 
-        static func commandN(capsLock: Bool = false) throws -> NSEvent {
-            try make(capsLock ? "N" : "n", flags: capsLock ? [.command, .capsLock] : .command, keyCode: kVK_ANSI_N)
+        func update(_ capture: CaptureID, with content: CaptureUpdate) async throws(KnotError) -> CaptureState {
+            try await base.update(capture, with: content)
         }
 
-        static func commandReturn() throws -> NSEvent { try make("\r", flags: .command, keyCode: kVK_Return) }
+        func end(_ capture: CaptureID) async throws(KnotError) -> CaptureState {
+            _ = try await base.update(capture, with: .text("A different checkpointed synthetic line"))
+            return try await base.end(capture)
+        }
 
-        static func commandKeypadEnter() throws -> NSEvent {
-            try make("\u{3}", flags: [.command, .numericPad], keyCode: kVK_ANSI_KeypadEnter)
+        func discard(_ capture: CaptureID) async throws(KnotError) -> CaptureState {
+            try await base.discard(capture)
+        }
+
+        func states() -> AsyncStream<CaptureState> { base.states() }
+        func live(_ capture: CaptureID) -> AsyncStream<LiveCaptureEvent> { base.live(capture) }
+
+        func press(_ press: Press, recording request: CaptureRequest, action: PressAction) async throws(KnotError)
+            -> RecordingPressOutcome
+        {
+            try await base.press(press, recording: request, action: action)
         }
     }
 #endif

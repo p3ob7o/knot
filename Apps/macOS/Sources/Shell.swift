@@ -44,6 +44,7 @@ final class Shell {
     let surfaces: MacSurfaceRouter
     let cues: MacCues
     var searchRequested = false
+    var searchPresented = false
     var showsRecentlyDeleted = false
     var settingsWindowOpen = false
     var settingsShowsRecentlyDeleted = false
@@ -308,6 +309,8 @@ final class Shell {
 
     func newNote() {
         sidebarDeletion.dismiss()
+        searchRequested = false
+        searchPresented = false
         detailModel.newNote()
         requestCaptureFocus()
     }

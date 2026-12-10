@@ -120,10 +120,13 @@ import Testing
 
         override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
-        static func hosting(_ view: some View, size: NSSize = NSSize(width: 640, height: 480)) -> TestKeyWindow {
+        static func hosting(
+            _ view: some View, size: NSSize = NSSize(width: 640, height: 480), toolbar: Bool = false
+        ) -> TestKeyWindow {
             let window = TestKeyWindow(
                 contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
+            if toolbar { window.toolbar = NSToolbar() }
             window.contentView = NSHostingView(rootView: view)
             window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
             window.alphaValue = 0

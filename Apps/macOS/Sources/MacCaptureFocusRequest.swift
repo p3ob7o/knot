@@ -18,9 +18,9 @@ import SwiftUI
 /// acts only in the key window, so it never moves the focus of a panel that is not taking the
 /// keyboard.
 ///
-/// It finds the field by its accessibility element, or else, when the process has no
-/// accessibility tree, as the lowest text field in its own frame: put it behind the field, or
-/// behind a view that ends with the field.
+/// It finds the field by its accessibility element or its capture-field identity (`Capture field`
+/// label/identifier or `Type a thought` placeholder on the AppKit control), so it never focuses
+/// a title or segment editor while waiting for the capture field to mount.
 struct MacCaptureFocusRequest: NSViewRepresentable {
     var fieldReady: Bool
     var allowed: Bool
@@ -58,11 +58,18 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
         view.update(fieldReady: fieldReady, allowed: allowed, request: request, requireKeyWindow: requireKeyWindow)
     }
 
+    private static let capturePlaceholder = "Type a thought"
+
     static func captureHasFocus(in window: NSWindow) -> Bool {
         guard let responder = window.firstResponder as? NSView,
             responder is NSTextView || responder is NSTextField
         else { return false }
-        if isCaptureField(responder) { return true }
+        if isCaptureInput(responder) { return true }
+        if let editor = responder as? NSTextView, editor.isFieldEditor,
+            let delegate = editor.delegate as? NSView, isCaptureInput(delegate)
+        {
+            return true
+        }
         guard let field = captureElement(in: window.contentView) else { return false }
         return matches(responder, field.accessibilityFrame(), in: window)
     }
@@ -83,6 +90,16 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
     static func takesFocus(_ view: NSView) -> Bool {
         !view.isHiddenOrHasHiddenAncestor && ((view as? NSControl)?.isEnabled ?? true)
             && ((view as? NSTextView)?.isEditable ?? true) && view.acceptsFirstResponder
+    }
+
+    private static func isCapturePlaceholder(_ view: NSView) -> Bool {
+        guard let field = view as? NSTextField else { return false }
+        return field.placeholderString == capturePlaceholder
+            || field.placeholderAttributedString?.string == capturePlaceholder
+    }
+
+    static func isCaptureInput(_ view: NSView) -> Bool {
+        isCaptureField(view) || isCapturePlaceholder(view)
     }
 
     private static func isCaptureField(_ element: Any?) -> Bool {
@@ -288,25 +305,26 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
 
         private func captureField(in window: NSWindow) -> NSView? {
             guard let content = window.contentView else { return nil }
-            let inputs = MacCaptureFocusRequest.textInputs(in: content)
+            // An input in a scroll view counts by where the scroll view is, so a field scrolled
+            // out of sight still counts inside this view's column, while toolbar inputs do not.
+            let anchor = convert(bounds, to: nil)
+            let inputs = MacCaptureFocusRequest.textInputs(in: content).filter { input in
+                let place = input.enclosingScrollView ?? input
+                let frame = place.convert(place.bounds, to: nil)
+                return anchor.contains(NSPoint(x: frame.midX, y: frame.midY))
+            }
             if let element = MacCaptureFocusRequest.captureElement(in: content) {
                 let frame = element.accessibilityFrame()
                 if let field = inputs.first(where: { MacCaptureFocusRequest.matches($0, frame, in: window) }) {
                     return field
                 }
             }
-            // The lowest input in this view's frame. An input in a scroll view counts by where
-            // the scroll view is, so a field scrolled out of sight still counts.
-            let anchor = convert(bounds, to: nil)
+            // Identify the capture field explicitly; leave focus pending rather than picking a
+            // title or segment editor if the capture field has not mounted yet.
             return
                 inputs
-                .map { input in (input, input.convert(input.bounds, to: nil)) }
-                .filter { input, _ in
-                    let place = input.enclosingScrollView ?? input
-                    let frame = place.convert(place.bounds, to: nil)
-                    return anchor.contains(NSPoint(x: frame.midX, y: frame.midY))
-                }
-                .min { $0.1.midY < $1.1.midY }?.0
+                .filter { MacCaptureFocusRequest.isCaptureInput($0) }
+                .min { $0.convert($0.bounds, to: nil).midY < $1.convert($1.bounds, to: nil).midY }
         }
     }
 }

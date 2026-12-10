@@ -67,16 +67,23 @@ class CapturePanelWindow: NSPanel {
         }
     }
 
-    /// Either shortcut counts as an interaction, like a key typed in the panel.
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.type == .keyDown,
-            let shortcut = Self.shortcut(characters: event.charactersIgnoringModifiers, flags: event.modifierFlags)
-        else { return super.performKeyEquivalent(with: event) }
+    /// Dispatches a panel shortcut and counts it as an interaction, like a key typed in the panel.
+    @discardableResult
+    func handleShortcut(characters: String?, flags: NSEvent.ModifierFlags) -> Bool {
+        guard let shortcut = Self.shortcut(characters: characters, flags: flags) else { return false }
         onInteraction?()
         switch shortcut {
         case .done: onDone?()
         case .newNote: onNewNote?()
         }
+        return true
+    }
+
+    /// Either shortcut counts as an interaction, like a key typed in the panel.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+            handleShortcut(characters: event.charactersIgnoringModifiers, flags: event.modifierFlags)
+        else { return super.performKeyEquivalent(with: event) }
         return true
     }
 
@@ -123,6 +130,11 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     var openSettings: (() -> Void)?
     var isVisible: Bool { window.isVisible }
     var isKey: Bool { window.isKeyWindow }
+    /// True while the panel shows or tracks an active recording, including the coordinator's live
+    /// cue and phase before `model` adopts it.
+    var isRecordingActive: Bool {
+        liveSince != nil || (recordingPhase?() ?? model.recording) != .idle
+    }
     /// The field may hold the keyboard focus: the panel takes the keyboard and is not closing.
     var fieldMayTakeFocus: Bool { takesKeyboard && closeTask == nil }
     private var outcomeRecord: NoteRecord?
@@ -142,7 +154,12 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
         window.onInteraction = { [weak self] in self?.interact() }
         window.onEscape = { [weak self] in
             guard let self else { return }
-            if liveSince != nil || model.recording.isRecording { stopOrStart?() } else { close() }
+            let phase = recordingPhase?() ?? model.recording
+            if liveSince != nil || phase.isRecording {
+                stopOrStart?()
+            } else if phase == .idle {
+                close()
+            }
         }
         window.onDone = { [weak self] in self?.done() }
         window.onNewNote = { [weak self] in self?.newNote() }
@@ -150,12 +167,12 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     }
 
     func toggleTyping(_ presentation: PanelPresentation) {
-        if isVisible, model.recording == .idle { close() } else { showTyping(presentation) }
+        if isVisible, !isRecordingActive { close() } else { showTyping(presentation) }
     }
 
     func showTyping(_ presentation: PanelPresentation = .typing) {
         if !isVisible { model.prepareNewCapture() }
-        if model.recording == .idle {
+        if !isRecordingActive {
             finished = nil
             externalProblem = nil
         }
@@ -241,24 +258,25 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
     }
 
     /// ⌘↩: Done means done. The typed capture ends and the panel closes once it is saved. A
-    /// capture that could not be saved keeps the panel open with its text and the reason
-    /// (`close()`).
+    /// capture that did not finish keeps the panel open with its text (`close()`).
     func done() {
-        guard model.fieldAcceptsTyping, closeTask == nil else { return }
+        guard model.fieldAcceptsTyping, !isRecordingActive, closeTask == nil else { return }
         close()
     }
 
     /// Return in the field ends the typed capture and keeps the panel open; ⌘↩ is Done.
     func submit() {
-        guard model.fieldAcceptsTyping, closeTask == nil else { return }
+        guard model.fieldAcceptsTyping, !isRecordingActive, closeTask == nil else { return }
         model.endCapture()
         if window.acceptsKeyboard { focusRequest += 1 }
     }
 
     /// ⌘N. The field gives up the focus while the typed capture ends, and takes it back after.
-    /// A close under way wins: its reset makes the next capture a new note anyway.
+    /// A close under way wins: its reset makes the next capture a new note anyway. When a close
+    /// was just cancelled (e.g. menu-bar New note during a slow Done), `model.newNote()` queues
+    /// behind the in-flight end rather than being dropped.
     func newNote() {
-        guard model.fieldAcceptsTyping, closeTask == nil else { return }
+        guard !isRecordingActive, closeTask == nil else { return }
         finished = nil
         model.newNote()
         if window.acceptsKeyboard { focusRequest += 1 }
@@ -281,20 +299,24 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
         hideTask = nil
         if !window.acceptsKeyboard {
             acceptKeyboard(true)
-            if model.recording == .idle { window.makeKey() }
+            if !isRecordingActive { window.makeKey() }
         }
     }
 
     func close() {
-        guard isVisible, closeTask == nil, model.recording == .idle else { return }
+        guard isVisible, closeTask == nil, !isRecordingActive else { return }
         model.endCapture()
         closeTask = Task { [weak self] in
             guard let self else { return }
             await model.settle()
             guard !Task.isCancelled else { return }
-            if case .couldNotSave = model.problem {
+            if isRecordingActive {
                 closeTask = nil
-                // The panel stays with the text and the reason. The field gets the keyboard back
+                return
+            }
+            if !model.captureFinished {
+                closeTask = nil
+                // The panel stays with the unfinished text. The field gets the keyboard back
                 // only while the panel has it: a close by a click elsewhere leaves that focus alone.
                 if window.isKeyWindow { focusRequest += 1 }
                 return
@@ -302,8 +324,11 @@ final class CapturePanel: NSObject, NSWindowDelegate, MacCapturePanel {
             // Process the reset before hiding so the next hold starts a new note.
             model.prepareNewCapture()
             await model.settle()
-            guard !Task.isCancelled, model.recording == .idle else {
-                if !Task.isCancelled { closeTask = nil }
+            guard !Task.isCancelled, !isRecordingActive, model.captureFinished else {
+                if !Task.isCancelled {
+                    closeTask = nil
+                    if !isRecordingActive, window.isKeyWindow { focusRequest += 1 }
+                }
                 return
             }
             closeTask = nil
@@ -435,7 +460,8 @@ private struct CapturePanelPage: View {
             // SwiftUI builds this view at the panel's first showing, after that showing asked:
             // it asks on appear too, while the panel takes the keyboard.
             MacCaptureFocusRequest(
-                fieldReady: !showsLive && model.fieldAcceptsTyping, allowed: panel.fieldMayTakeFocus,
+                fieldReady: !showsLive && !panel.isRecordingActive && model.fieldAcceptsTyping,
+                allowed: panel.fieldMayTakeFocus,
                 request: panel.focusRequest, requireKeyWindow: true
             ) { fieldFocused = true }
         }

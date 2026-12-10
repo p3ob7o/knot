@@ -150,6 +150,161 @@ import Testing
             harness.window.testKey = true
             #expect(await FocusProbe.eventually { harness.captureHasFocus })
         }
+
+        @Test func unmountedCaptureFieldDoesNotFocusEditableSegment() async throws {
+            let root = FocusProbe.temporaryRoot("KnotDelayedCaptureField")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let model = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
+                announcer: RecordingAnnouncer())
+            let state = DelayedCaptureState()
+            var focusedCount = 0
+            let window = TestKeyWindow.hosting(
+                DelayedCaptureHost(model: model, state: state) { focusedCount += 1 })
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            // While only an editable segment field is mounted, focus stays pending.
+            try #require(await FocusProbe.eventually { FocusProbe.fields(in: window).count == 1 })
+            let segment = try #require(FocusProbe.fields(in: window).first)
+            await FocusProbe.quiet()
+            #expect(!FocusProbe.hasFocus(segment, in: window))
+            #expect(focusedCount == 0)
+
+            // Once the capture field mounts, it receives focus and onFocused fires.
+            state.showsCaptureField = true
+            #expect(
+                await FocusProbe.eventually {
+                    focusedCount == 1 && MacCaptureFocusRequest.captureHasFocus(in: window)
+                })
+            #expect(!FocusProbe.hasFocus(segment, in: window))
+        }
+
+        @Test func newNoteDismissesSearchAndMovesFocusToCaptureField() async throws {
+            let root = FocusProbe.temporaryRoot("KnotSearchNewNoteFocus")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let environment = AppEnvironment.makePreview(root: root)
+            let context = UIContext(thisDevice: environment.ids.make(), sync: .notInThisBuild)
+            let model = NoteViewModel(
+                environment: environment, context: context, surface: .macWindow, followsAppendWindow: false,
+                announcer: RecordingAnnouncer())
+            let state = SearchableDetailState()
+            state.searchPresented = true
+            let window = TestKeyWindow.hosting(
+                SearchableDetailHost(model: model, player: PlayerViewModel(player: environment.player), state: state),
+                toolbar: true)
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            // Locate the real toolbar NSSearchField created by .searchable(placement: .toolbar).
+            func findSearchField() -> NSSearchField? {
+                for item in window.toolbar?.items ?? [] {
+                    if let searchItem = item as? NSSearchToolbarItem { return searchItem.searchField }
+                }
+                func walk(_ view: NSView) -> NSSearchField? {
+                    if let sf = view as? NSSearchField { return sf }
+                    for child in view.subviews {
+                        if let sf = walk(child) { return sf }
+                    }
+                    return nil
+                }
+                return window.contentView?.superview.flatMap(walk)
+            }
+
+            try #require(
+                await FocusProbe.eventually {
+                    FocusProbe.captureField(in: window) != nil && findSearchField() != nil
+                })
+            let searchField = try #require(findSearchField())
+            try #require(window.makeFirstResponder(searchField))
+            try #require(FocusProbe.hasFocus(searchField, in: window))
+            await FocusProbe.quiet()
+            #expect(FocusProbe.hasFocus(searchField, in: window))
+            #expect(!MacCaptureFocusRequest.captureHasFocus(in: window))
+
+            // Explicit ⌘N dismisses search, starts a new note, and requests capture focus.
+            state.searchRequested = false
+            state.searchPresented = false
+            model.newNote()
+            state.captureFocusRequest += 1
+            await model.settle()
+
+            #expect(await FocusProbe.eventually { MacCaptureFocusRequest.captureHasFocus(in: window) })
+            #expect(!state.searchPresented)
+            #expect(!FocusProbe.hasFocus(searchField, in: window))
+        }
+    }
+
+    @MainActor
+    @Observable
+    private final class DelayedCaptureState {
+        var showsCaptureField = false
+    }
+
+    private struct DelayedCaptureHost: View {
+        let model: NoteViewModel
+        let state: DelayedCaptureState
+        let onFocused: () -> Void
+        @State private var segmentText = "Existing synthetic segment"
+        @FocusState private var fieldFocused: Bool
+
+        var body: some View {
+            VStack(alignment: .leading) {
+                TextField(text: $segmentText, axis: .vertical) { Text("Text") }
+                    .textFieldStyle(.plain)
+                if state.showsCaptureField {
+                    CaptureField(
+                        text: model.fieldText, acceptsTyping: model.fieldAcceptsTyping, isFocused: $fieldFocused,
+                        onChange: model.fieldChanged, onSubmit: model.endCapture)
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background {
+                MacCaptureFocusRequest(fieldReady: model.fieldAcceptsTyping, onFocused: onFocused)
+            }
+        }
+    }
+
+    @MainActor
+    @Observable
+    private final class SearchableDetailState {
+        var query = ""
+        var searchRequested = false
+        var searchPresented = false
+        var captureFocusRequest = 0
+    }
+
+    private struct SearchableDetailHost: View {
+        let model: NoteViewModel
+        let player: PlayerViewModel
+        @Bindable var state: SearchableDetailState
+        @FocusState private var searchFocused: Bool
+
+        var body: some View {
+            NavigationSplitView {
+                Text("Sidebar")
+            } detail: {
+                NoteView(model: model, player: player, observesRecordings: false)
+                    .background {
+                        MacCaptureFocusRequest(
+                            fieldReady: model.fieldAcceptsTyping,
+                            allowed: !state.searchPresented && !state.searchRequested,
+                            request: state.captureFocusRequest)
+                    }
+            }
+            .searchable(text: $state.query, isPresented: $state.searchPresented, placement: .toolbar, prompt: "Search")
+            .searchFocused($searchFocused)
+            .onChange(of: state.searchPresented) { _, presented in
+                if !presented { searchFocused = false }
+            }
+        }
     }
 
     @MainActor
