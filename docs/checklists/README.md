@@ -58,7 +58,7 @@ Every hardware item of docs/architecture.md §17 has rows here, and so does ever
 | Latencies from the diagnostics export | WP-04 brief | M2.2-17, M4.2-16, M6.3-06 |
 | The 60-second Watch target, in SP-2's condition | product spec §14 | M3.1-03 |
 | No text of a note or a recording on the Watch | product spec §6 | M3.2-07, M6.1-09 |
-| The MCP client and version, the 2-minute setup, one folder | WP-04 brief | M4.1-04, M4.1-05, M4.3-17, M4.3-18, M4.3-19 |
+| The agent's client and version, and the 2-minute setup with its install | WP-04 brief | M4.1-04, M4.1-05, M4.3-19 |
 | The agent on the real notes, on the other Mac | WP-04 brief | M4.3-16, M4.3-17, M4.3-18, M4.3-19 |
 | `knot move` and `--back`, and a move made on the iPhone | WP-04 brief | M4.1-08, M4.3-04 |
 | Dragging a note out of the Mac window | WP-04 brief | M4.2-06, M4.2-07 |
