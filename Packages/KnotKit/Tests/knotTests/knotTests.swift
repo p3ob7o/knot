@@ -90,11 +90,16 @@ import Testing
     /// The built tool serves no MCP: `mcp` is an unknown command like any other word, answered
     /// before the access switch and before any store, and nothing waits on standard input.
     @Test func theBuiltToolRefusesMCPAsAnUnknownCommand() async throws {
-        for words in [["mcp"], ["mcp", "--json"]] {
+        let cases: [([String], String)] = [
+            (["mcp"], "usage_unknown_command"),
+            (["mcp", "--json"], "usage_unknown_command"),
+            (["help", "mcp"], "usage_invalid_argument"),
+            (["help", "mcp", "--json"], "usage_invalid_argument"),
+        ]
+        for (words, code) in cases {
             let run = try await Tool.run(words)
             #expect(run.status == ExitStatus.usage.rawValue, "\(words): \(run.errors)")
             #expect(run.output.isEmpty)
-            let code = "usage_unknown_command"
             let expected = words.contains("--json") ? #""code":"\#(code)""# : "knot: error[\(code)]"
             #expect(run.errors.contains(expected), "\(words): \(run.errors)")
         }

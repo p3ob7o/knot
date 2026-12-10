@@ -249,9 +249,16 @@ import Testing
         let json = await session.run(["mcp", "--json"])
         #expect(json.status == .usage && json.output.isEmpty)
         #expect(json.errors.hasPrefix(#"{"schema":1,"error":{"code":"usage_unknown_command""#), "\(json.errors)")
+        // `help` is a valid command whose topic argument names a command or an error code, so an
+        // unknown topic returns `usage_invalid_argument` (matching `help nothing_of_that_name`).
         let help = await session.run(["help", "mcp"])
         #expect(help.status == .usage && help.output.isEmpty)
         #expect(help.errors.hasPrefix("knot: error[usage_invalid_argument]"), "\(help.errors)")
+        let helpJSON = await session.run(["help", "mcp", "--json"])
+        #expect(helpJSON.status == .usage && helpJSON.output.isEmpty)
+        #expect(
+            helpJSON.errors.hasPrefix(#"{"schema":1,"error":{"code":"usage_invalid_argument""#),
+            "\(helpJSON.errors)")
         let overview = await session.run(["help"])
         #expect(!overview.output.contains("knot mcp"))
         #expect(try await session.notes.stream(after: nil, limit: 1).notes.isEmpty)
