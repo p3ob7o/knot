@@ -1,6 +1,5 @@
 #if os(macOS)
     import AppKit
-    import CoreFoundation
     import Darwin
     import Foundation
     import KnotAgent
@@ -52,32 +51,29 @@
         }
 
         func open(
-            output: any TextOutput, refreshAccess: Bool = false,
+            output: any TextOutput,
             groupContainer: (String) -> URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:)
         ) throws(KnotError) -> AgentContext {
             guard gates.isOpen(.commandLine) else { throw KnotError.accessOff }
             let (override, suite) = try settingsSelection()
             #if DEBUG
                 if environment["KNOT_TWO_PROCESS_GATE"] != nil {
-                    guard usesTwoProcessGateConsent, override == nil, !refreshAccess else {
+                    guard usesTwoProcessGateConsent, override == nil else {
                         throw KnotError.devStoreFolderInvalid
                     }
                 }
             #endif
 
             // The opt-in is device-local. Check it before even resolving the store's folder.
-            let consent = CommandLineConsent(suite: suite)
             #if DEBUG
                 let gateAccess: (@Sendable () -> Bool)? =
-                    if override == nil, !refreshAccess, usesTwoProcessGateConsent { { true } } else { nil }
+                    if override == nil, usesTwoProcessGateConsent { { true } } else { nil }
             #else
                 let gateAccess: (@Sendable () -> Bool)? = nil
             #endif
             let hasAccess =
                 gateAccess?()
-                ?? (refreshAccess
-                    ? consent.isOn()
-                    : UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true)
+                ?? (UserDefaults(suiteName: suite)?.bool(forKey: SettingKey.commandLineAccess.rawValue) == true)
             guard hasAccess else { throw KnotError.accessOff }
             let locations: StoreLocations
             if let override {
@@ -97,14 +93,12 @@
             let store = try OpenedStore.open(
                 locations: locations, role: .tool, settingsSuite: suite, clock: clock, ids: ids,
                 toolAccessCheck: gateAccess)
-            let settings: any SettingsStore
-            if let accessCheck = gateAccess {
-                settings = ConsentSettings(store: store.settings, accessCheck: accessCheck)
-            } else if refreshAccess {
-                settings = ConsentSettings(store: store.settings, accessCheck: consent.isOn)
-            } else {
-                settings = store.settings
-            }
+            let settings: any SettingsStore =
+                if let accessCheck = gateAccess {
+                    ConsentSettings(store: store.settings, accessCheck: accessCheck)
+                } else {
+                    store.settings
+                }
             return AgentContext(
                 tool: tool, notes: store.notes, settings: settings, gates: gates,
                 clock: clock, ids: ids, notifier: store.notifier, launchID: launchID,
@@ -149,23 +143,6 @@
                 let parts = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents
                 return url.pathComponents.count > parts.count && url.pathComponents.starts(with: parts)
             }
-        }
-    }
-
-    /// Read the exact defaults domain so another process's edits are visible immediately.
-    /// UserDefaults' suite search list can retain a stale value even after synchronize().
-    private struct CommandLineConsent {
-        let suite: String
-
-        func isOn() -> Bool {
-            let domain = suite as CFString
-            guard CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) else {
-                return false
-            }
-            let key = SettingKey.commandLineAccess.rawValue as CFString
-            let enabled = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-            guard let enabled, CFGetTypeID(enabled) == CFBooleanGetTypeID() else { return false }
-            return (enabled as? Bool) == true
         }
     }
 

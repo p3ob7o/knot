@@ -237,6 +237,33 @@ import Testing
         #expect(try await session.notes.stream(after: nil, limit: 1).notes.isEmpty)
     }
 
+    /// Knot has no MCP server: `mcp` is not in the command table, so `knot mcp` is refused as an
+    /// unknown command, as text and as JSON, before the access switch, and `knot help mcp` names
+    /// no command.
+    @Test func mcpIsAnUnknownCommand() async throws {
+        #expect(CommandTable.command(named: "mcp") == nil)
+        let session = TestSession(access: false)
+        let text = await session.run(["mcp"])
+        #expect(text.status == .usage && text.output.isEmpty)
+        #expect(text.errors.hasPrefix("knot: error[usage_unknown_command]"), "\(text.errors)")
+        let json = await session.run(["mcp", "--json"])
+        #expect(json.status == .usage && json.output.isEmpty)
+        #expect(json.errors.hasPrefix(#"{"schema":1,"error":{"code":"usage_unknown_command""#), "\(json.errors)")
+        // `help` is a valid command whose topic argument names a command or an error code, so an
+        // unknown topic returns `usage_invalid_argument` (matching `help nothing_of_that_name`).
+        let help = await session.run(["help", "mcp"])
+        #expect(help.status == .usage && help.output.isEmpty)
+        #expect(help.errors.hasPrefix("knot: error[usage_invalid_argument]"), "\(help.errors)")
+        let helpJSON = await session.run(["help", "mcp", "--json"])
+        #expect(helpJSON.status == .usage && helpJSON.output.isEmpty)
+        #expect(
+            helpJSON.errors.hasPrefix(#"{"schema":1,"error":{"code":"usage_invalid_argument""#),
+            "\(helpJSON.errors)")
+        let overview = await session.run(["help"])
+        #expect(!overview.output.contains("knot mcp"))
+        #expect(try await session.notes.stream(after: nil, limit: 1).notes.isEmpty)
+    }
+
     @Test func aUsageErrorNamesTheOptionByTheTableAndNeverEchoesWhatWasTyped() async {
         let session = TestSession()
         let bad = await session.run(["list", "--limit", "Pick up the parcel"])
