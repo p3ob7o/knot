@@ -86,10 +86,12 @@ targets:
     sources:
       - UnitTests
       - Sources/GateWindowAccessibility.swift
+      - Sources/CapturePanel.swift
       - Sources/CarbonHotkeys.swift
       - Sources/CommandLineInstaller.swift
       - Sources/HotkeyGesture.swift
       - Sources/MacCaptureCoordinator.swift
+      - Sources/MacCaptureFocusRequest.swift
       - Sources/MainWindowLifecycle.swift
       - Sources/MainWindowTitle.swift
       - Sources/RecentlyDeletedUndo.swift

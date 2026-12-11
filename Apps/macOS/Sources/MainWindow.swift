@@ -10,7 +10,6 @@ struct MainWindow: View {
     @Environment(\.knotTheme) private var theme
     @Environment(\.timeZone) private var timeZone
     @FocusState private var searchFocused: Bool
-    @State private var searchPresented = false
     @State private var sharedFile: ShareFile?
     @State private var shareFailed = false
 
@@ -51,12 +50,21 @@ struct MainWindow: View {
                 )
                 .disabled(shell.isDeletingDetail)
                 .background {
-                    if !searchPresented, !shell.searchRequested, !shell.isDeletingDetail {
-                        let detail = shell.detail
-                        MacCaptureFocusRequest(model: shell.detailModel) {
-                            shell.captureFocusReady(for: detail)
-                        }
+                    let detail = shell.detail
+                    MacCaptureFocusRequest(
+                        fieldReady: shell.detailModel.fieldAcceptsTyping,
+                        allowed: !shell.searchPresented && !shell.searchRequested && !shell.isDeletingDetail,
+                        request: shell.captureFocusRequest
+                    ) {
+                        shell.captureFocusReady(for: detail)
                     }
+                }
+                .onChange(of: shell.detailModel.isNewNote) { wasNew, isNew in
+                    // New note from NoteView's own button or ⌘N shortcut dismisses Search and
+                    // moves focus to the capture field, matching Shell.newNote(). Because this
+                    // sits inside .id(shell.detail), switching detail to a fresh capture surface
+                    // does not trigger it.
+                    if !wasNew, isNew { shell.dismissSearchAndFocusCapture() }
                 }
                 .id(shell.detail)
                 .frame(maxWidth: theme.sizes.readableWidth)
@@ -80,15 +88,18 @@ struct MainWindow: View {
         }
         .searchable(
             text: Binding(get: { shell.search.query }, set: shell.search.setQuery),
-            isPresented: $searchPresented, placement: .toolbar, prompt: "Search"
+            isPresented: $shell.searchPresented, placement: .toolbar, prompt: "Search"
         )
         .searchFocused($searchFocused)
         .onChange(of: shell.searchRequested, initial: true) { _, requested in
             if requested {
-                searchPresented = true
+                shell.searchPresented = true
                 searchFocused = true
                 shell.searchRequested = false
             }
+        }
+        .onChange(of: shell.searchPresented) { _, presented in
+            if !presented { searchFocused = false }
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
