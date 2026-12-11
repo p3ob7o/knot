@@ -141,7 +141,7 @@ struct CommandLineInstallerTests {
             try? FileManager.default.removeItem(at: command)
             try? FileManager.default.createSymbolicLink(at: command, withDestinationURL: victim)
         }
-        guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+        guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
             Issue.record("Expected interrupted rollback with preserved path, got \(result)")
             return
         }
@@ -167,7 +167,7 @@ struct CommandLineInstallerTests {
                 try? FileManager.default.removeItem(at: command)
                 try? scratch.write("#!/bin/sh\necho keep me\n", to: command, mode: 0o640)
             }
-            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
                 Issue.record("Expected interrupted rollback, got \(result)")
                 return
             }
@@ -191,7 +191,7 @@ struct CommandLineInstallerTests {
                 try? FileManager.default.removeItem(at: command)
                 try? FileManager.default.createSymbolicLink(at: command, withDestinationURL: target)
             }
-            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
                 Issue.record("Expected interrupted rollback, got \(result)")
                 return
             }
@@ -215,7 +215,7 @@ struct CommandLineInstallerTests {
                     try? scratch.write("kept", to: dir.appending(path: "inside"), mode: 0o644)
                 }
             }
-            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
                 Issue.record("Expected interrupted rollback, got \(result)")
                 return
             }
@@ -239,7 +239,7 @@ struct CommandLineInstallerTests {
                     try? handle.close()
                 }
             }
-            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
                 Issue.record("Expected interrupted rollback, got \(result)")
                 return
             }
@@ -264,7 +264,7 @@ struct CommandLineInstallerTests {
                 try? handle.close()
             }
         }
-        guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+        guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
             Issue.record("Expected interrupted rollback, got \(result)")
             return
         }
@@ -297,7 +297,7 @@ struct CommandLineInstallerTests {
                     try? FileManager.default.removeItem(at: command)
                     try? scratch.write("#!/bin/sh\necho keep C\n", to: command, mode: 0o600)
                 })
-            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
                 Issue.record("Expected interrupted rollback, got \(result)")
                 return
             }
@@ -347,12 +347,39 @@ struct CommandLineInstallerTests {
                     _ = chmod(bin.path, 0o555)
                 })
             _ = chmod(bin.path, 0o755)
-            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            guard case .failure(.interrupted(let path, let preservedAt?)) = result else {
                 Issue.record("Expected interrupted rollback, got \(result)")
                 return
             }
             #expect(path == command.path)
             #expect(try scratch.text(URL(fileURLWithPath: preservedAt)) == "#!/bin/sh\necho keep U\n")
+        }
+
+        // 4. The temporary entry moves away before rollback: restoration fails without claiming
+        // the file is still at the old temporary path.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+
+            let result = CommandLineInstaller.install(
+                command: "knot-dev", toolPath: Self.tool, in: bin,
+                beforeReplace: {
+                    try? FileManager.default.removeItem(at: command)
+                    try? scratch.write("#!/bin/sh\necho keep U\n", to: command, mode: 0o640)
+                },
+                beforeRollback: {
+                    if let entries = try? FileManager.default.contentsOfDirectory(atPath: bin.path),
+                        let tempName = entries.first(where: { $0 != "knot-dev" })
+                    {
+                        try? FileManager.default.moveItem(
+                            at: bin.appending(path: tempName), to: scratch.root.appending(path: "moved-away"))
+                    }
+                })
+            #expect(result == .failure(.interrupted(path: command.path, preservedAt: nil)))
+            #expect(try scratch.text(scratch.root.appending(path: "moved-away")) == "#!/bin/sh\necho keep U\n")
         }
     }
 
@@ -423,6 +450,29 @@ struct CommandLineInstallerTests {
         #expect(
             model.problem
                 == CommandLineInstallProblem.notExecutable(path: commandB.path).message(command: "knot-dev"))
+
+        // 4. If another Knot build replaces the executable shim in folder C before verification,
+        // Settings reports a concurrent change rather than blaming macOS execute permissions.
+        let folderC = try scratch.folder("C")
+        let commandC = folderC.appending(path: "knot-dev")
+        let raceAccess = PathFolderAccess()
+        raceAccess.onResolve = { folder in
+            if folder.path == folderC.path {
+                try? scratch.write(
+                    CommandLineShim.text(toolPath: "/Other/Knot Dev.app/Contents/MacOS/knot-dev"),
+                    to: commandC, mode: 0o755)
+            }
+        }
+        let raceStore = MemoryCommandLineBookmarkStore(bookmark: PathFolderAccess.data(folderA))
+        let raceModel = Self.model(store: raceStore, access: raceAccess, searchPath: [folderA.path, folderC.path])
+        raceModel.refresh()
+        raceModel.choose { _ in CommandLinePickedFolder(url: folderC) }
+        #expect(raceStore.bookmark == PathFolderAccess.data(folderA))
+        #expect(raceModel.status == installedA)
+        #expect(
+            raceModel.problem
+                == CommandLineInstallProblem.interrupted(path: commandC.path, preservedAt: nil).message(
+                    command: "knot-dev"))
     }
 
     @Test(arguments: [
@@ -1119,6 +1169,7 @@ struct CommandLineInstallerTests {
             CommandLineInstallProblem.notExecutable(path: "/x/knot").message(command: "knot"),
             CommandLineInstallProblem.interrupted(path: "/x/knot", preservedAt: "/x/.knot.tmp").message(
                 command: "knot"),
+            CommandLineInstallProblem.interrupted(path: "/x/knot", preservedAt: nil).message(command: "knot"),
             CommandLineSearchPath.Note.offPath.message(command: "knot"),
             CommandLineSearchPath.Note.shadowed(by: "/x/knot").message(command: "knot"),
             CommandLinePickerOptions(command: "knot", directoryURL: URL(fileURLWithPath: "/x")).message,

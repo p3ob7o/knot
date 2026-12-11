@@ -226,9 +226,10 @@ enum CommandLineInstallProblem: Error, Equatable {
     case bookmarkFailed(folder: String)
     /// Knot wrote the command and kept folder access, but macOS refuses to execute it there.
     case notExecutable(path: String)
-    /// Another process changed the command during update; Knot stopped and preserved the extra
-    /// file at `preservedAt` rather than unlinking by pathname during an active race.
-    case interrupted(path: String, preservedAt: String)
+    /// Another process changed the command during update; Knot stopped and preserved any extra
+    /// file at `preservedAt` (when confirmed present) rather than unlinking by pathname during an
+    /// active race.
+    case interrupted(path: String, preservedAt: String?)
 
     /// The sentence Settings shows. It names no shell command.
     func message(command: String) -> String {
@@ -251,8 +252,10 @@ enum CommandLineInstallProblem: Error, Equatable {
             "Knot put \(command) in \(folder) but couldn’t keep access to that folder to check it. Choose another folder."
         case .notExecutable(let path):
             "Knot put \(command) at \(path), but macOS won’t run it from that folder. Choose another folder."
-        case .interrupted(let path, let preservedAt):
+        case .interrupted(let path, let preservedAt?):
             "Something else changed \(path) while Knot was updating it, so Knot stopped and kept the extra file at \(preservedAt). Choose another folder."
+        case .interrupted(let path, nil):
+            "Something else changed \(path) while Knot was updating it, so Knot stopped before finishing. Check the folder before trying again."
         }
     }
 }
@@ -377,18 +380,23 @@ enum CommandLineInstaller {
                 }
                 // Destination changed after inspection: restore what was swapped out. Because
                 // POSIX has no descriptor-bound unlink, never unlink `temporary` once a
-                // concurrent race has been observed — preserve it and report its recovery path.
+                // concurrent race has been observed — preserve it and report its recovery path
+                // only when `lstat` confirms it is still present there.
                 let occupant = CommandLineEntry.occupant(for: swapped.st_mode)
                 beforeRollback()
                 if renamex_np(temporary.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
-                    return .failure(.interrupted(path: destination.path, preservedAt: temporary.path))
+                    var check = Darwin.stat()
+                    let preservedAt = lstat(temporary.path, &check) == 0 ? temporary.path : nil
+                    return .failure(.interrupted(path: destination.path, preservedAt: preservedAt))
                 }
                 if errno == ENOENT,
                     renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0
                 {
                     return .failure(.occupied(occupant, path: destination.path))
                 }
-                return .failure(.interrupted(path: destination.path, preservedAt: temporary.path))
+                var check = Darwin.stat()
+                let preservedAt = lstat(temporary.path, &check) == 0 ? temporary.path : nil
+                return .failure(.interrupted(path: destination.path, preservedAt: preservedAt))
             }
             let swapError = errno
             if swapError == ENOENT {
@@ -847,6 +855,9 @@ final class CommandLineInstallModel {
                     problem = nil
                 case .commandNotExecutable(let path):
                     problem = CommandLineInstallProblem.notExecutable(path: path).message(command: tool.command)
+                case .commandChanged(let path):
+                    problem = CommandLineInstallProblem.interrupted(path: path, preservedAt: nil).message(
+                        command: tool.command)
                 case .bookmarkUnusable:
                     problem = CommandLineInstallProblem.bookmarkFailed(folder: chosen.path).message(
                         command: tool.command)
@@ -863,6 +874,7 @@ final class CommandLineInstallModel {
         case verified
         case bookmarkUnusable
         case commandNotExecutable(path: String)
+        case commandChanged(path: String)
     }
 
     private func verifyBookmark(
@@ -873,12 +885,15 @@ final class CommandLineInstallModel {
         else { return .bookmarkUnusable }
         defer { access.stopAccessing(resolved.folder) }
         guard requiresInstalled else { return .verified }
-        switch Self.status(in: resolved.folder, tool: tool, toolPath: toolPath, searchPath: searchPath) {
-        case .installed:
+        let command = resolved.folder.appending(path: tool.command, directoryHint: .notDirectory)
+        switch CommandLineEntry.inspect(command) {
+        case .shim(let parsed, let executable) where parsed.target == toolPath && executable:
             return .verified
-        case .needsUpdate(let path):
-            return .commandNotExecutable(path: path)
-        case .notInstalled, .unavailable:
+        case .shim(let parsed, _) where parsed.target == toolPath:
+            return .commandNotExecutable(path: command.path)
+        case .shim:
+            return .commandChanged(path: command.path)
+        case .absent, .unrelated, .unreadable:
             return .bookmarkUnusable
         }
     }
