@@ -193,10 +193,11 @@ enum CommandLineEntry: Equatable {
         guard count <= CommandLineShim.largestShim, let text = String(bytes: bytes[..<count], encoding: .utf8),
             let parsed = CommandLineShim.parse(text)
         else { return onOther(.unrelated(.file)) }
+        let hasExecuteBit = (opened.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0
         var before = Darwin.stat()
         let sameBefore =
             lstat(path, &before) == 0 && before.st_dev == opened.st_dev && before.st_ino == opened.st_ino
-        let canExecute = sameBefore && access(path, X_OK) == 0
+        let canExecute = hasExecuteBit && sameBefore && access(path, X_OK) == 0
         var after = Darwin.stat()
         let sameAfter =
             lstat(path, &after) == 0 && after.st_dev == opened.st_dev && after.st_ino == opened.st_ino
@@ -223,6 +224,11 @@ enum CommandLineInstallProblem: Error, Equatable {
     case noTool
     /// Knot wrote the command but could not keep its access to the folder.
     case bookmarkFailed(folder: String)
+    /// Knot wrote the command and kept folder access, but macOS refuses to execute it there.
+    case notExecutable(path: String)
+    /// Another process changed the command during update; Knot stopped and preserved the extra
+    /// file at `preservedAt` rather than unlinking by pathname during an active race.
+    case interrupted(path: String, preservedAt: String)
 
     /// The sentence Settings shows. It names no shell command.
     func message(command: String) -> String {
@@ -243,6 +249,10 @@ enum CommandLineInstallProblem: Error, Equatable {
             "This build has no command-line tool to install."
         case .bookmarkFailed(let folder):
             "Knot put \(command) in \(folder) but couldn’t keep access to that folder to check it. Choose another folder."
+        case .notExecutable(let path):
+            "Knot put \(command) at \(path), but macOS won’t run it from that folder. Choose another folder."
+        case .interrupted(let path, let preservedAt):
+            "Something else changed \(path) while Knot was updating it, so Knot stopped and kept the extra file at \(preservedAt). Choose another folder."
         }
     }
 }
@@ -339,16 +349,13 @@ enum CommandLineInstaller {
                 written += count
             }
         }
-        var tempInfo = Darwin.stat()
         if failure == nil, fchmod(descriptor, 0o755) != 0 { failure = errno }
         if failure == nil, fsync(descriptor) != 0 { failure = errno }
-        if failure == nil, fstat(descriptor, &tempInfo) != 0 { failure = errno }
         if close(descriptor) != 0, failure == nil { failure = errno }
         if let failure {
             unlink(temporary.path)
             return .failure(.unwritable(folder: folder.path, code: failure))
         }
-        let temporaryIdentity = FileIdentity(device: tempInfo.st_dev, inode: tempInfo.st_ino)
 
         beforeReplace()
 
@@ -368,26 +375,20 @@ enum CommandLineInstaller {
                     unlink(temporary.path)
                     return .success(destination)
                 }
-                // Destination changed after inspection: restore what was swapped out. Only unlink
-                // `temporary` when our own newly created shim inode returns to it, and report
-                // restoration failure instead of claiming the occupant was left untouched.
+                // Destination changed after inspection: restore what was swapped out. Because
+                // POSIX has no descriptor-bound unlink, never unlink `temporary` once a
+                // concurrent race has been observed — preserve it and report its recovery path.
                 let occupant = CommandLineEntry.occupant(for: swapped.st_mode)
                 beforeRollback()
                 if renamex_np(temporary.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
-                    if isOurTemporaryShim(temporary.path, identity: temporaryIdentity, expectedBytes: bytes) {
-                        unlink(temporary.path)
-                        return .failure(.occupied(occupant, path: destination.path))
-                    }
-                    return .failure(.unwritable(folder: folder.path, code: EBUSY))
+                    return .failure(.interrupted(path: destination.path, preservedAt: temporary.path))
                 }
-                let restoreError = errno
-                if restoreError == ENOENT {
-                    if renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
-                        return .failure(.occupied(occupant, path: destination.path))
-                    }
-                    return .failure(.unwritable(folder: folder.path, code: errno))
+                if errno == ENOENT,
+                    renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0
+                {
+                    return .failure(.occupied(occupant, path: destination.path))
                 }
-                return .failure(.unwritable(folder: folder.path, code: restoreError))
+                return .failure(.interrupted(path: destination.path, preservedAt: temporary.path))
             }
             let swapError = errno
             if swapError == ENOENT {
@@ -410,35 +411,6 @@ enum CommandLineInstaller {
         let exclError = errno
         unlink(temporary.path)
         return mapMoveFailure(exclError, destination: destination, folder: folder)
-    }
-
-    private static func isOurTemporaryShim(
-        _ path: String, identity: FileIdentity, expectedBytes: [UInt8]
-    ) -> Bool {
-        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { return false }
-        defer { close(descriptor) }
-        var info = Darwin.stat()
-        guard fstat(descriptor, &info) == 0,
-            (info.st_mode & S_IFMT) == S_IFREG,
-            info.st_dev == identity.device,
-            info.st_ino == identity.inode,
-            info.st_size == Int64(expectedBytes.count)
-        else { return false }
-        var buffer = [UInt8](repeating: 0, count: expectedBytes.count + 1)
-        var count = 0
-        while count < buffer.count {
-            let read = buffer.withUnsafeMutableBytes { raw in
-                Darwin.read(descriptor, raw.baseAddress! + count, raw.count - count)
-            }
-            if read < 0 {
-                if errno == EINTR { continue }
-                return false
-            }
-            if read == 0 { break }
-            count += read
-        }
-        return count == expectedBytes.count && Array(buffer[..<count]) == expectedBytes
     }
 
     private static func mapMoveFailure(
@@ -806,7 +778,8 @@ final class CommandLineInstallModel {
         let requiresInstalled: Bool =
             if case .installed = currentStatus { true } else { false }
         if let candidateRenewal,
-            verifyBookmark(candidateRenewal, requiresInstalled: requiresInstalled, toolPath: toolPath)
+            case .verified = verifyBookmark(
+                candidateRenewal, requiresInstalled: requiresInstalled, toolPath: toolPath)
         {
             store.bookmark = candidateRenewal
         }
@@ -867,9 +840,17 @@ final class CommandLineInstallModel {
         case .failure(let failure):
             problem = failure.message(command: tool.command)
         case .success:
-            if let candidateBookmark, verifyBookmark(candidateBookmark, toolPath: toolPath) {
-                store.bookmark = candidateBookmark
-                problem = nil
+            if let candidateBookmark {
+                switch verifyBookmark(candidateBookmark, requiresInstalled: true, toolPath: toolPath) {
+                case .verified:
+                    store.bookmark = candidateBookmark
+                    problem = nil
+                case .commandNotExecutable(let path):
+                    problem = CommandLineInstallProblem.notExecutable(path: path).message(command: tool.command)
+                case .bookmarkUnusable:
+                    problem = CommandLineInstallProblem.bookmarkFailed(folder: chosen.path).message(
+                        command: tool.command)
+                }
             } else {
                 problem = CommandLineInstallProblem.bookmarkFailed(folder: chosen.path).message(command: tool.command)
             }
@@ -878,15 +859,28 @@ final class CommandLineInstallModel {
         return problem == nil
     }
 
-    private func verifyBookmark(_ bookmark: Data, requiresInstalled: Bool = true, toolPath: String) -> Bool {
+    private enum BookmarkVerification {
+        case verified
+        case bookmarkUnusable
+        case commandNotExecutable(path: String)
+    }
+
+    private func verifyBookmark(
+        _ bookmark: Data, requiresInstalled: Bool = true, toolPath: String
+    ) -> BookmarkVerification {
         guard let resolved = try? access.resolve(bookmark),
             access.startAccessing(resolved.folder)
-        else { return false }
+        else { return .bookmarkUnusable }
         defer { access.stopAccessing(resolved.folder) }
-        guard requiresInstalled else { return true }
-        guard case .installed = Self.status(in: resolved.folder, tool: tool, toolPath: toolPath, searchPath: searchPath)
-        else { return false }
-        return true
+        guard requiresInstalled else { return .verified }
+        switch Self.status(in: resolved.folder, tool: tool, toolPath: toolPath, searchPath: searchPath) {
+        case .installed:
+            return .verified
+        case .needsUpdate(let path):
+            return .commandNotExecutable(path: path)
+        case .notInstalled, .unavailable:
+            return .bookmarkUnusable
+        }
     }
 
     /// The picker's setup: at the current folder, or at the suggested one.

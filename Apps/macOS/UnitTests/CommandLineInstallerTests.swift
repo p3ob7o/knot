@@ -141,10 +141,14 @@ struct CommandLineInstallerTests {
             try? FileManager.default.removeItem(at: command)
             try? FileManager.default.createSymbolicLink(at: command, withDestinationURL: victim)
         }
-        #expect(result == .failure(.occupied(.symbolicLink, path: command.path)))
+        guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            Issue.record("Expected interrupted rollback with preserved path, got \(result)")
+            return
+        }
+        #expect(path == command.path)
+        #expect(FileManager.default.fileExists(atPath: preservedAt))
         #expect(scratch.mode(victim) == 0o600)
         #expect(try FileManager.default.destinationOfSymbolicLink(atPath: command.path) == victim.path)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
     }
 
     @Test
@@ -163,10 +167,14 @@ struct CommandLineInstallerTests {
                 try? FileManager.default.removeItem(at: command)
                 try? scratch.write("#!/bin/sh\necho keep me\n", to: command, mode: 0o640)
             }
-            #expect(result == .failure(.occupied(.file, path: command.path)))
+            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+                Issue.record("Expected interrupted rollback, got \(result)")
+                return
+            }
+            #expect(path == command.path)
+            #expect(FileManager.default.fileExists(atPath: preservedAt))
             #expect(try scratch.text(command) == "#!/bin/sh\necho keep me\n")
             #expect(scratch.mode(command) == 0o640)
-            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
         }
 
         // 2. Replaced by a symbolic link.
@@ -183,10 +191,14 @@ struct CommandLineInstallerTests {
                 try? FileManager.default.removeItem(at: command)
                 try? FileManager.default.createSymbolicLink(at: command, withDestinationURL: target)
             }
-            #expect(result == .failure(.occupied(.symbolicLink, path: command.path)))
+            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+                Issue.record("Expected interrupted rollback, got \(result)")
+                return
+            }
+            #expect(path == command.path)
+            #expect(FileManager.default.fileExists(atPath: preservedAt))
             #expect(try FileManager.default.destinationOfSymbolicLink(atPath: command.path) == target.path)
             #expect(try scratch.text(target) == "other")
-            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
         }
 
         // 3. Replaced by a non-empty directory.
@@ -203,9 +215,13 @@ struct CommandLineInstallerTests {
                     try? scratch.write("kept", to: dir.appending(path: "inside"), mode: 0o644)
                 }
             }
-            #expect(result == .failure(.occupied(.directory, path: command.path)))
+            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+                Issue.record("Expected interrupted rollback, got \(result)")
+                return
+            }
+            #expect(path == command.path)
+            #expect(FileManager.default.fileExists(atPath: preservedAt))
             #expect(try scratch.text(command.appending(path: "inside")) == "kept")
-            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
         }
 
         // 4. Overwritten in place on the same inode with unrelated content.
@@ -223,9 +239,13 @@ struct CommandLineInstallerTests {
                     try? handle.close()
                 }
             }
-            #expect(result == .failure(.occupied(.file, path: command.path)))
+            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+                Issue.record("Expected interrupted rollback, got \(result)")
+                return
+            }
+            #expect(path == command.path)
+            #expect(FileManager.default.fileExists(atPath: preservedAt))
             #expect(try scratch.text(command) == "#!/bin/sh\necho overwritten in place\n")
-            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
         }
     }
 
@@ -244,19 +264,22 @@ struct CommandLineInstallerTests {
                 try? handle.close()
             }
         }
-        #expect(result == .failure(.occupied(.file, path: command.path)))
+        guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+            Issue.record("Expected interrupted rollback, got \(result)")
+            return
+        }
+        #expect(path == command.path)
+        #expect(FileManager.default.fileExists(atPath: preservedAt))
         #expect(scratch.mode(command) == 0o644)
         #expect(try scratch.text(command) == "#!/bin/sh\necho private data\n")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
     }
 
     @Test
-    func rollbackPreservesAConcurrentlyPlacedEntryAndReportsFailureWhenRestoreCannotFinish() throws {
+    func rollbackPreservesAConcurrentlyPlacedEntryAndReportsItsRecoveryPath() throws {
         let stale = CommandLineShim.text(toolPath: "/Old/Knot Dev.app/Contents/MacOS/knot-dev")
 
         // 1. A third entry C replaces our temp shim at `destination` before rollback swap 2:
-        // U returns to `destination`, C is preserved at the temp path (never unlinked), and
-        // install reports failure rather than claiming untouched.
+        // U returns to `destination`, C is preserved at the reported recovery path (never unlinked).
         do {
             let scratch = try Scratch()
             defer { scratch.remove() }
@@ -274,14 +297,16 @@ struct CommandLineInstallerTests {
                     try? FileManager.default.removeItem(at: command)
                     try? scratch.write("#!/bin/sh\necho keep C\n", to: command, mode: 0o600)
                 })
-            #expect(result == .failure(.unwritable(folder: bin.path, code: EBUSY)))
+            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+                Issue.record("Expected interrupted rollback, got \(result)")
+                return
+            }
+            #expect(path == command.path)
             #expect(try scratch.text(command) == "#!/bin/sh\necho keep U\n")
-            let entries = try FileManager.default.contentsOfDirectory(atPath: bin.path)
-            let preserved = try #require(entries.first(where: { $0 != "knot-dev" }))
-            #expect(try scratch.text(bin.appending(path: preserved)) == "#!/bin/sh\necho keep C\n")
+            #expect(try scratch.text(URL(fileURLWithPath: preservedAt)) == "#!/bin/sh\necho keep C\n")
         }
 
-        // 2. Destination vanishes before rollback: RENAME_EXCL restores U cleanly.
+        // 2. Destination vanishes before rollback: RENAME_EXCL restores U cleanly with no temp file.
         do {
             let scratch = try Scratch()
             defer { scratch.remove() }
@@ -303,8 +328,8 @@ struct CommandLineInstallerTests {
             #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
         }
 
-        // 3. Restoration swap fails (folder becomes read-only): U is kept at temp path and
-        // install reports unwritable rather than falsely claiming U was left untouched.
+        // 3. Restoration swap fails (folder becomes read-only): U stays preserved at the reported
+        // recovery path and is never unlinked.
         do {
             let scratch = try Scratch()
             defer { scratch.remove() }
@@ -322,30 +347,33 @@ struct CommandLineInstallerTests {
                     _ = chmod(bin.path, 0o555)
                 })
             _ = chmod(bin.path, 0o755)
-            #expect(result == .failure(.unwritable(folder: bin.path, code: EACCES)))
-            let entries = try FileManager.default.contentsOfDirectory(atPath: bin.path)
-            let preserved = try #require(entries.first(where: { $0 != "knot-dev" }))
-            #expect(try scratch.text(bin.appending(path: preserved)) == "#!/bin/sh\necho keep U\n")
+            guard case .failure(.interrupted(let path, let preservedAt)) = result else {
+                Issue.record("Expected interrupted rollback, got \(result)")
+                return
+            }
+            #expect(path == command.path)
+            #expect(try scratch.text(URL(fileURLWithPath: preservedAt)) == "#!/bin/sh\necho keep U\n")
         }
     }
 
     @Test
-    func executeDenyingACLMarksOwnerHeld0755ShimNotExecutableAndPreservesWorkingBookmark() throws {
+    func aclAndExecuteBitChecksMatchKernelExecutionRulesAndExplainFailure() throws {
         let scratch = try Scratch()
         defer { scratch.remove() }
         let user = NSUserName()
         let folderA = try scratch.folder("A")
         let folderB = try scratch.folder("B")
         let commandB = folderB.appending(path: "knot-dev")
-        try scratch.write(CommandLineShim.text(toolPath: Self.tool), to: commandB, mode: 0o755)
 
-        let denyFile = Process()
-        denyFile.executableURL = URL(fileURLWithPath: "/bin/chmod")
-        denyFile.arguments = ["+a", "user:\(user) deny execute", commandB.path]
-        try denyFile.run()
-        denyFile.waitUntilExit()
-        #expect(denyFile.terminationStatus == 0)
-
+        // 1. A 0644 shim with an allow-execute ACL passes access(X_OK) on macOS yet XNU refuses
+        // execution without any execute mode bit; Knot must report executable == false.
+        try scratch.write(CommandLineShim.text(toolPath: Self.tool), to: commandB, mode: 0o644)
+        let allowACL = Process()
+        allowACL.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        allowACL.arguments = ["+a", "user:\(user) allow execute", commandB.path]
+        try allowACL.run()
+        allowACL.waitUntilExit()
+        #expect(allowACL.terminationStatus == 0)
         #expect(
             CommandLineEntry.inspect(commandB)
                 == .shim(.init(target: Self.tool, marked: true), executable: false))
@@ -354,8 +382,25 @@ struct CommandLineInstallerTests {
                 in: folderB, tool: CommandLineTool(flavour: .dev), toolPath: Self.tool, searchPath: { [folderB.path] })
                 == .needsUpdate(path: commandB.path))
 
-        // With an inherited execute-denying ACL on folder B, even a freshly written 0755 shim
-        // cannot be executed, so verification rejects B and preserves A's working bookmark.
+        // 2. A 0755 owner-held shim with a deny-execute ACL is also non-executable.
+        try FileManager.default.removeItem(at: commandB)
+        try scratch.write(CommandLineShim.text(toolPath: Self.tool), to: commandB, mode: 0o755)
+        let denyFile = Process()
+        denyFile.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        denyFile.arguments = ["+a", "user:\(user) deny execute", commandB.path]
+        try denyFile.run()
+        denyFile.waitUntilExit()
+        #expect(denyFile.terminationStatus == 0)
+        #expect(
+            CommandLineEntry.inspect(commandB)
+                == .shim(.init(target: Self.tool, marked: true), executable: false))
+        #expect(
+            CommandLineInstallModel.status(
+                in: folderB, tool: CommandLineTool(flavour: .dev), toolPath: Self.tool, searchPath: { [folderB.path] })
+                == .needsUpdate(path: commandB.path))
+
+        // 3. With an inherited execute-denying ACL on folder B, verification preserves A's
+        // working bookmark and explains that macOS won't run the command from folder B.
         try FileManager.default.removeItem(at: commandB)
         let denyFolder = Process()
         denyFolder.executableURL = URL(fileURLWithPath: "/bin/chmod")
@@ -375,7 +420,9 @@ struct CommandLineInstallerTests {
         model.choose { _ in CommandLinePickedFolder(url: folderB) }
         #expect(store.bookmark == bookmarkA)
         #expect(model.status == installedA)
-        #expect(model.problem != nil)
+        #expect(
+            model.problem
+                == CommandLineInstallProblem.notExecutable(path: commandB.path).message(command: "knot-dev"))
     }
 
     @Test(arguments: [
@@ -1069,6 +1116,9 @@ struct CommandLineInstallerTests {
             CommandLineInstallProblem.unwritable(folder: "/x", code: EIO).message(command: "knot"),
             CommandLineInstallProblem.missingFolder("/x").message(command: "knot"),
             CommandLineInstallProblem.bookmarkFailed(folder: "/x").message(command: "knot"),
+            CommandLineInstallProblem.notExecutable(path: "/x/knot").message(command: "knot"),
+            CommandLineInstallProblem.interrupted(path: "/x/knot", preservedAt: "/x/.knot.tmp").message(
+                command: "knot"),
             CommandLineSearchPath.Note.offPath.message(command: "knot"),
             CommandLineSearchPath.Note.shadowed(by: "/x/knot").message(command: "knot"),
             CommandLinePickerOptions(command: "knot", directoryURL: URL(fileURLWithPath: "/x")).message,
