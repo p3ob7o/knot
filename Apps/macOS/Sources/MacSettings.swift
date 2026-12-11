@@ -437,7 +437,7 @@ private struct EnglishVariantPopUp: NSViewRepresentable {
     let selection: EnglishVariant
     let onSelect: (EnglishVariant) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(variants: variants, onSelect: onSelect) }
+    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
 
     func makeNSView(context: Context) -> NSPopUpButton {
         let button = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -452,33 +452,39 @@ private struct EnglishVariantPopUp: NSViewRepresentable {
     func updateNSView(_ button: NSPopUpButton, context: Context) {
         let choices = variants.contains(selection) ? variants : variants + [selection]
         let titles = choices.map { SettingsViewModel.label(of: $0) }
-        if button.itemTitles != titles {
-            button.removeAllItems()
-            button.addItems(withTitles: titles)
+        let existingVariants = button.itemArray.compactMap { $0.representedObject as? EnglishVariant }
+        if existingVariants != choices || button.itemTitles != titles {
+            // Add NSMenuItems directly so distinct variants sharing a display label (such as
+            // en_AU and en_Latn_AU) are never deduplicated by NSPopUpButton.addItems(withTitles:).
+            let menu = NSMenu()
+            for (variant, title) in zip(choices, titles) {
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.representedObject = variant
+                menu.addItem(item)
+            }
+            button.menu = menu
         }
-        if let index = choices.firstIndex(of: selection), button.indexOfSelectedItem != index {
-            button.selectItem(at: index)
+        if let item = button.itemArray.first(where: { ($0.representedObject as? EnglishVariant) == selection }),
+            button.selectedItem !== item
+        {
+            button.select(item)
         }
         button.isEnabled = isEnabled
         button.setAccessibilityLabel(label)
-        context.coordinator.variants = choices
         context.coordinator.onSelect = onSelect
     }
 
     @MainActor
     final class Coordinator: NSObject {
-        var variants: [EnglishVariant]
         var onSelect: (EnglishVariant) -> Void
 
-        init(variants: [EnglishVariant], onSelect: @escaping (EnglishVariant) -> Void) {
-            self.variants = variants
+        init(onSelect: @escaping (EnglishVariant) -> Void) {
             self.onSelect = onSelect
         }
 
         @objc func changed(_ sender: NSPopUpButton) {
-            let index = sender.indexOfSelectedItem
-            guard variants.indices.contains(index) else { return }
-            onSelect(variants[index])
+            guard let variant = sender.selectedItem?.representedObject as? EnglishVariant else { return }
+            onSelect(variant)
         }
     }
 }

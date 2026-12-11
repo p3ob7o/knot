@@ -193,15 +193,14 @@ enum CommandLineEntry: Equatable {
         guard count <= CommandLineShim.largestShim, let text = String(bytes: bytes[..<count], encoding: .utf8),
             let parsed = CommandLineShim.parse(text)
         else { return onOther(.unrelated(.file)) }
-        let executable: Bool
-        if opened.st_uid == geteuid() {
-            executable = (opened.st_mode & S_IXUSR) != 0
-        } else {
-            var current = Darwin.stat()
-            executable =
-                lstat(path, &current) == 0 && current.st_dev == opened.st_dev && current.st_ino == opened.st_ino
-                && access(path, X_OK) == 0
-        }
+        var before = Darwin.stat()
+        let sameBefore =
+            lstat(path, &before) == 0 && before.st_dev == opened.st_dev && before.st_ino == opened.st_ino
+        let canExecute = sameBefore && access(path, X_OK) == 0
+        var after = Darwin.stat()
+        let sameAfter =
+            lstat(path, &after) == 0 && after.st_dev == opened.st_dev && after.st_ino == opened.st_ino
+        let executable = canExecute && sameAfter
         return onShim(descriptor, opened, parsed, executable)
     }
 
@@ -265,37 +264,23 @@ enum CommandLineInstaller {
     /// Installs `command` in `folder` to run `toolPath`, and returns the command's path.
     ///
     /// Nothing there: the shim is written beside it and moved into place with `RENAME_EXCL`,
-    /// refusing anything that appeared meanwhile. Current marked shim: repaired through the
-    /// verified open descriptor with `fchmod`. Stale or legacy Knot shim: swapped atomically with
-    /// `RENAME_SWAP`, verifying the swapped-out inode matches the inspected shim and rolling back
-    /// untouched if the destination changed meanwhile. Anything else: nothing is written.
+    /// refusing anything that appeared meanwhile. Current marked executable `0755` shim: left
+    /// untouched. Wrong-mode, non-executable, stale, or legacy Knot shim: swapped atomically with
+    /// a freshly written `0755` shim via `RENAME_SWAP`, verifying the swapped-out inode and shim
+    /// contents before unlinking and rolling back if the destination changed meanwhile. Anything
+    /// else: nothing is written.
     static func install(
-        command: String, toolPath: String, in folder: URL, beforeReplace: () -> Void = {}
+        command: String, toolPath: String, in folder: URL,
+        beforeReplace: () -> Void = {},
+        beforeRollback: () -> Void = {}
     ) -> Result<URL, CommandLineInstallProblem> {
         let destination = folder.appending(path: command, directoryHint: .notDirectory)
         let shim = CommandLineShim.text(toolPath: toolPath)
         let plan: InspectionPlan = CommandLineEntry.inspectDescriptor(
             destination,
-            onShim: { descriptor, opened, parsed, executable in
-                if parsed.marked, parsed.target == toolPath {
-                    // Already the current shim: repair mode on the verified open descriptor only.
-                    beforeReplace()
-                    if !executable || (opened.st_mode & 0o7777) != 0o755 {
-                        guard fchmod(descriptor, 0o755) == 0 else {
-                            return .keepCurrent(.failure(.unwritable(folder: folder.path, code: errno)))
-                        }
-                    }
-                    var current = Darwin.stat()
-                    if lstat(destination.path, &current) == 0 {
-                        if current.st_dev == opened.st_dev, current.st_ino == opened.st_ino {
-                            return .keepCurrent(.success(destination))
-                        }
-                        return .fail(.occupied(CommandLineEntry.occupant(for: current.st_mode), path: destination.path))
-                    }
-                    let code = errno
-                    return code == ENOENT
-                        ? .installFresh
-                        : .fail(.unwritable(folder: folder.path, code: code))
+            onShim: { _, opened, parsed, executable in
+                if parsed.marked, parsed.target == toolPath, executable, (opened.st_mode & 0o7777) == 0o755 {
+                    return .keepCurrent(.success(destination))
                 }
                 return .replaceVerified(FileIdentity(device: opened.st_dev, inode: opened.st_ino))
             },
@@ -314,11 +299,15 @@ enum CommandLineInstaller {
             })
         switch plan {
         case .installFresh:
-            return write(shim, to: destination, in: folder, replacing: nil, beforeReplace: beforeReplace)
+            return write(
+                shim, to: destination, in: folder, replacing: nil,
+                beforeReplace: beforeReplace, beforeRollback: beforeRollback)
         case .keepCurrent(let result):
             return result
         case .replaceVerified(let identity):
-            return write(shim, to: destination, in: folder, replacing: identity, beforeReplace: beforeReplace)
+            return write(
+                shim, to: destination, in: folder, replacing: identity,
+                beforeReplace: beforeReplace, beforeRollback: beforeRollback)
         case .fail(let problem):
             return .failure(problem)
         }
@@ -326,7 +315,8 @@ enum CommandLineInstaller {
 
     private static func write(
         _ text: String, to destination: URL, in folder: URL, replacing expected: FileIdentity?,
-        beforeReplace: () -> Void
+        beforeReplace: () -> Void,
+        beforeRollback: () -> Void
     ) -> Result<URL, CommandLineInstallProblem> {
         var isFolder: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder), isFolder.boolValue else {
@@ -349,13 +339,16 @@ enum CommandLineInstaller {
                 written += count
             }
         }
+        var tempInfo = Darwin.stat()
         if failure == nil, fchmod(descriptor, 0o755) != 0 { failure = errno }
         if failure == nil, fsync(descriptor) != 0 { failure = errno }
+        if failure == nil, fstat(descriptor, &tempInfo) != 0 { failure = errno }
         if close(descriptor) != 0, failure == nil { failure = errno }
         if let failure {
             unlink(temporary.path)
             return .failure(.unwritable(folder: folder.path, code: failure))
         }
+        let temporaryIdentity = FileIdentity(device: tempInfo.st_dev, inode: tempInfo.st_ino)
 
         beforeReplace()
 
@@ -375,14 +368,26 @@ enum CommandLineInstaller {
                     unlink(temporary.path)
                     return .success(destination)
                 }
-                // Destination changed after inspection: atomically restore what was swapped out.
+                // Destination changed after inspection: restore what was swapped out. Only unlink
+                // `temporary` when our own newly created shim inode returns to it, and report
+                // restoration failure instead of claiming the occupant was left untouched.
                 let occupant = CommandLineEntry.occupant(for: swapped.st_mode)
+                beforeRollback()
                 if renamex_np(temporary.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
-                    unlink(temporary.path)
-                } else if errno == ENOENT {
-                    _ = renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL))
+                    if isOurTemporaryShim(temporary.path, identity: temporaryIdentity, expectedBytes: bytes) {
+                        unlink(temporary.path)
+                        return .failure(.occupied(occupant, path: destination.path))
+                    }
+                    return .failure(.unwritable(folder: folder.path, code: EBUSY))
                 }
-                return .failure(.occupied(occupant, path: destination.path))
+                let restoreError = errno
+                if restoreError == ENOENT {
+                    if renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
+                        return .failure(.occupied(occupant, path: destination.path))
+                    }
+                    return .failure(.unwritable(folder: folder.path, code: errno))
+                }
+                return .failure(.unwritable(folder: folder.path, code: restoreError))
             }
             let swapError = errno
             if swapError == ENOENT {
@@ -405,6 +410,35 @@ enum CommandLineInstaller {
         let exclError = errno
         unlink(temporary.path)
         return mapMoveFailure(exclError, destination: destination, folder: folder)
+    }
+
+    private static func isOurTemporaryShim(
+        _ path: String, identity: FileIdentity, expectedBytes: [UInt8]
+    ) -> Bool {
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var info = Darwin.stat()
+        guard fstat(descriptor, &info) == 0,
+            (info.st_mode & S_IFMT) == S_IFREG,
+            info.st_dev == identity.device,
+            info.st_ino == identity.inode,
+            info.st_size == Int64(expectedBytes.count)
+        else { return false }
+        var buffer = [UInt8](repeating: 0, count: expectedBytes.count + 1)
+        var count = 0
+        while count < buffer.count {
+            let read = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(descriptor, raw.baseAddress! + count, raw.count - count)
+            }
+            if read < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if read == 0 { break }
+            count += read
+        }
+        return count == expectedBytes.count && Array(buffer[..<count]) == expectedBytes
     }
 
     private static func mapMoveFailure(
@@ -476,7 +510,9 @@ enum CommandLineSearchPath {
             found.append(value)
         }
         func addLines(_ contents: String) {
-            contents.split(separator: "\n", omittingEmptySubsequences: false).forEach(add)
+            for line in contents.split(separator: "\n", omittingEmptySubsequences: false) {
+                line.split(separator: ":", omittingEmptySubsequences: false).forEach(add)
+            }
         }
         if let etcPaths { addLines(etcPaths) }
         for file in pathsD.sorted(by: { pathHelperOrder($0.name, $1.name) }) {
@@ -747,7 +783,8 @@ final class CommandLineInstallModel {
         if case .installed = status { true } else { false }
     }
 
-    /// Reads the bookmarked folder again. A stale bookmark is saved anew.
+    /// Reads the bookmarked folder again. A stale bookmark is replaced only after the renewed
+    /// bookmark resolves and grants access on its own.
     func refresh() {
         guard let toolPath else {
             status = .unavailable
@@ -761,10 +798,20 @@ final class CommandLineInstallModel {
             folder = nil
             return
         }
-        defer { access.stopAccessing(resolved.folder) }
-        if resolved.isStale, let fresh = try? access.bookmark(for: resolved.folder) { store.bookmark = fresh }
-        folder = resolved.folder
-        status = Self.status(in: resolved.folder, tool: tool, toolPath: toolPath, searchPath: searchPath)
+        let currentFolder = resolved.folder
+        let currentStatus = Self.status(in: currentFolder, tool: tool, toolPath: toolPath, searchPath: searchPath)
+        let candidateRenewal: Data? = resolved.isStale ? (try? access.bookmark(for: currentFolder)) : nil
+        access.stopAccessing(currentFolder)
+
+        let requiresInstalled: Bool =
+            if case .installed = currentStatus { true } else { false }
+        if let candidateRenewal,
+            verifyBookmark(candidateRenewal, requiresInstalled: requiresInstalled, toolPath: toolPath)
+        {
+            store.bookmark = candidateRenewal
+        }
+        folder = currentFolder
+        status = currentStatus
     }
 
     /// The status of the command in `folder`, read without following a link.
@@ -831,11 +878,12 @@ final class CommandLineInstallModel {
         return problem == nil
     }
 
-    private func verifyBookmark(_ bookmark: Data, toolPath: String) -> Bool {
+    private func verifyBookmark(_ bookmark: Data, requiresInstalled: Bool = true, toolPath: String) -> Bool {
         guard let resolved = try? access.resolve(bookmark),
             access.startAccessing(resolved.folder)
         else { return false }
         defer { access.stopAccessing(resolved.folder) }
+        guard requiresInstalled else { return true }
         guard case .installed = Self.status(in: resolved.folder, tool: tool, toolPath: toolPath, searchPath: searchPath)
         else { return false }
         return true

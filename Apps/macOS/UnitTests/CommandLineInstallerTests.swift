@@ -229,6 +229,155 @@ struct CommandLineInstallerTests {
         }
     }
 
+    @Test
+    func modeRepairLeavesInPlaceOverwrittenContentNonExecutableAndUntouched() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let bin = try scratch.folder("bin")
+        let command = bin.appending(path: "knot-dev")
+        try scratch.write(CommandLineShim.text(toolPath: Self.tool), to: command, mode: 0o644)
+
+        let result = CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: bin) {
+            if let handle = try? FileHandle(forWritingTo: command) {
+                try? handle.truncate(atOffset: 0)
+                try? handle.write(contentsOf: Data("#!/bin/sh\necho private data\n".utf8))
+                try? handle.close()
+            }
+        }
+        #expect(result == .failure(.occupied(.file, path: command.path)))
+        #expect(scratch.mode(command) == 0o644)
+        #expect(try scratch.text(command) == "#!/bin/sh\necho private data\n")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+    }
+
+    @Test
+    func rollbackPreservesAConcurrentlyPlacedEntryAndReportsFailureWhenRestoreCannotFinish() throws {
+        let stale = CommandLineShim.text(toolPath: "/Old/Knot Dev.app/Contents/MacOS/knot-dev")
+
+        // 1. A third entry C replaces our temp shim at `destination` before rollback swap 2:
+        // U returns to `destination`, C is preserved at the temp path (never unlinked), and
+        // install reports failure rather than claiming untouched.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+
+            let result = CommandLineInstaller.install(
+                command: "knot-dev", toolPath: Self.tool, in: bin,
+                beforeReplace: {
+                    try? FileManager.default.removeItem(at: command)
+                    try? scratch.write("#!/bin/sh\necho keep U\n", to: command, mode: 0o640)
+                },
+                beforeRollback: {
+                    try? FileManager.default.removeItem(at: command)
+                    try? scratch.write("#!/bin/sh\necho keep C\n", to: command, mode: 0o600)
+                })
+            #expect(result == .failure(.unwritable(folder: bin.path, code: EBUSY)))
+            #expect(try scratch.text(command) == "#!/bin/sh\necho keep U\n")
+            let entries = try FileManager.default.contentsOfDirectory(atPath: bin.path)
+            let preserved = try #require(entries.first(where: { $0 != "knot-dev" }))
+            #expect(try scratch.text(bin.appending(path: preserved)) == "#!/bin/sh\necho keep C\n")
+        }
+
+        // 2. Destination vanishes before rollback: RENAME_EXCL restores U cleanly.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+
+            let result = CommandLineInstaller.install(
+                command: "knot-dev", toolPath: Self.tool, in: bin,
+                beforeReplace: {
+                    try? FileManager.default.removeItem(at: command)
+                    try? scratch.write("#!/bin/sh\necho keep U\n", to: command, mode: 0o640)
+                },
+                beforeRollback: {
+                    try? FileManager.default.removeItem(at: command)
+                })
+            #expect(result == .failure(.occupied(.file, path: command.path)))
+            #expect(try scratch.text(command) == "#!/bin/sh\necho keep U\n")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+        }
+
+        // 3. Restoration swap fails (folder becomes read-only): U is kept at temp path and
+        // install reports unwritable rather than falsely claiming U was left untouched.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+
+            let result = CommandLineInstaller.install(
+                command: "knot-dev", toolPath: Self.tool, in: bin,
+                beforeReplace: {
+                    try? FileManager.default.removeItem(at: command)
+                    try? scratch.write("#!/bin/sh\necho keep U\n", to: command, mode: 0o640)
+                },
+                beforeRollback: {
+                    _ = chmod(bin.path, 0o555)
+                })
+            _ = chmod(bin.path, 0o755)
+            #expect(result == .failure(.unwritable(folder: bin.path, code: EACCES)))
+            let entries = try FileManager.default.contentsOfDirectory(atPath: bin.path)
+            let preserved = try #require(entries.first(where: { $0 != "knot-dev" }))
+            #expect(try scratch.text(bin.appending(path: preserved)) == "#!/bin/sh\necho keep U\n")
+        }
+    }
+
+    @Test
+    func executeDenyingACLMarksOwnerHeld0755ShimNotExecutableAndPreservesWorkingBookmark() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let user = NSUserName()
+        let folderA = try scratch.folder("A")
+        let folderB = try scratch.folder("B")
+        let commandB = folderB.appending(path: "knot-dev")
+        try scratch.write(CommandLineShim.text(toolPath: Self.tool), to: commandB, mode: 0o755)
+
+        let denyFile = Process()
+        denyFile.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        denyFile.arguments = ["+a", "user:\(user) deny execute", commandB.path]
+        try denyFile.run()
+        denyFile.waitUntilExit()
+        #expect(denyFile.terminationStatus == 0)
+
+        #expect(
+            CommandLineEntry.inspect(commandB)
+                == .shim(.init(target: Self.tool, marked: true), executable: false))
+        #expect(
+            CommandLineInstallModel.status(
+                in: folderB, tool: CommandLineTool(flavour: .dev), toolPath: Self.tool, searchPath: { [folderB.path] })
+                == .needsUpdate(path: commandB.path))
+
+        // With an inherited execute-denying ACL on folder B, even a freshly written 0755 shim
+        // cannot be executed, so verification rejects B and preserves A's working bookmark.
+        try FileManager.default.removeItem(at: commandB)
+        let denyFolder = Process()
+        denyFolder.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        denyFolder.arguments = ["+a", "user:\(user) deny execute,only_inherit,file_inherit", folderB.path]
+        try denyFolder.run()
+        denyFolder.waitUntilExit()
+        #expect(denyFolder.terminationStatus == 0)
+
+        let store = MemoryCommandLineBookmarkStore()
+        let model = Self.model(store: store, searchPath: [folderA.path, folderB.path])
+        model.choose { _ in CommandLinePickedFolder(url: folderA) }
+        let installedA = CommandLineInstallModel.Status.installed(
+            path: folderA.appending(path: "knot-dev").path, note: nil)
+        #expect(model.status == installedA)
+        let bookmarkA = store.bookmark
+
+        model.choose { _ in CommandLinePickedFolder(url: folderB) }
+        #expect(store.bookmark == bookmarkA)
+        #expect(model.status == installedA)
+        #expect(model.problem != nil)
+    }
+
     @Test(arguments: [
         "#!/bin/sh\necho someone else's knot\n",
         "#!/bin/sh\nexec '/usr/local/opt/other/bin/knot' \"$@\"\n",
@@ -374,6 +523,43 @@ struct CommandLineInstallerTests {
         model.refresh()
         #expect(access.made == [bin.path])
         #expect(store.bookmark == PathFolderAccess.data(bin))
+    }
+
+    @Test
+    func anUnusableStaleBookmarkRenewalKeepsTheWorkingBookmark() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let bin = try scratch.folder("bin")
+        _ = try CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: bin).get()
+        let original = Data("path:\(bin.path)".utf8)
+        let expectedStatus = CommandLineInstallModel.Status.installed(
+            path: bin.appending(path: "knot-dev").path, note: nil)
+
+        // Renewal fails to resolve: working bookmark is preserved across refreshes.
+        let resolveAccess = PathFolderAccess()
+        resolveAccess.staleOnce = true
+        resolveAccess.refusedResolveBookmarks.insert(PathFolderAccess.data(bin))
+        let resolveStore = MemoryCommandLineBookmarkStore(bookmark: original)
+        let resolveModel = Self.model(store: resolveStore, access: resolveAccess, searchPath: [bin.path])
+        resolveModel.refresh()
+        #expect(resolveModel.status == expectedStatus)
+        #expect(resolveStore.bookmark == original)
+        resolveModel.refresh()
+        #expect(resolveModel.status == expectedStatus)
+        #expect(resolveStore.bookmark == original)
+
+        // Renewal resolves but fails startAccessing: working bookmark is preserved too.
+        let scopeAccess = PathFolderAccess()
+        scopeAccess.staleOnce = true
+        scopeAccess.refuseStartOnCall = 2
+        let scopeStore = MemoryCommandLineBookmarkStore(bookmark: original)
+        let scopeModel = Self.model(store: scopeStore, access: scopeAccess, searchPath: [bin.path])
+        scopeModel.refresh()
+        #expect(scopeModel.status == expectedStatus)
+        #expect(scopeStore.bookmark == original)
+        scopeModel.refresh()
+        #expect(scopeModel.status == expectedStatus)
+        #expect(scopeStore.bookmark == original)
     }
 
     // MARK: Installing through the model
@@ -764,18 +950,22 @@ struct CommandLineInstallerTests {
     @Test
     func buildsTheSearchPathFromEtcPathsThenPathsDThenPATH() {
         let found = CommandLineSearchPath.ordered(
-            etcPaths: "/usr/local/bin\n/usr/bin\n\n /bin \n# kept\n",
+            etcPaths: "/usr/local/bin\n/usr/bin\n\n /bin \n# kept\n/first:/second\n",
             pathsD: [
-                ("10-knot", "/ten\n"), ("2-other", "/two\n"), ("!other", "/bang\n"), ("02-z", "/zz\n"),
+                ("10-knot", "/ten\n"), ("2-other", "/two:/two-b\n"), ("!other", "/bang\n"), ("02-z", "/zz\n"),
                 ("2-a", "/aa\n/usr/bin\n"),
             ],
             processPATH: "/usr/bin:/opt/extra::/ten")
         #expect(
             found
                 == [
-                    "/usr/local/bin", "/usr/bin", " /bin ", "# kept", "/bang", "/aa", "/two", "/zz", "/ten",
-                    "/opt/extra",
+                    "/usr/local/bin", "/usr/bin", " /bin ", "# kept", "/first", "/second", "/bang", "/aa", "/two",
+                    "/two-b", "/zz", "/ten", "/opt/extra",
                 ])
+        #expect(
+            CommandLineSearchPath.classify(
+                folder: URL(fileURLWithPath: "/second", isDirectory: true), command: "knot",
+                searchPath: found, isExecutable: { _ in false }) == nil)
     }
 
     @Test
@@ -920,13 +1110,16 @@ struct CommandLineInstallerTests {
 final class PathFolderAccess: CommandLineFolderAccess {
     var refusesBookmarks = false
     var refusedResolvePaths: Set<String> = []
+    var refusedResolveBookmarks: Set<Data> = []
     var refusedStartPaths: Set<String> = []
+    var refuseStartOnCall: Int?
     var staleOnce = false
     var onResolve: (@MainActor (URL) -> Void)?
     private(set) var made: [String] = []
     private(set) var startedCount = 0
     private(set) var stoppedCount = 0
     private(set) var activeScopes = 0
+    private var startAttempts = 0
 
     static func data(_ folder: URL) -> Data { Data("path:\(folder.path)|".utf8) }
 
@@ -937,6 +1130,7 @@ final class PathFolderAccess: CommandLineFolderAccess {
     }
 
     func resolve(_ bookmark: Data) throws -> (folder: URL, isStale: Bool) {
+        if refusedResolveBookmarks.contains(bookmark) { throw CocoaError(.fileReadCorruptFile) }
         guard var text = String(data: bookmark, encoding: .utf8), text.hasPrefix("path:") else {
             throw CocoaError(.fileReadCorruptFile)
         }
@@ -951,6 +1145,8 @@ final class PathFolderAccess: CommandLineFolderAccess {
     }
 
     func startAccessing(_ folder: URL) -> Bool {
+        startAttempts += 1
+        if refuseStartOnCall == startAttempts { return false }
         if refusedStartPaths.contains(folder.path) { return false }
         startedCount += 1
         activeScopes += 1
