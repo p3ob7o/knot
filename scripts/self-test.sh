@@ -3799,6 +3799,8 @@ elif command == "export":
         tool_entitlements["com.apple.security.get-task-allow"] = False
     if "tool-sandbox" in broken:
         del tool_entitlements["com.apple.security.app-sandbox"]
+    if "tool-exec-false" in broken:
+        tool_entitlements["com.apple.security.files.user-selected.executable"] = False
     sign(tool, tool_entitlements)
     app_entitlements = dict(sandbox, **{
         "com.apple.security.device.audio-input": True,
@@ -3815,6 +3817,11 @@ elif command == "export":
         del app_entitlements["com.apple.security.device.audio-input"]
     if "app-files" in broken:
         del app_entitlements["com.apple.security.files.user-selected.read-write"]
+    # The installer's entitlement, which WP-33b signs into Knot.app: absent unless a run asks for it.
+    if "app-exec-true" in broken:
+        app_entitlements["com.apple.security.files.user-selected.executable"] = True
+    if "app-exec-false" in broken:
+        app_entitlements["com.apple.security.files.user-selected.executable"] = False
     if "app-icloud-services" in broken:
         del app_entitlements["com.apple.developer.icloud-services"]
     if "app-debug" in broken:
@@ -3828,7 +3835,8 @@ elif command == "export":
     profile_entitlements = {
         key: value for key, value in app_entitlements.items()
         if key not in ("com.apple.security.app-sandbox", "com.apple.security.device.audio-input",
-                       "com.apple.security.files.user-selected.read-write")
+                       "com.apple.security.files.user-selected.read-write",
+                       "com.apple.security.files.user-selected.executable")
     }
     profile_entitlements["com.apple.developer.icloud-services"] = "*"
     profile = dict(TeamIdentifier=[team], ApplicationIdentifierPrefix=[team],
@@ -4200,6 +4208,31 @@ rl_git add Apps/iOS/Assets.xcassets/AppIcon.appiconset/icon-1024.png
 rl_git commit -q -m "an icon with alpha"
 rl_alpha="$(rl_git rev-parse HEAD)"
 rl_git switch -q -
+# A candidate whose Mac app installs the command itself, as WP-33b makes it, on a branch of its own.
+rl_git switch -q -c cli-installer
+printf 'import Foundation\nenum CommandLineInstaller {}\n' >"$rl/tree/Apps/macOS/Sources/CommandLineInstaller.swift"
+rl_git add Apps/macOS/Sources/CommandLineInstaller.swift
+rl_git commit -q -m "a command-line installer"
+rl_installer="$(rl_git rev-parse HEAD)"
+rl_git switch -q -
+# A candidate reaching CommandLineInstaller.swift through an in-tree symlinked directory.
+rl_git switch -q -c cli-installer-link
+mkdir -p "$rl/tree/Apps/macOS/AltSources"
+printf 'import Foundation\nenum CommandLineInstaller {}\n' >"$rl/tree/Apps/macOS/AltSources/CommandLineInstaller.swift"
+rm -rf "$rl/tree/Apps/macOS/Sources"
+ln -s AltSources "$rl/tree/Apps/macOS/Sources"
+rl_git add -A Apps/macOS
+rl_git commit -q -m "installer behind symlinked directory"
+rl_installer_link="$(rl_git rev-parse HEAD)"
+rl_git switch -q -
+# A candidate with a directory at the installer marker path (not a regular file).
+rl_git switch -q -c cli-installer-dir
+mkdir -p "$rl/tree/Apps/macOS/Sources/CommandLineInstaller.swift"
+printf 'marker\n' >"$rl/tree/Apps/macOS/Sources/CommandLineInstaller.swift/README"
+rl_git add Apps/macOS/Sources/CommandLineInstaller.swift/README
+rl_git commit -q -m "directory at installer path"
+rl_installer_dir="$(rl_git rev-parse HEAD)"
+rl_git switch -q -
 # The key's made-up values: a file named through a folder that is a symbolic link, so that its
 # resolved path differs from the path given, an ID and an issuer. None appears in any output.
 rl_key_id="SYNTHKEY42" rl_issuer="5ab1c2d3-1e2f-4a5b-8c9d-0e1f2a3b4c5d"
@@ -4336,6 +4369,58 @@ $rl_me4|release-package-signature"
             rl_has "$name" "$expected" || rl_mac_broken="$rl_mac_broken [$name: $expected]"
         done <<<"$mac_export_cases"
     done
+    # com.apple.security.files.user-selected.executable, which no provisioning profile lists: required
+    # on Knot.app when the candidate holds the command-line installer, allowed only as true, and
+    # never required on the bare tool, which is signed without it in every run here.
+    rl_exec_key="com.apple.security.files.user-selected.executable"
+    rl_exec_ok="ok    signatures: verified 2 code objects"
+    rl_exec_installer="; the app may write the command-line installer's executable, $rl_exec_key"
+    rl_exec_missing="signatures: Knot.app: no user-selected-executables sandbox entitlement, $rl_exec_key"
+    rl_exec_false="signatures: Knot.app: it is signed with $rl_exec_key false, not true"
+    rl_exec_tool_false="signatures: Knot.app/Contents/MacOS/knot-cli: it is signed with $rl_exec_key false, not true"
+    rl_exec_pre="$(rl_run mac-exec-pre "${rl_key[@]}" -- M2 --commit "$rl_head" --build-number 7 --products mac --validate)"
+    { [[ $rl_exec_pre == 0 ]] && rl_has mac-exec-pre "$rl_exec_ok" && rl_lacks mac-exec-pre "$rl_exec_installer" &&
+        rl_lacks mac-exec-pre "$rl_exec_key"; } || rl_mac_broken="$rl_mac_broken mac-exec-pre($rl_exec_pre)"
+    rl_exec_true="$(rl_run mac-exec-true "${rl_key[@]}" KNOT_RL_MAC_EXPORT_BREAK=app-exec-true -- M2 --commit "$rl_installer" --build-number 7 --products mac --validate)"
+    { [[ $rl_exec_true == 0 ]] && rl_has mac-exec-true "$rl_exec_ok" && rl_has mac-exec-true "$rl_exec_installer" &&
+        rl_lacks mac-exec-true "FAIL  "; } || rl_mac_broken="$rl_mac_broken mac-exec-true($rl_exec_true)"
+    rl_exec_missing_run="$(rl_run mac-exec-missing "${rl_key[@]}" -- M2 --commit "$rl_installer" --build-number 7 --products mac --upload)"
+    { [[ $rl_exec_missing_run == 1 && $(rl_calls mac-exec-missing altool) == 0 ]] && rl_has mac-exec-missing "$rl_exec_missing" &&
+        rl_lacks mac-exec-missing "knot-cli: no user-selected-executables"; } || rl_mac_broken="$rl_mac_broken mac-exec-missing($rl_exec_missing_run)"
+    rl_exec_false_run="$(rl_run mac-exec-false "${rl_key[@]}" KNOT_RL_MAC_EXPORT_BREAK=app-exec-false -- M2 --commit "$rl_head" --build-number 7 --products mac --upload)"
+    { [[ $rl_exec_false_run == 1 && $(rl_calls mac-exec-false altool) == 0 ]] && rl_has mac-exec-false "$rl_exec_false" &&
+        rl_lacks mac-exec-false "$rl_exec_missing"; } || rl_mac_broken="$rl_mac_broken mac-exec-false($rl_exec_false_run)"
+    rl_exec_inst_false="$(rl_run mac-exec-inst-false "${rl_key[@]}" KNOT_RL_MAC_EXPORT_BREAK=app-exec-false -- M2 --commit "$rl_installer" --build-number 7 --products mac --upload)"
+    { [[ $rl_exec_inst_false == 1 && $(rl_calls mac-exec-inst-false altool) == 0 ]] && rl_has mac-exec-inst-false "$rl_exec_false" &&
+        rl_has mac-exec-inst-false "$rl_exec_missing"; } || rl_mac_broken="$rl_mac_broken mac-exec-inst-false($rl_exec_inst_false)"
+    rl_exec_tool_false_run="$(rl_run mac-exec-tool-false "${rl_key[@]}" KNOT_RL_MAC_EXPORT_BREAK=app-exec-true,tool-exec-false -- M2 --commit "$rl_installer" --build-number 7 --products mac --upload)"
+    { [[ $rl_exec_tool_false_run == 1 && $(rl_calls mac-exec-tool-false altool) == 0 ]] &&
+        rl_has mac-exec-tool-false "$rl_exec_tool_false"; } || rl_mac_broken="$rl_mac_broken mac-exec-tool-false($rl_exec_tool_false_run)"
+    rl_exec_link_missing="$(rl_run mac-exec-link-missing "${rl_key[@]}" -- M2 --commit "$rl_installer_link" --build-number 7 --products mac --upload)"
+    { [[ $rl_exec_link_missing == 1 && $(rl_calls mac-exec-link-missing altool) == 0 ]] &&
+        rl_has mac-exec-link-missing "$rl_exec_missing"; } || rl_mac_broken="$rl_mac_broken mac-exec-link-missing($rl_exec_link_missing)"
+    rl_exec_dir_commit="$(rl_run mac-exec-dir-commit "${rl_key[@]}" -- M2 --commit "$rl_installer_dir" --build-number 7 --products mac --validate)"
+    { [[ $rl_exec_dir_commit == 1 ]] && rl_has mac-exec-dir-commit "FAIL release-tree"; } || rl_mac_broken="$rl_mac_broken mac-exec-dir-commit($rl_exec_dir_commit)"
+    mkdir -p "$RL_TREE/Apps/macOS/Sources/CommandLineInstaller.swift"
+    rl_exec_dir_rehearsal="$(rl_run mac-exec-dir-rehearsal "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7 --products mac)"
+    rmdir "$RL_TREE/Apps/macOS/Sources/CommandLineInstaller.swift"
+    { [[ $rl_exec_dir_rehearsal == 1 ]] && rl_has mac-exec-dir-rehearsal "FAIL release-tree"; } || rl_mac_broken="$rl_mac_broken mac-exec-dir-rehearsal($rl_exec_dir_rehearsal)"
+    chmod 000 "$RL_TREE/Apps/macOS/Sources"
+    rl_exec_unreadable="$(rl_run mac-exec-unreadable "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7 --products mac)"
+    chmod 755 "$RL_TREE/Apps/macOS/Sources"
+    { [[ $rl_exec_unreadable == 1 ]] && rl_has mac-exec-unreadable "FAIL release-tree"; } || rl_mac_broken="$rl_mac_broken mac-exec-unreadable($rl_exec_unreadable)"
+    printf 'import Foundation\n' >"$RL_TREE/Apps/macOS/Sources/CommandLineInstaller.swift"
+    chmod 000 "$RL_TREE/Apps/macOS/Sources/CommandLineInstaller.swift"
+    rl_exec_file_unreadable="$(rl_run mac-exec-file-unreadable "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7 --products mac)"
+    chmod 644 "$RL_TREE/Apps/macOS/Sources/CommandLineInstaller.swift"
+    rm -f "$RL_TREE/Apps/macOS/Sources/CommandLineInstaller.swift"
+    { [[ $rl_exec_file_unreadable == 1 ]] && rl_has mac-exec-file-unreadable "FAIL release-tree"; } || rl_mac_broken="$rl_mac_broken mac-exec-file-unreadable($rl_exec_file_unreadable)"
+    # Wrong-case entry on case-insensitive APFS must match git's exact case-sensitive spelling (no -> pre-installer);
+    # a directory at CommandlineInstaller.swift would trigger FAIL release-tree if lookup were case-insensitive.
+    mkdir -p "$RL_TREE/Apps/macOS/Sources/CommandlineInstaller.swift"
+    rl_exec_wrong_case="$(rl_run mac-exec-wrong-case "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7 --products mac)"
+    rmdir "$RL_TREE/Apps/macOS/Sources/CommandlineInstaller.swift"
+    { [[ $rl_exec_wrong_case == 0 ]] && rl_lacks mac-exec-wrong-case "$rl_exec_key"; } || rl_mac_broken="$rl_mac_broken mac-exec-wrong-case($rl_exec_wrong_case)"
     rl_mac_rehearsal="$(rl_run mac-rehearsal "${rl_rehearsal_env[@]}" -- --rehearsal M2 --build-number 7 --products mac)"
     rl_mac_rehearsal_bad="$(rl_run mac-rehearsal-bad "${rl_rehearsal_env[@]}" KNOT_RL_MAC_BREAK=tool-milestone -- --rehearsal M2 --build-number 7 --products mac)"
     rl_both_dry="$(rl_run both-dry -- M2 --commit "$rl_head" --build-number 7 --products both)"
