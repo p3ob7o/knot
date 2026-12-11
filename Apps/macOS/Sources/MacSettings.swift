@@ -24,19 +24,26 @@ struct MacSettings: View {
     /// in memory and never ask with the folder picker on their own.
     static func makeInstaller(for shell: Shell) -> CommandLineInstallModel {
         let tool = CommandLineTool(flavour: LiveConfiguration.currentFlavour())
+        let allowsLiveInstall = !shell.isTestLaunch && shell.composition.live != nil
         let saved: (any CommandLineBookmarkStore)? =
-            shell.isTestLaunch
-            ? nil
-            : shell.composition.live.flatMap {
+            allowsLiveInstall
+            ? shell.composition.live.flatMap {
                 DefaultsCommandLineBookmarkStore(suiteName: $0.configuration.settingsSuite)
             }
+            : nil
         return CommandLineInstallModel(
             tool: tool, toolPath: Bundle.main.url(forAuxiliaryExecutable: tool.file)?.path,
-            store: saved ?? MemoryCommandLineBookmarkStore(), promptsOnTurnOn: !shell.isTestLaunch)
+            store: saved ?? MemoryCommandLineBookmarkStore(), promptsOnTurnOn: allowsLiveInstall)
     }
 
     static func makeModel(for shell: Shell) -> SettingsViewModel {
         var environment = shell.environment
+        #if DEBUG
+            if shell.debugOpensCommandLineSettings {
+                environment.settings = PreviewCommandLineSettingsStore()
+                environment.gates = MilestoneGates(level: nil)
+            }
+        #endif
         if !shell.isTestLaunch {
             environment.settings = MacDeviceSettings(settings: environment.settings, gates: environment.gates)
         }
@@ -131,7 +138,12 @@ struct MacSettings: View {
         }
     }
 
-    private var commandLineAvailable: Bool { shell.environment.gates.isOpen(.commandLine) }
+    private var commandLineAvailable: Bool {
+        #if DEBUG
+            if shell.debugOpensCommandLineSettings { return true }
+        #endif
+        return shell.environment.gates.isOpen(.commandLine)
+    }
 
     private func isDestination(_ row: SettingsRow) -> Bool {
         row == .exportAll || row == .recentlyDeleted || row == .about
@@ -150,9 +162,13 @@ struct MacSettings: View {
         case .cleanup:
             Toggle(row.title, isOn: binding(model.settings.cleanupEnabled, model.setCleanupEnabled))
         case .englishVariant:
-            Picker(row.title, selection: binding(model.settings.englishVariant, model.setEnglishVariant)) {
-                ForEach(SettingsViewModel.englishVariants, id: \.self) { variant in
-                    Text(SettingsViewModel.label(of: variant)).tag(variant)
+            LabeledContent(row.title) {
+                EnglishVariantPopUp(
+                    label: row.title,
+                    variants: SettingsViewModel.englishVariants,
+                    selection: model.settings.englishVariant
+                ) { variant in
+                    Task { await model.setEnglishVariant(variant) }
                 }
             }
         case .sync:
@@ -206,10 +222,14 @@ struct MacSettings: View {
 
     /// Turning access on asks to install the command, unless this build's command already works.
     private func setCommandLineAccess(_ enabled: Bool) async {
-        let wasOn = model.settings.commandLineAccess
-        await model.setCommandLineAccess(enabled)
-        guard enabled, !wasOn, model.settings.commandLineAccess else { return }
-        installer.accessTurnedOn(pick: CommandLinePickerOptions.runPanel)
+        await installer.applyAccessChange(
+            enabled,
+            isEnabled: { model.settings.commandLineAccess },
+            save: { target in
+                await model.setCommandLineAccess(target)
+                return model.saveProblem == nil && model.settings.commandLineAccess == target
+            },
+            pick: CommandLinePickerOptions.runPanel)
     }
 }
 
@@ -404,6 +424,61 @@ private struct HotkeyEventReader: NSViewRepresentable {
                     return nil
                 }
             }
+        }
+    }
+}
+
+/// Native AppKit pop-up button for the English variant setting. Its `NSPopUpButtonCell` exposes
+/// both `AXShowMenu` and `AXPress` so macOS accessibility actions and audits succeed.
+private struct EnglishVariantPopUp: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
+    let label: String
+    let variants: [EnglishVariant]
+    let selection: EnglishVariant
+    let onSelect: (EnglishVariant) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(variants: variants, onSelect: onSelect) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.changed(_:))
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .vertical)
+        updateNSView(button, context: context)
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        let choices = variants.contains(selection) ? variants : variants + [selection]
+        let titles = choices.map { SettingsViewModel.label(of: $0) }
+        if button.itemTitles != titles {
+            button.removeAllItems()
+            button.addItems(withTitles: titles)
+        }
+        if let index = choices.firstIndex(of: selection), button.indexOfSelectedItem != index {
+            button.selectItem(at: index)
+        }
+        button.isEnabled = isEnabled
+        button.setAccessibilityLabel(label)
+        context.coordinator.variants = choices
+        context.coordinator.onSelect = onSelect
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var variants: [EnglishVariant]
+        var onSelect: (EnglishVariant) -> Void
+
+        init(variants: [EnglishVariant], onSelect: @escaping (EnglishVariant) -> Void) {
+            self.variants = variants
+            self.onSelect = onSelect
+        }
+
+        @objc func changed(_ sender: NSPopUpButton) {
+            let index = sender.indexOfSelectedItem
+            guard variants.indices.contains(index) else { return }
+            onSelect(variants[index])
         }
     }
 }

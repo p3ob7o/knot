@@ -36,9 +36,6 @@
                 {
                     previewAction = "Capture finished"
                 }
-            } else if scenario == "command-line-settings" {
-                await settingsModel.load()
-                await settingsModel.setCommandLineAccess(true)
             } else if scenario == "late-capture" {
                 let past = now.addingTimeInterval(-3600)
                 _ = try? await seedLine(
@@ -115,16 +112,25 @@
         }
     }
 
-    /// Opens the Settings scene at launch in the `command-line-settings` scenario, through the
-    /// scene's own action: no event is synthesized.
-    struct PreviewSettingsOpener: ViewModifier {
-        @Environment(\.openSettings) private var openSettings
-        let opens: Bool
+    /// In-memory settings store for the `command-line-settings` UI test preview scenario so the
+    /// Settings row loads with command-line access enabled without touching live defaults.
+    actor PreviewCommandLineSettingsStore: SettingsStore {
+        private var current: KnotCore.Settings
 
-        func body(content: Content) -> some View {
-            content.task {
-                if opens { openSettings() }
-            }
+        init() {
+            var initial = KnotCore.Settings()
+            initial.commandLineAccess = true
+            self.current = initial
+        }
+
+        func load() async throws(KnotError) -> KnotCore.Settings { current }
+
+        func save(_ settings: KnotCore.Settings) async throws(KnotError) {
+            current = settings
+        }
+
+        nonisolated func changes() -> AsyncStream<KnotCore.Settings> {
+            AsyncStream { $0.finish() }
         }
     }
 #endif

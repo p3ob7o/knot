@@ -45,6 +45,19 @@ struct CommandLineInstallerTests {
             CommandLineShim.parse("#!/bin/sh\n# Installed by Knot\nexec '/x/knot-dev' \"$@\"\necho extra\n") == nil)
         #expect(CommandLineShim.parse("#!/bin/sh\n# Installed by Knot\nexec /x/knot-dev \"$@\"\n") == nil)
         #expect(CommandLineShim.parse("#!/bin/sh\n# Installed by Knot\nexec '/x/knot-dev'\n") == nil)
+        // Noncanonical quoting (adjacent empty or split single quotes) is rejected.
+        #expect(
+            CommandLineShim.parse("#!/bin/sh\nexec ''/Applications/Knot.app/Contents/MacOS/knot-cli'' \"$@\"\n") == nil)
+        #expect(
+            CommandLineShim.parse(
+                "#!/bin/sh\nexec '/Applications/''Knot.app/Contents/MacOS/knot-cli' \"$@\"\n") == nil)
+    }
+
+    @Test
+    func roundTripsAToolPathContainingANewline() {
+        let path = "/Users/synthetic/Line\nBreak/Knot Dev.app/Contents/MacOS/knot-dev"
+        let text = CommandLineShim.text(toolPath: path)
+        #expect(CommandLineShim.parse(text) == .init(target: path, marked: true))
     }
 
     @Test
@@ -112,6 +125,108 @@ struct CommandLineInstallerTests {
         #expect(try scratch.text(command) == CommandLineShim.text(toolPath: Self.tool))
         #expect(scratch.mode(command) == 0o755)
         #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+    }
+
+    @Test
+    func modeRepairActsOnTheVerifiedDescriptorNotAReplacementSymlink() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let bin = try scratch.folder("bin")
+        let command = bin.appending(path: "knot-dev")
+        try scratch.write(CommandLineShim.text(toolPath: Self.tool), to: command, mode: 0o644)
+        let victim = try scratch.folder("elsewhere").appending(path: "victim")
+        try scratch.write("private", to: victim, mode: 0o600)
+
+        let result = CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: bin) {
+            try? FileManager.default.removeItem(at: command)
+            try? FileManager.default.createSymbolicLink(at: command, withDestinationURL: victim)
+        }
+        #expect(result == .failure(.occupied(.symbolicLink, path: command.path)))
+        #expect(scratch.mode(victim) == 0o600)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: command.path) == victim.path)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+    }
+
+    @Test
+    func staleReplacementRollsBackUntouchedWhenReplacedByAFileLinkOrDirectory() throws {
+        let stale = CommandLineShim.text(toolPath: "/Old/Knot Dev.app/Contents/MacOS/knot-dev")
+
+        // 1. Replaced by an unrelated file.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+
+            let result = CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: bin) {
+                try? FileManager.default.removeItem(at: command)
+                try? scratch.write("#!/bin/sh\necho keep me\n", to: command, mode: 0o640)
+            }
+            #expect(result == .failure(.occupied(.file, path: command.path)))
+            #expect(try scratch.text(command) == "#!/bin/sh\necho keep me\n")
+            #expect(scratch.mode(command) == 0o640)
+            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+        }
+
+        // 2. Replaced by a symbolic link.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+            let target = try scratch.folder("elsewhere").appending(path: "other")
+            try scratch.write("other", to: target, mode: 0o600)
+
+            let result = CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: bin) {
+                try? FileManager.default.removeItem(at: command)
+                try? FileManager.default.createSymbolicLink(at: command, withDestinationURL: target)
+            }
+            #expect(result == .failure(.occupied(.symbolicLink, path: command.path)))
+            #expect(try FileManager.default.destinationOfSymbolicLink(atPath: command.path) == target.path)
+            #expect(try scratch.text(target) == "other")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+        }
+
+        // 3. Replaced by a non-empty directory.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+
+            let result = CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: bin) {
+                try? FileManager.default.removeItem(at: command)
+                if let dir = try? scratch.folder("bin/knot-dev") {
+                    try? scratch.write("kept", to: dir.appending(path: "inside"), mode: 0o644)
+                }
+            }
+            #expect(result == .failure(.occupied(.directory, path: command.path)))
+            #expect(try scratch.text(command.appending(path: "inside")) == "kept")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+        }
+
+        // 4. Overwritten in place on the same inode with unrelated content.
+        do {
+            let scratch = try Scratch()
+            defer { scratch.remove() }
+            let bin = try scratch.folder("bin")
+            let command = bin.appending(path: "knot-dev")
+            try scratch.write(stale, to: command, mode: 0o755)
+
+            let result = CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: bin) {
+                if let handle = try? FileHandle(forWritingTo: command) {
+                    try? handle.truncate(atOffset: 0)
+                    try? handle.write(contentsOf: Data("#!/bin/sh\necho overwritten in place\n".utf8))
+                    try? handle.close()
+                }
+            }
+            #expect(result == .failure(.occupied(.file, path: command.path)))
+            #expect(try scratch.text(command) == "#!/bin/sh\necho overwritten in place\n")
+            #expect(try FileManager.default.contentsOfDirectory(atPath: bin.path) == ["knot-dev"])
+        }
     }
 
     @Test(arguments: [
@@ -270,7 +385,7 @@ struct CommandLineInstallerTests {
         let bin = try scratch.folder("bin")
         let store = MemoryCommandLineBookmarkStore()
         let model = Self.model(store: store, searchPath: [bin.path])
-        model.choose { _ in bin }
+        model.choose { _ in CommandLinePickedFolder(url: bin) }
         #expect(store.bookmark == PathFolderAccess.data(bin))
         #expect(model.status == .installed(path: bin.appending(path: "knot-dev").path, note: nil))
         #expect(model.problem == nil)
@@ -284,7 +399,7 @@ struct CommandLineInstallerTests {
         let store = MemoryCommandLineBookmarkStore()
         let access = PathFolderAccess()
         let model = Self.model(store: store, access: access, searchPath: [folderA.path])
-        model.choose { _ in folderA }
+        model.choose { _ in CommandLinePickedFolder(url: folderA) }
         let installedA = CommandLineInstallModel.Status.installed(
             path: folderA.appending(path: "knot-dev").path, note: nil)
         #expect(model.status == installedA)
@@ -296,14 +411,14 @@ struct CommandLineInstallerTests {
             offered = options
             return nil
         }
-        #expect(offered?.directoryURL.path == folderA.path)
+        #expect(offered?.directoryURL?.path == folderA.path)
         #expect(store.bookmark == bookmarkA)
         #expect(model.status == installedA)
         #expect(model.problem == nil)
 
         // Unwritable: A stays, B's reason shows.
         let locked = try scratch.folder("B-locked", mode: 0o555)
-        model.choose { _ in locked }
+        model.choose { _ in CommandLinePickedFolder(url: locked) }
         #expect(store.bookmark == bookmarkA)
         #expect(model.status == installedA)
         #expect(model.problem == "Knot can’t write to \(locked.path). Choose a folder you can write to.")
@@ -312,7 +427,7 @@ struct CommandLineInstallerTests {
         let folderB = try scratch.folder("B")
         let unrelated = folderB.appending(path: "knot-dev")
         try scratch.write("#!/bin/sh\necho mine\n", to: unrelated, mode: 0o755)
-        model.choose { _ in folderB }
+        model.choose { _ in CommandLinePickedFolder(url: folderB) }
         #expect(store.bookmark == bookmarkA)
         #expect(model.status == installedA)
         #expect(try scratch.text(unrelated) == "#!/bin/sh\necho mine\n")
@@ -321,18 +436,69 @@ struct CommandLineInstallerTests {
         // B's shim written but its folder's access not kept: A stays.
         let folderC = try scratch.folder("C")
         access.refusesBookmarks = true
-        model.choose { _ in folderC }
+        model.choose { _ in CommandLinePickedFolder(url: folderC) }
         #expect(store.bookmark == bookmarkA)
         #expect(model.status == installedA)
         #expect(model.problem != nil)
+        access.refusesBookmarks = false
+
+        // B's bookmark created but fails to resolve: A stays.
+        let folderC2 = try scratch.folder("C2")
+        access.refusedResolvePaths.insert(folderC2.path)
+        #expect(!model.install(into: folderC2))
+        #expect(store.bookmark == bookmarkA)
+        #expect(model.status == installedA)
+        #expect(model.problem != nil)
+        access.refusedResolvePaths.removeAll()
+
+        // B's bookmark resolves but refuses security scope activation: A stays.
+        let folderC3 = try scratch.folder("C3")
+        access.refusedStartPaths.insert(folderC3.path)
+        model.choose { _ in CommandLinePickedFolder(url: folderC3) }
+        #expect(store.bookmark == bookmarkA)
+        #expect(model.status == installedA)
+        #expect(model.problem != nil)
+        access.refusedStartPaths.removeAll()
 
         // A folder change that succeeds moves the bookmark.
-        access.refusesBookmarks = false
         let folderD = try scratch.folder("D")
-        model.choose { _ in folderD }
+        model.choose { _ in CommandLinePickedFolder(url: folderD) }
         #expect(store.bookmark == PathFolderAccess.data(folderD))
         #expect(model.status == .installed(path: folderD.appending(path: "knot-dev").path, note: .offPath))
         #expect(model.problem == nil)
+    }
+
+    @Test
+    func pickerIncomingGrantIsReleasedBeforeVerificationAndOnFailure() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let bin = try scratch.folder("bin")
+        let locked = try scratch.folder("locked", mode: 0o555)
+        let access = PathFolderAccess()
+        var released = 0
+        var releasedBeforeResolve: Bool?
+        access.onResolve = { _ in
+            if releasedBeforeResolve == nil { releasedBeforeResolve = (released == 1) }
+        }
+        let model = Self.model(access: access, searchPath: [bin.path])
+
+        model.choose { _ in
+            CommandLinePickedFolder(url: bin) { released += 1 }
+        }
+        #expect(released == 1)
+        #expect(releasedBeforeResolve == true)
+        #expect(access.startedCount == access.stoppedCount)
+        #expect(access.activeScopes == 0)
+
+        var failedReleased = 0
+        let startsBeforeFailure = access.startedCount
+        model.choose { _ in
+            CommandLinePickedFolder(url: locked) { failedReleased += 1 }
+        }
+        #expect(failedReleased == 1)
+        // Refresh still inspects the earlier saved bookmark, and every start is balanced.
+        #expect(access.startedCount == access.stoppedCount)
+        #expect(access.startedCount == startsBeforeFailure + 1)
     }
 
     @Test
@@ -341,7 +507,7 @@ struct CommandLineInstallerTests {
         defer { scratch.remove() }
         let locked = try scratch.folder("locked", mode: 0o555)
         let model = Self.model()
-        model.choose { _ in locked }
+        model.choose { _ in CommandLinePickedFolder(url: locked) }
         #expect(model.status == .notInstalled)
         #expect(model.statusText == "The knot-dev command isn’t installed.")
         #expect(model.problem != nil)
@@ -359,7 +525,7 @@ struct CommandLineInstallerTests {
         let model = Self.model(searchPath: [bin.path])
         model.accessTurnedOn { _ in
             asked += 1
-            return bin
+            return CommandLinePickedFolder(url: bin)
         }
         #expect(asked == 1)
         #expect(model.isInstalled)
@@ -372,9 +538,141 @@ struct CommandLineInstallerTests {
         let quiet = Self.model(prompts: false)
         quiet.accessTurnedOn { _ in
             asked += 1
-            return bin
+            return CommandLinePickedFolder(url: bin)
         }
         #expect(asked == 1)
+    }
+
+    @Test
+    func reentrantChooseCallIsIgnoredWhilePickerIsOpen() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let bin = try scratch.folder("bin")
+        let model = Self.model(searchPath: [bin.path])
+        var outerCalls = 0
+        var innerCalls = 0
+        model.choose { _ in
+            outerCalls += 1
+            model.choose { _ in
+                innerCalls += 1
+                return CommandLinePickedFolder(url: bin)
+            }
+            return CommandLinePickedFolder(url: bin)
+        }
+        #expect(outerCalls == 1)
+        #expect(innerCalls == 0)
+        #expect(model.isInstalled)
+    }
+
+    @Test
+    func overlappingAccessChangesPromptAtMostOnceAndRespectFailedOrReversedSaves() async throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let bin = try scratch.folder("bin")
+
+        // 1. Overlapping enable calls while first save is suspended prompt at most once.
+        do {
+            let model = Self.model(searchPath: [bin.path])
+            var enabled = false
+            var saves = 0
+            var prompts = 0
+            var resumeSave: CheckedContinuation<Void, Never>?
+            let first = Task {
+                await model.applyAccessChange(
+                    true,
+                    isEnabled: { enabled },
+                    save: { target in
+                        saves += 1
+                        await withCheckedContinuation { resumeSave = $0 }
+                        enabled = target
+                        return true
+                    },
+                    pick: { _ in
+                        prompts += 1
+                        return CommandLinePickedFolder(url: bin)
+                    })
+            }
+            while resumeSave == nil { await Task.yield() }
+            let second = Task {
+                await model.applyAccessChange(
+                    true,
+                    isEnabled: { enabled },
+                    save: { target in
+                        saves += 1
+                        enabled = target
+                        return true
+                    },
+                    pick: { _ in
+                        prompts += 1
+                        return CommandLinePickedFolder(url: bin)
+                    })
+            }
+            await second.value
+            resumeSave?.resume()
+            await first.value
+            #expect(saves == 1)
+            #expect(prompts == 1)
+            #expect(enabled)
+        }
+
+        // 2. A failed save never prompts.
+        do {
+            let model = Self.model(searchPath: [bin.path])
+            var prompts = 0
+            await model.applyAccessChange(
+                true,
+                isEnabled: { false },
+                save: { _ in false },
+                pick: { _ in
+                    prompts += 1
+                    return CommandLinePickedFolder(url: bin)
+                })
+            #expect(prompts == 0)
+        }
+
+        // 3. Turning off while enable is saving skips the prompt and applies off.
+        do {
+            let model = Self.model(searchPath: [bin.path])
+            var enabled = false
+            var savedTargets: [Bool] = []
+            var prompts = 0
+            var resumeSave: CheckedContinuation<Void, Never>?
+            let first = Task {
+                await model.applyAccessChange(
+                    true,
+                    isEnabled: { enabled },
+                    save: { target in
+                        savedTargets.append(target)
+                        if target {
+                            await withCheckedContinuation { resumeSave = $0 }
+                        }
+                        enabled = target
+                        return true
+                    },
+                    pick: { _ in
+                        prompts += 1
+                        return CommandLinePickedFolder(url: bin)
+                    })
+            }
+            while resumeSave == nil { await Task.yield() }
+            await model.applyAccessChange(
+                false,
+                isEnabled: { enabled },
+                save: { target in
+                    savedTargets.append(target)
+                    enabled = target
+                    return true
+                },
+                pick: { _ in
+                    prompts += 1
+                    return nil
+                })
+            resumeSave?.resume()
+            await first.value
+            #expect(savedTargets == [true, false])
+            #expect(prompts == 0)
+            #expect(!enabled)
+        }
     }
 
     @Test
@@ -415,24 +713,44 @@ struct CommandLineInstallerTests {
     func suggestsHomebrewThenUsrLocalThenTheRealHomesLocalBin() {
         let home = "/Users/synthetic"
         #expect(
-            CommandLineSuggestedFolder.suggested(home: home, isOwnedFolder: { _ in true }, isFolder: { _ in true }).path
-                == "/opt/homebrew/bin")
+            CommandLineSuggestedFolder.suggested(home: home, isOwnedFolder: { _ in true }, isFolder: { _ in true })?
+                .path == "/opt/homebrew/bin")
         #expect(
             CommandLineSuggestedFolder.suggested(
                 home: home, isOwnedFolder: { $0 == "/usr/local/bin" }, isFolder: { _ in true }
-            ).path == "/usr/local/bin")
+            )?.path == "/usr/local/bin")
         #expect(
             CommandLineSuggestedFolder.suggested(
                 home: home, isOwnedFolder: { _ in false }, isFolder: { $0 == "/Users/synthetic/.local/bin" }
-            ).path == "/Users/synthetic/.local/bin")
+            )?.path == "/Users/synthetic/.local/bin")
         #expect(
-            CommandLineSuggestedFolder.suggested(home: home, isOwnedFolder: { _ in false }, isFolder: { _ in false })
+            CommandLineSuggestedFolder.suggested(home: home, isOwnedFolder: { _ in false }, isFolder: { _ in false })?
                 .path == "/Users/synthetic")
+        #expect(
+            CommandLineSuggestedFolder.suggested(home: nil, isOwnedFolder: { _ in false }, isFolder: { _ in true })
+                == nil)
     }
 
     @Test
-    func theRealHomeIsNotTheSandboxContainer() {
-        #expect(!CommandLineSuggestedFolder.realHome().contains("/Library/Containers/"))
+    func theRealHomeIsNotTheSandboxContainer() throws {
+        let home = try #require(CommandLineSuggestedFolder.realHome())
+        #expect(!home.contains("/Library/Containers/"))
+    }
+
+    @Test
+    func isOwnedFolderAcceptsRealOwnedDirectoryAndRejectsLinksAndSystemFolders() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let owned = try scratch.folder("owned")
+        let link = scratch.root.appending(path: "owned-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: owned)
+        let file = scratch.root.appending(path: "plain-file")
+        try scratch.write("x", to: file, mode: 0o644)
+
+        #expect(CommandLineSuggestedFolder.isOwnedFolder(owned.path))
+        #expect(!CommandLineSuggestedFolder.isOwnedFolder(link.path))
+        #expect(!CommandLineSuggestedFolder.isOwnedFolder(file.path))
+        #expect(!CommandLineSuggestedFolder.isOwnedFolder("/usr/bin"))
     }
 
     // MARK: The ordered search path
@@ -446,19 +764,61 @@ struct CommandLineInstallerTests {
     @Test
     func buildsTheSearchPathFromEtcPathsThenPathsDThenPATH() {
         let found = CommandLineSearchPath.ordered(
-            etcPaths: "/usr/local/bin\n/usr/bin\n\n /bin \n",
+            etcPaths: "/usr/local/bin\n/usr/bin\n\n /bin \n# kept\n",
             pathsD: [
                 ("10-knot", "/ten\n"), ("2-other", "/two\n"), ("!other", "/bang\n"), ("02-z", "/zz\n"),
                 ("2-a", "/aa\n/usr/bin\n"),
             ],
             processPATH: "/usr/bin:/opt/extra::/ten")
-        #expect(found == ["/usr/local/bin", "/usr/bin", "/bin", "/bang", "/aa", "/two", "/zz", "/ten", "/opt/extra"])
+        #expect(
+            found
+                == [
+                    "/usr/local/bin", "/usr/bin", " /bin ", "# kept", "/bang", "/aa", "/two", "/zz", "/ten",
+                    "/opt/extra",
+                ])
     }
 
     @Test
-    func homebrewIsSuggestedYetOffPathWhenTheSearchPathLacksIt() {
-        let suggested = CommandLineSuggestedFolder.suggested(
-            home: "/Users/synthetic", isOwnedFolder: { $0 == "/opt/homebrew/bin" }, isFolder: { _ in true })
+    func liveSearchPathIgnoresSymlinksAndDirectoriesInPathsD() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let etcPaths = scratch.root.appending(path: "paths")
+        try scratch.write("/usr/bin\n", to: etcPaths, mode: 0o644)
+        let pathsD = try scratch.folder("paths.d")
+        try scratch.write("/from-regular\n", to: pathsD.appending(path: "10-regular"), mode: 0o644)
+        let external = scratch.root.appending(path: "external-entry")
+        try scratch.write("/from-symlink\n", to: external, mode: 0o644)
+        try FileManager.default.createSymbolicLink(
+            at: pathsD.appending(path: "05-symlink"), withDestinationURL: external)
+        _ = try scratch.folder("paths.d/01-dir")
+
+        let found = CommandLineSearchPath.live(
+            etcPathsPath: etcPaths.path, pathsDDirectory: pathsD.path, processPATH: "/from-env")
+        #expect(found == ["/usr/bin", "/from-regular", "/from-env"])
+    }
+
+    @Test
+    func directorySymlinkOnPathMatchesTheRealInstallFolder() throws {
+        let scratch = try Scratch()
+        defer { scratch.remove() }
+        let realBin = try scratch.folder("real-bin")
+        let aliasBin = scratch.root.appending(path: "alias-bin")
+        try FileManager.default.createSymbolicLink(at: aliasBin, withDestinationURL: realBin)
+        _ = try CommandLineInstaller.install(command: "knot-dev", toolPath: Self.tool, in: realBin).get()
+
+        #expect(
+            CommandLineSearchPath.classify(
+                folder: realBin, command: "knot-dev", searchPath: [aliasBin.path]) == nil)
+        #expect(
+            CommandLineSearchPath.classify(
+                folder: realBin, command: "knot-dev", searchPath: [aliasBin.path, realBin.path]) == nil)
+    }
+
+    @Test
+    func homebrewIsSuggestedYetOffPathWhenTheSearchPathLacksIt() throws {
+        let suggested = try #require(
+            CommandLineSuggestedFolder.suggested(
+                home: "/Users/synthetic", isOwnedFolder: { $0 == "/opt/homebrew/bin" }, isFolder: { _ in true }))
         #expect(suggested.path == "/opt/homebrew/bin")
         let searchPath = CommandLineSearchPath.ordered(
             etcPaths: "/usr/local/bin\n/usr/bin\n/bin\n/usr/sbin\n/sbin\n", pathsD: [],
@@ -482,7 +842,7 @@ struct CommandLineInstallerTests {
 
         let model = Self.model(
             store: MemoryCommandLineBookmarkStore(), searchPath: [earlier.path, chosen.path + "/"])
-        model.choose { _ in chosen }
+        model.choose { _ in CommandLinePickedFolder(url: chosen) }
         #expect(
             model.status == .installed(path: chosen.appending(path: "knot-dev").path, note: .shadowed(by: shadow.path)))
         #expect(model.noteText?.contains(shadow.path) == true)
@@ -559,8 +919,14 @@ struct CommandLineInstallerTests {
 @MainActor
 final class PathFolderAccess: CommandLineFolderAccess {
     var refusesBookmarks = false
+    var refusedResolvePaths: Set<String> = []
+    var refusedStartPaths: Set<String> = []
     var staleOnce = false
+    var onResolve: (@MainActor (URL) -> Void)?
     private(set) var made: [String] = []
+    private(set) var startedCount = 0
+    private(set) var stoppedCount = 0
+    private(set) var activeScopes = 0
 
     static func data(_ folder: URL) -> Data { Data("path:\(folder.path)|".utf8) }
 
@@ -576,13 +942,25 @@ final class PathFolderAccess: CommandLineFolderAccess {
         }
         text.removeFirst("path:".count)
         if text.hasSuffix("|") { text.removeLast() }
+        let folder = URL(fileURLWithPath: text, isDirectory: true)
+        onResolve?(folder)
+        if refusedResolvePaths.contains(text) { throw CocoaError(.fileReadCorruptFile) }
         let stale = staleOnce
         staleOnce = false
-        return (URL(fileURLWithPath: text, isDirectory: true), stale)
+        return (folder, stale)
     }
 
-    func startAccessing(_ folder: URL) -> Bool { true }
-    func stopAccessing(_ folder: URL) {}
+    func startAccessing(_ folder: URL) -> Bool {
+        if refusedStartPaths.contains(folder.path) { return false }
+        startedCount += 1
+        activeScopes += 1
+        return true
+    }
+
+    func stopAccessing(_ folder: URL) {
+        stoppedCount += 1
+        activeScopes -= 1
+    }
 }
 
 /// A temporary folder of one test, with a space and a quote in its path.

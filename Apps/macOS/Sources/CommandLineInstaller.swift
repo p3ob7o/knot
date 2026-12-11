@@ -57,15 +57,16 @@ enum CommandLineShim {
     }
 
     /// The shim `text` is, or nil when it is not one Knot wrote: the marked form, or the legacy
-    /// two-line form whose tool is Knot's, each with nothing else in it.
+    /// two-line form whose tool is Knot's, each with canonical single-quoting and nothing else.
     static func parse(_ text: String) -> Parsed? {
         var body = Substring(text)
         if body.hasSuffix("\n") { body = body.dropLast() }
-        let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
-        if lines.count == 3, lines[0] == interpreter, lines[1] == marker, let target = execTarget(lines[2]) {
+        let markedPrefix = "\(interpreter)\n\(marker)\n"
+        if body.hasPrefix(markedPrefix), let target = execTarget(body.dropFirst(markedPrefix.count)) {
             return Parsed(target: target, marked: true)
         }
-        if lines.count == 2, lines[0] == interpreter, let target = execTarget(lines[1]),
+        let legacyPrefix = "\(interpreter)\n"
+        if body.hasPrefix(legacyPrefix), let target = execTarget(body.dropFirst(legacyPrefix.count)),
             legacyTools.contains(where: { target.hasSuffix($0) })
         {
             return Parsed(target: target, marked: false)
@@ -73,14 +74,16 @@ enum CommandLineShim {
         return nil
     }
 
-    /// The path of `exec '<path>' "$@"`, the word unquoted, or nil for any other line.
+    /// The path of `exec '<path>' "$@"`, the word unquoted canonically, or nil for any other text.
     static func execTarget(_ line: Substring) -> String? {
         let prefix = "exec "
         let suffix = " \"$@\""
         guard line.hasPrefix(prefix), line.hasSuffix(suffix), line.count > prefix.count + suffix.count else {
             return nil
         }
-        return unquoted(line.dropFirst(prefix.count).dropLast(suffix.count))
+        let word = line.dropFirst(prefix.count).dropLast(suffix.count)
+        guard let target = unquoted(word), quoted(target) == String(word) else { return nil }
+        return target
     }
 
     /// A word made only of `'…'` runs and `"'"` runs, as `quoted` writes, unquoted.
@@ -122,27 +125,57 @@ enum CommandLineEntry: Equatable {
     case unreadable(Int32)
 
     static func inspect(_ url: URL) -> CommandLineEntry {
+        inspectDescriptor(url) { _, _, parsed, executable in
+            .shim(parsed, executable: executable)
+        }
+    }
+
+    fileprivate static func occupant(for mode: mode_t) -> Occupant {
+        switch mode & S_IFMT {
+        case S_IFLNK: .symbolicLink
+        case S_IFDIR: .directory
+        case S_IFREG: .file
+        default: .other
+        }
+    }
+
+    /// Inspects `url` without following a symbolic link. When the file is a recognised Knot shim,
+    /// invokes `onShim` while the verified regular-file descriptor is still open so repairs can
+    /// act on the descriptor rather than reopening a pathname.
+    fileprivate static func inspectDescriptor<R>(
+        _ url: URL,
+        onShim: (Int32, Darwin.stat, CommandLineShim.Parsed, Bool) -> R,
+        onOther: (CommandLineEntry) -> R
+    ) -> R {
         let path = url.path
         var info = Darwin.stat()
         guard lstat(path, &info) == 0 else {
             let code = errno
-            return code == ENOENT ? .absent : .unreadable(code)
+            return onOther(code == ENOENT ? .absent : .unreadable(code))
         }
         switch info.st_mode & S_IFMT {
-        case S_IFLNK: return .unrelated(.symbolicLink)
-        case S_IFDIR: return .unrelated(.directory)
+        case S_IFLNK: return onOther(.unrelated(.symbolicLink))
+        case S_IFDIR: return onOther(.unrelated(.directory))
         case S_IFREG: break
-        default: return .unrelated(.other)
+        default: return onOther(.unrelated(.other))
         }
-        guard info.st_size <= CommandLineShim.largestShim else { return .unrelated(.file) }
+        guard info.st_size <= CommandLineShim.largestShim else { return onOther(.unrelated(.file)) }
         // O_NOFOLLOW: a link put in the file's place since the lstat is refused, never read.
         let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        guard descriptor >= 0 else { return .unreadable(errno) }
+        guard descriptor >= 0 else {
+            let code = errno
+            if code == ENOENT { return onOther(.absent) }
+            if code == ELOOP { return onOther(.unrelated(.symbolicLink)) }
+            return onOther(.unreadable(code))
+        }
         defer { close(descriptor) }
         var opened = Darwin.stat()
-        guard fstat(descriptor, &opened) == 0 else { return .unreadable(errno) }
-        guard opened.st_mode & S_IFMT == S_IFREG, opened.st_size <= CommandLineShim.largestShim else {
-            return .unrelated(.file)
+        guard fstat(descriptor, &opened) == 0 else { return onOther(.unreadable(errno)) }
+        guard opened.st_mode & S_IFMT == S_IFREG else {
+            return onOther(.unrelated(occupant(for: opened.st_mode)))
+        }
+        guard opened.st_size <= CommandLineShim.largestShim else {
+            return onOther(.unrelated(.file))
         }
         var bytes = [UInt8](repeating: 0, count: CommandLineShim.largestShim + 1)
         var count = 0
@@ -152,15 +185,30 @@ enum CommandLineEntry: Equatable {
             }
             if read < 0 {
                 if errno == EINTR { continue }
-                return .unreadable(errno)
+                return onOther(.unreadable(errno))
             }
             if read == 0 { break }
             count += read
         }
         guard count <= CommandLineShim.largestShim, let text = String(bytes: bytes[..<count], encoding: .utf8),
             let parsed = CommandLineShim.parse(text)
-        else { return .unrelated(.file) }
-        return .shim(parsed, executable: access(path, X_OK) == 0)
+        else { return onOther(.unrelated(.file)) }
+        let executable: Bool
+        if opened.st_uid == geteuid() {
+            executable = (opened.st_mode & S_IXUSR) != 0
+        } else {
+            var current = Darwin.stat()
+            executable =
+                lstat(path, &current) == 0 && current.st_dev == opened.st_dev && current.st_ino == opened.st_ino
+                && access(path, X_OK) == 0
+        }
+        return onShim(descriptor, opened, parsed, executable)
+    }
+
+    private static func inspectDescriptor(
+        _ url: URL, onShim: (Int32, Darwin.stat, CommandLineShim.Parsed, Bool) -> CommandLineEntry
+    ) -> CommandLineEntry {
+        inspectDescriptor(url, onShim: onShim, onOther: { $0 })
     }
 }
 
@@ -202,43 +250,83 @@ enum CommandLineInstallProblem: Error, Equatable {
 
 /// Writes the shim into a folder, after reading what is there without following a link.
 enum CommandLineInstaller {
+    private struct FileIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    private enum InspectionPlan {
+        case installFresh
+        case keepCurrent(Result<URL, CommandLineInstallProblem>)
+        case replaceVerified(FileIdentity)
+        case fail(CommandLineInstallProblem)
+    }
+
     /// Installs `command` in `folder` to run `toolPath`, and returns the command's path.
     ///
-    /// Nothing there: the shim is written beside it and moved into place, refusing anything that
-    /// appeared meanwhile. A Knot shim, marked or legacy, whatever it runs: it is replaced
-    /// atomically by the current marked shim, mode 0755. Anything else: nothing is written.
-    static func install(command: String, toolPath: String, in folder: URL) -> Result<URL, CommandLineInstallProblem> {
+    /// Nothing there: the shim is written beside it and moved into place with `RENAME_EXCL`,
+    /// refusing anything that appeared meanwhile. Current marked shim: repaired through the
+    /// verified open descriptor with `fchmod`. Stale or legacy Knot shim: swapped atomically with
+    /// `RENAME_SWAP`, verifying the swapped-out inode matches the inspected shim and rolling back
+    /// untouched if the destination changed meanwhile. Anything else: nothing is written.
+    static func install(
+        command: String, toolPath: String, in folder: URL, beforeReplace: () -> Void = {}
+    ) -> Result<URL, CommandLineInstallProblem> {
         let destination = folder.appending(path: command, directoryHint: .notDirectory)
         let shim = CommandLineShim.text(toolPath: toolPath)
-        switch CommandLineEntry.inspect(destination) {
-        case .absent:
-            return write(shim, to: destination, in: folder, replacing: false)
-        case .shim(let parsed, let executable):
-            if parsed.marked, parsed.target == toolPath {
-                // Already the current shim: keep it, and make sure it runs.
-                if !executable || !hasShimMode(destination) {
-                    guard chmod(destination.path, 0o755) == 0 else {
-                        return .failure(.unwritable(folder: folder.path, code: errno))
+        let plan: InspectionPlan = CommandLineEntry.inspectDescriptor(
+            destination,
+            onShim: { descriptor, opened, parsed, executable in
+                if parsed.marked, parsed.target == toolPath {
+                    // Already the current shim: repair mode on the verified open descriptor only.
+                    beforeReplace()
+                    if !executable || (opened.st_mode & 0o7777) != 0o755 {
+                        guard fchmod(descriptor, 0o755) == 0 else {
+                            return .keepCurrent(.failure(.unwritable(folder: folder.path, code: errno)))
+                        }
                     }
+                    var current = Darwin.stat()
+                    if lstat(destination.path, &current) == 0 {
+                        if current.st_dev == opened.st_dev, current.st_ino == opened.st_ino {
+                            return .keepCurrent(.success(destination))
+                        }
+                        return .fail(.occupied(CommandLineEntry.occupant(for: current.st_mode), path: destination.path))
+                    }
+                    let code = errno
+                    return code == ENOENT
+                        ? .installFresh
+                        : .fail(.unwritable(folder: folder.path, code: code))
                 }
-                return .success(destination)
-            }
-            return write(shim, to: destination, in: folder, replacing: true)
-        case .unrelated(let occupant):
-            return .failure(.occupied(occupant, path: destination.path))
-        case .unreadable(let code):
-            return .failure(
-                code == ENOTDIR ? .missingFolder(folder.path) : .unwritable(folder: folder.path, code: code))
+                return .replaceVerified(FileIdentity(device: opened.st_dev, inode: opened.st_ino))
+            },
+            onOther: { entry in
+                switch entry {
+                case .absent:
+                    return .installFresh
+                case .unrelated(let occupant):
+                    return .fail(.occupied(occupant, path: destination.path))
+                case .unreadable(let code):
+                    return .fail(
+                        code == ENOTDIR ? .missingFolder(folder.path) : .unwritable(folder: folder.path, code: code))
+                case .shim:
+                    return .fail(.unwritable(folder: folder.path, code: EIO))
+                }
+            })
+        switch plan {
+        case .installFresh:
+            return write(shim, to: destination, in: folder, replacing: nil, beforeReplace: beforeReplace)
+        case .keepCurrent(let result):
+            return result
+        case .replaceVerified(let identity):
+            return write(shim, to: destination, in: folder, replacing: identity, beforeReplace: beforeReplace)
+        case .fail(let problem):
+            return .failure(problem)
         }
     }
 
-    private static func hasShimMode(_ url: URL) -> Bool {
-        var info = Darwin.stat()
-        return lstat(url.path, &info) == 0 && info.st_mode & 0o7777 == 0o755
-    }
-
     private static func write(
-        _ text: String, to destination: URL, in folder: URL, replacing: Bool
+        _ text: String, to destination: URL, in folder: URL, replacing expected: FileIdentity?,
+        beforeReplace: () -> Void
     ) -> Result<URL, CommandLineInstallProblem> {
         var isFolder: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isFolder), isFolder.boolValue else {
@@ -264,23 +352,71 @@ enum CommandLineInstaller {
         if failure == nil, fchmod(descriptor, 0o755) != 0 { failure = errno }
         if failure == nil, fsync(descriptor) != 0 { failure = errno }
         if close(descriptor) != 0, failure == nil { failure = errno }
-        if failure == nil {
-            // A fresh install never replaces: an entry that appeared since the check stays.
-            let moved =
-                replacing
-                ? rename(temporary.path, destination.path)
-                : renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL))
-            if moved == 0 { return .success(destination) }
-            failure = errno
+        if let failure {
+            unlink(temporary.path)
+            return .failure(.unwritable(folder: folder.path, code: failure))
         }
+
+        beforeReplace()
+
+        if let expected {
+            if renamex_np(temporary.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
+                var swapped = Darwin.stat()
+                let sameIdentity =
+                    lstat(temporary.path, &swapped) == 0 && (swapped.st_mode & S_IFMT) == S_IFREG
+                    && swapped.st_dev == expected.device && swapped.st_ino == expected.inode
+                let stillShim: Bool
+                if sameIdentity, case .shim = CommandLineEntry.inspect(temporary) {
+                    stillShim = true
+                } else {
+                    stillShim = false
+                }
+                if stillShim {
+                    unlink(temporary.path)
+                    return .success(destination)
+                }
+                // Destination changed after inspection: atomically restore what was swapped out.
+                let occupant = CommandLineEntry.occupant(for: swapped.st_mode)
+                if renamex_np(temporary.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
+                    unlink(temporary.path)
+                } else if errno == ENOENT {
+                    _ = renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL))
+                }
+                return .failure(.occupied(occupant, path: destination.path))
+            }
+            let swapError = errno
+            if swapError == ENOENT {
+                if renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
+                    return .success(destination)
+                }
+                let exclError = errno
+                unlink(temporary.path)
+                return mapMoveFailure(exclError, destination: destination, folder: folder)
+            }
+            // Fail closed when destination identity cannot be guaranteed (e.g. ENOTSUP).
+            unlink(temporary.path)
+            return .failure(.unwritable(folder: folder.path, code: swapError))
+        }
+
+        // A fresh install never replaces: an entry that appeared since the check stays.
+        if renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
+            return .success(destination)
+        }
+        let exclError = errno
         unlink(temporary.path)
-        if failure == EEXIST {
+        return mapMoveFailure(exclError, destination: destination, folder: folder)
+    }
+
+    private static func mapMoveFailure(
+        _ code: Int32, destination: URL, folder: URL
+    ) -> Result<URL, CommandLineInstallProblem> {
+        if code == EEXIST {
             let occupant: CommandLineEntry.Occupant =
                 if case .unrelated(let found) = CommandLineEntry.inspect(destination) { found } else { .file }
             return .failure(.occupied(occupant, path: destination.path))
         }
-        if failure == EISDIR { return .failure(.occupied(.directory, path: destination.path)) }
-        return .failure(.unwritable(folder: folder.path, code: failure ?? EIO))
+        if code == EISDIR { return .failure(.occupied(.directory, path: destination.path)) }
+        return .failure(.unwritable(folder: folder.path, code: code))
     }
 }
 
@@ -327,40 +463,50 @@ enum CommandLineSearchPath {
         }
     }
 
-    /// The search path from `/etc/paths`, then each file of `/etc/paths.d` in path_helper's
-    /// order, then the process's PATH: non-empty trimmed entries, each once, in that order.
+    /// The search path from `/etc/paths`, then each regular file of `/etc/paths.d` in
+    /// `path_helper`'s order, then the process's PATH: non-empty lines preserved verbatim
+    /// (matching `/usr/libexec/path_helper`), each once, in that order.
     static func ordered(etcPaths: String?, pathsD: [(name: String, contents: String)], processPATH: String?) -> [String]
     {
         var found: [String] = []
         var seen: Set<String> = []
         func add(_ entry: Substring) {
-            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
-            found.append(trimmed)
+            let value = String(entry)
+            guard !value.isEmpty, seen.insert(value).inserted else { return }
+            found.append(value)
         }
-        etcPaths?.split(whereSeparator: \.isNewline).forEach(add)
+        func addLines(_ contents: String) {
+            contents.split(separator: "\n", omittingEmptySubsequences: false).forEach(add)
+        }
+        if let etcPaths { addLines(etcPaths) }
         for file in pathsD.sorted(by: { pathHelperOrder($0.name, $1.name) }) {
-            file.contents.split(whereSeparator: \.isNewline).forEach(add)
+            addLines(file.contents)
         }
-        processPATH?.split(separator: ":").forEach(add)
+        processPATH?.split(separator: ":", omittingEmptySubsequences: false).forEach(add)
         return found
     }
 
-    /// This Mac's search path. A file the sandbox does not let Knot read adds nothing.
-    static func live() -> [String] {
+    /// This Mac's search path. Regular files only in `paths.d` (matching `path_helper`, ignoring
+    /// symbolic links and directories without calling timestamp APIs).
+    static func live(
+        etcPathsPath: String = "/etc/paths",
+        pathsDDirectory: String = "/etc/paths.d",
+        processPATH: String? = ProcessInfo.processInfo.environment["PATH"]
+    ) -> [String] {
         let manager = FileManager.default
         var files: [(name: String, contents: String)] = []
-        for name in (try? manager.contentsOfDirectory(atPath: "/etc/paths.d")) ?? [] {
-            let path = "/etc/paths.d/\(name)"
-            var isFolder: ObjCBool = false
-            guard manager.fileExists(atPath: path, isDirectory: &isFolder), !isFolder.boolValue,
-                let contents = try? String(contentsOfFile: path, encoding: .utf8)
+        for name in (try? manager.contentsOfDirectory(atPath: pathsDDirectory)) ?? [] {
+            let url = URL(fileURLWithPath: pathsDDirectory, isDirectory: true).appending(
+                path: name, directoryHint: .notDirectory)
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                values.isRegularFile == true, values.isSymbolicLink != true,
+                let contents = try? String(contentsOf: url, encoding: .utf8)
             else { continue }
             files.append((name, contents))
         }
         return ordered(
-            etcPaths: try? String(contentsOfFile: "/etc/paths", encoding: .utf8), pathsD: files,
-            processPATH: ProcessInfo.processInfo.environment["PATH"])
+            etcPaths: try? String(contentsOfFile: etcPathsPath, encoding: .utf8), pathsD: files,
+            processPATH: processPATH)
     }
 
     /// Whether a shell would run the file at `path`: an executable that is not a folder.
@@ -384,36 +530,47 @@ enum CommandLineSearchPath {
     }
 
     private static func normalized(_ path: String) -> String {
-        URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL.path
     }
 }
 
 /// The folder the picker opens at.
 enum CommandLineSuggestedFolder {
     /// `/opt/homebrew/bin` when it is a folder the person owns, then `/usr/local/bin` on the
-    /// same terms, then `<home>/.local/bin` when it is a folder, else `<home>`.
+    /// same terms, then `<home>/.local/bin` when it is a folder, else `<home>` (or nil if the
+    /// user database gave no real home, never suggesting the sandbox container).
     static func suggested(
-        home: String, isOwnedFolder: (String) -> Bool = isOwnedFolder, isFolder: (String) -> Bool = isFolder
-    ) -> URL {
+        home: String?, isOwnedFolder: (String) -> Bool = isOwnedFolder, isFolder: (String) -> Bool = isFolder
+    ) -> URL? {
         for candidate in ["/opt/homebrew/bin", "/usr/local/bin"] where isOwnedFolder(candidate) {
             return URL(fileURLWithPath: candidate, isDirectory: true)
         }
+        guard let home, !home.isEmpty else { return nil }
         let local = URL(fileURLWithPath: home, isDirectory: true).appending(
             path: ".local/bin", directoryHint: .isDirectory)
         return isFolder(local.path) ? local : URL(fileURLWithPath: home, isDirectory: true)
     }
 
     /// The person's real home folder from the user database, never the sandbox container's.
-    static func realHome() -> String {
+    static func realHome() -> String? {
         if let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir {
-            return String(cString: directory)
+            let path = String(cString: directory)
+            return path.isEmpty ? nil : path
         }
-        return NSHomeDirectory()
+        return nil
     }
 
+    /// True when `path` is a real directory (not a symlink) owned by the current user, checked
+    /// without any file-timestamp API so pre-picker probes never rely on timestamp reasons.
     static func isOwnedFolder(_ path: String) -> Bool {
-        var info = Darwin.stat()
-        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
+        let url = URL(fileURLWithPath: path, isDirectory: false)
+        guard
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSecurityKey]),
+            values.isDirectory == true, values.isSymbolicLink != true,
+            let security = values.fileSecurity
+        else { return false }
+        var owner = uid_t.max
+        return CFFileSecurityGetOwner(security, &owner) && owner == getuid()
     }
 
     static func isFolder(_ path: String) -> Bool {
@@ -422,9 +579,21 @@ enum CommandLineSuggestedFolder {
     }
 }
 
+/// An accepted folder picker selection with an explicit owner for its incoming sandbox scope.
+@MainActor
+struct CommandLinePickedFolder {
+    let url: URL
+    let release: @MainActor () -> Void
+
+    init(url: URL, release: @escaping @MainActor () -> Void = {}) {
+        self.url = url
+        self.release = release
+    }
+}
+
 /// How the folder picker is set up.
 struct CommandLinePickerOptions: Equatable {
-    var directoryURL: URL
+    var directoryURL: URL?
     var message: String
     let prompt = "Install"
     let canChooseDirectories = true
@@ -433,7 +602,7 @@ struct CommandLinePickerOptions: Equatable {
     let canCreateDirectories = true
     let showsHiddenFiles = true
 
-    init(command: String, directoryURL: URL) {
+    init(command: String, directoryURL: URL?) {
         self.directoryURL = directoryURL
         message = "Choose a folder on your PATH that you can write to. Knot puts the \(command) command there."
     }
@@ -450,12 +619,16 @@ struct CommandLinePickerOptions: Equatable {
         panel.directoryURL = directoryURL
     }
 
-    /// Asks with the system's folder picker. Nil when the person cancels.
+    /// Asks with the system's folder picker. Nil when the person cancels. The returned value owns
+    /// the incoming sandbox grant and releases it when `release()` is called.
     @MainActor
-    static func runPanel(_ options: CommandLinePickerOptions) -> URL? {
+    static func runPanel(_ options: CommandLinePickerOptions) -> CommandLinePickedFolder? {
         let panel = NSOpenPanel()
         options.apply(to: panel)
-        return panel.runModal() == .OK ? panel.url : nil
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return CommandLinePickedFolder(url: url) {
+            url.stopAccessingSecurityScopedResource()
+        }
     }
 }
 
@@ -548,13 +721,16 @@ final class CommandLineInstallModel {
     @ObservationIgnored private let store: any CommandLineBookmarkStore
     @ObservationIgnored private let access: any CommandLineFolderAccess
     @ObservationIgnored private let searchPath: () -> [String]
-    @ObservationIgnored private let suggestedFolder: () -> URL
+    @ObservationIgnored private let suggestedFolder: () -> URL?
+    @ObservationIgnored private var isChoosing = false
+    @ObservationIgnored private var applyingAccess = false
+    @ObservationIgnored private var desiredAccess: Bool?
 
     init(
         tool: CommandLineTool, toolPath: String?, store: any CommandLineBookmarkStore,
         access: any CommandLineFolderAccess = SecurityScopedFolderAccess(), promptsOnTurnOn: Bool,
-        searchPath: @escaping () -> [String] = CommandLineSearchPath.live,
-        suggestedFolder: @escaping () -> URL = {
+        searchPath: @escaping () -> [String] = { CommandLineSearchPath.live() },
+        suggestedFolder: @escaping () -> URL? = {
             CommandLineSuggestedFolder.suggested(home: CommandLineSuggestedFolder.realHome())
         }
     ) {
@@ -578,13 +754,14 @@ final class CommandLineInstallModel {
             folder = nil
             return
         }
-        guard let bookmark = store.bookmark, let resolved = try? access.resolve(bookmark) else {
+        guard let bookmark = store.bookmark, let resolved = try? access.resolve(bookmark),
+            access.startAccessing(resolved.folder)
+        else {
             status = .notInstalled
             folder = nil
             return
         }
-        let started = access.startAccessing(resolved.folder)
-        defer { if started { access.stopAccessing(resolved.folder) } }
+        defer { access.stopAccessing(resolved.folder) }
         if resolved.isStale, let fresh = try? access.bookmark(for: resolved.folder) { store.bookmark = fresh }
         folder = resolved.folder
         status = Self.status(in: resolved.folder, tool: tool, toolPath: toolPath, searchPath: searchPath)
@@ -606,22 +783,45 @@ final class CommandLineInstallModel {
         }
     }
 
-    /// Installs into `folder`. The saved bookmark changes only when the install succeeds.
+    /// Installs into `folder`. When `incomingGrant` is supplied (from `NSOpenPanel`), it is
+    /// released before resolving and verifying the candidate bookmark so verification proves the
+    /// bookmark itself grants access. The saved bookmark changes only after verification succeeds.
     @discardableResult
-    func install(into chosen: URL) -> Bool {
+    func install(into chosen: URL, incomingGrant: (@MainActor () -> Void)? = nil) -> Bool {
+        var releasedIncoming = false
+        func releaseIncoming() {
+            guard !releasedIncoming else { return }
+            releasedIncoming = true
+            incomingGrant?()
+        }
+        defer { releaseIncoming() }
+
         guard let toolPath else {
             problem = CommandLineInstallProblem.noTool.message(command: tool.command)
             refresh()
             return false
         }
-        let started = access.startAccessing(chosen)
-        defer { if started { access.stopAccessing(chosen) } }
-        switch CommandLineInstaller.install(command: tool.command, toolPath: toolPath, in: chosen) {
+        let started = incomingGrant == nil ? access.startAccessing(chosen) : false
+        let installed: Result<URL, CommandLineInstallProblem>
+        let candidateBookmark: Data?
+        do {
+            defer {
+                if started { access.stopAccessing(chosen) }
+                releaseIncoming()
+            }
+            installed = CommandLineInstaller.install(command: tool.command, toolPath: toolPath, in: chosen)
+            if case .success = installed {
+                candidateBookmark = try? access.bookmark(for: chosen)
+            } else {
+                candidateBookmark = nil
+            }
+        }
+        switch installed {
         case .failure(let failure):
             problem = failure.message(command: tool.command)
         case .success:
-            if let bookmark = try? access.bookmark(for: chosen) {
-                store.bookmark = bookmark
+            if let candidateBookmark, verifyBookmark(candidateBookmark, toolPath: toolPath) {
+                store.bookmark = candidateBookmark
                 problem = nil
             } else {
                 problem = CommandLineInstallProblem.bookmarkFailed(folder: chosen.path).message(command: tool.command)
@@ -631,29 +831,65 @@ final class CommandLineInstallModel {
         return problem == nil
     }
 
+    private func verifyBookmark(_ bookmark: Data, toolPath: String) -> Bool {
+        guard let resolved = try? access.resolve(bookmark),
+            access.startAccessing(resolved.folder)
+        else { return false }
+        defer { access.stopAccessing(resolved.folder) }
+        guard case .installed = Self.status(in: resolved.folder, tool: tool, toolPath: toolPath, searchPath: searchPath)
+        else { return false }
+        return true
+    }
+
     /// The picker's setup: at the current folder, or at the suggested one.
     func pickerOptions() -> CommandLinePickerOptions {
         CommandLinePickerOptions(command: tool.command, directoryURL: folder ?? suggestedFolder())
     }
 
-    /// Asks for a folder and installs there. A cancel changes nothing and shows no problem.
-    func choose(pick: @MainActor (CommandLinePickerOptions) -> URL?) {
+    /// Asks for a folder and installs there. Re-entrant calls while a picker is active are ignored.
+    /// The returned folder's incoming sandbox grant is always released, on success or failure.
+    func choose(pick: @MainActor (CommandLinePickerOptions) -> CommandLinePickedFolder?) {
+        guard !isChoosing else { return }
         guard toolPath != nil else {
             refresh()
             return
         }
-        guard let chosen = pick(pickerOptions()) else {
+        isChoosing = true
+        defer { isChoosing = false }
+        guard let picked = pick(pickerOptions()) else {
             problem = nil
             return
         }
-        install(into: chosen)
+        install(into: picked.url, incomingGrant: picked.release)
     }
 
     /// Command-line access was just turned on: ask to install unless this build's command works.
-    func accessTurnedOn(pick: @MainActor (CommandLinePickerOptions) -> URL?) {
+    func accessTurnedOn(pick: @MainActor (CommandLinePickerOptions) -> CommandLinePickedFolder?) {
         refresh()
         guard promptsOnTurnOn, toolPath != nil, !isInstalled else { return }
         choose(pick: pick)
+    }
+
+    /// Serializes command-line access toggles so overlapping enables cannot prompt twice and a
+    /// prompt runs only when that save turned access from off to on without error.
+    func applyAccessChange(
+        _ enabled: Bool,
+        isEnabled: @MainActor () -> Bool,
+        save: @MainActor (Bool) async -> Bool,
+        pick: @MainActor (CommandLinePickerOptions) -> CommandLinePickedFolder?
+    ) async {
+        desiredAccess = enabled
+        guard !applyingAccess else { return }
+        applyingAccess = true
+        defer { applyingAccess = false }
+        while let target = desiredAccess {
+            desiredAccess = nil
+            let wasOn = isEnabled()
+            let saved = await save(target)
+            if desiredAccess == target { desiredAccess = nil }
+            guard target, !wasOn, saved, desiredAccess == nil else { continue }
+            accessTurnedOn(pick: pick)
+        }
     }
 
     /// The row's status line.
