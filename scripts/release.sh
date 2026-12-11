@@ -549,9 +549,11 @@ fi
 # Reads a file of the tree: of the commit named, or, for a rehearsal, of the worktree as it is.
 # A symbolic link is followed inside the tree. With png it prints, for each PNG file of a folder,
 # its path, its colour type and whether it holds a tRNS chunk, tab-separated. Any failure to read
-# exits non-zero. With mac-png, ImageIO reads every PNG and checks the App Store icon size.
+# exits non-zero. With mac-png, ImageIO reads every PNG and checks the App Store icon size. With
+# has, it prints yes when the tree holds a regular file at that path (resolving in-tree symlinks)
+# and no only on confirmed absence; directories, invalid symlinks and unreadable paths exit non-zero.
 read -r -d '' TREE_PY <<'PY' || true
-import os, posixpath, re, struct, subprocess, sys, tempfile
+import errno, os, posixpath, re, stat, struct, subprocess, sys, tempfile
 root, commit, command, path = sys.argv[1:5]
 
 def git(*args):
@@ -561,9 +563,104 @@ def entry(p):
     out = git("ls-tree", "-z", commit, "--", p).split(b"\0")[0]
     if not out:
         return None
-    meta, _ = out.split(b"\t", 1)
+    meta, name = out.split(b"\t", 1)
+    if name.decode("utf-8") != p:
+        return None
     mode, _, sha = meta.decode().split()
     return mode, sha
+
+def inspect_entry(parent, part):
+    nxt = posixpath.join(parent, part) if parent else part
+    if not commit:
+        parent_dir = os.path.join(root, parent) if parent else root
+        try:
+            names = os.listdir(parent_dir)
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.ENOTDIR):
+                return None
+            raise
+        if part not in names:
+            return None
+        full = os.path.join(parent_dir, part)
+        try:
+            st = os.lstat(full)
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.ENOTDIR):
+                return None
+            raise
+        if stat.S_ISLNK(st.st_mode):
+            return ("link", os.readlink(full))
+        if stat.S_ISDIR(st.st_mode):
+            return ("dir", None)
+        if stat.S_ISREG(st.st_mode):
+            return ("file", None)
+        return ("other", None)
+    found = entry(nxt)
+    if found is None:
+        return None
+    mode, sha = found
+    if mode == "120000":
+        return ("link", git("cat-file", "blob", sha).decode("utf-8"))
+    if mode == "040000":
+        return ("dir", None)
+    if mode in ("100644", "100755"):
+        return ("file", None)
+    return ("other", None)
+
+def resolve_path(p, links=None):
+    if links is None:
+        links = [0]
+    if p.startswith("/"):
+        sys.exit("absolute path %s" % p)
+    raw_parts = [part for part in p.split("/") if part]
+    requires_dir = p.endswith("/") or (bool(raw_parts) and raw_parts[-1] in (".", ".."))
+    parts = [part for part in raw_parts if part != "."]
+    if not parts:
+        return ("dir", "")
+    cur = ""
+    for idx, part in enumerate(parts):
+        is_last = idx == len(parts) - 1
+        if part == "..":
+            if not cur:
+                sys.exit("path escapes tree: %s" % p)
+            cur = posixpath.dirname(cur)
+            if cur == ".":
+                cur = ""
+            continue
+        nxt = posixpath.join(cur, part) if cur else part
+        info = inspect_entry(cur, part)
+        if info is None:
+            return None
+        kind, target = info
+        if kind == "link":
+            links[0] += 1
+            if links[0] > 32:
+                sys.exit("symlink loop at %s" % nxt)
+            if not target:
+                sys.exit("empty symlink at %s" % nxt)
+            if target.startswith("/"):
+                sys.exit("absolute symlink at %s" % nxt)
+            joined = posixpath.join(cur, target) if cur else target
+            resolved = resolve_path(joined, links)
+            if resolved is None:
+                sys.exit("dangling symlink at %s" % nxt)
+            rkind, rpath = resolved
+            if is_last:
+                if requires_dir and rkind != "dir":
+                    return None
+                return (rkind, rpath)
+            if rkind != "dir":
+                return None
+            cur = rpath
+        elif is_last:
+            if requires_dir and kind != "dir":
+                return None
+            return (kind, nxt)
+        elif kind == "dir":
+            cur = nxt
+        else:
+            return None
+    return ("dir", cur)
 
 def read(p, depth=0):
     if not commit:
@@ -593,6 +690,17 @@ if command == "cat":
     if data is None:
         sys.exit(1)
     sys.stdout.buffer.write(data)
+elif command == "has":
+    resolved = resolve_path(path)
+    if resolved is None:
+        print("no")
+    elif resolved[0] == "file":
+        if not commit:
+            with open(os.path.join(root, resolved[1]), "rb"):
+                pass
+        print("yes")
+    else:
+        sys.exit("%s is not a regular file (%s)" % (path, resolved[0]))
 elif command == "mac-png":
     large = path + "/icon_512x512@2x.png"
     paths = [p for p in listing(path) if p.endswith(".png")]
@@ -659,6 +767,19 @@ if [[ $PRODUCTS != ios ]]; then
     fi
     [[ $WANT_MAC_GROUP =~ ^[A-Za-z0-9.-]+$ ]] ||
         knot_fail "release-identifiers" "The Mac app group for $FAMILY cannot be resolved." "Read Apps/Config/Identifiers.xcconfig." "safe" "nothing"
+fi
+
+# Whether the candidate's Mac app installs the command itself (WP-33b): it then writes an executable
+# file into a folder the person picks, which needs com.apple.security.files.user-selected.executable
+# on Knot.app. Read from the tree of the commit named, or of the worktree for a rehearsal.
+MAC_CLI_INSTALLER_FILE="Apps/macOS/Sources/CommandLineInstaller.swift"
+MAC_CLI_INSTALLER=NO
+if [[ $PRODUCTS != ios ]]; then
+    case "$(tree has "$MAC_CLI_INSTALLER_FILE" 2>/dev/null)" in
+        yes) MAC_CLI_INSTALLER=YES ;;
+        no) ;;
+        *) knot_fail "release-tree" "Whether the tree at ${AT:0:12} holds $MAC_CLI_INSTALLER_FILE cannot be read." "Read the tree." "safe" "nothing" ;;
+    esac
 fi
 
 say "$MODE of $LEVEL for $PRODUCTS, build number $BUILD, at ${AT:0:12}$( [[ $MODE == rehearsal ]] && echo ", the worktree as it is"), $(knot_xcode_label) at $(knot_home_path "${DEVELOPER_DIR%/Contents/Developer}")"
@@ -1324,7 +1445,10 @@ MAC_UNRESTRICTED_SANDBOX = {
     "com.apple.security.app-sandbox",
     "com.apple.security.device.audio-input",
     "com.apple.security.files.user-selected.read-write",
+    "com.apple.security.files.user-selected.executable",
 }
+# Whether the candidate's tree holds the Mac app's command-line installer, which writes the shim.
+mac_cli_installer = a["mac_cli_installer"] == "YES"
 
 def signer_leaf(part):
     """The leaf certificate of a part's signature, as DER bytes, or None."""
@@ -1351,6 +1475,12 @@ def signed_entitlements(part):
     fail("signatures", rel(part), "its entitlements cannot be read from its signature, or are empty")
     return None
 
+def fmt_entitlement_value(value):
+    try:
+        return json.dumps(value)
+    except TypeError:
+        return repr(value)
+
 def check_mac_sandbox(part, entitlements):
     if entitlements.get("com.apple.security.app-sandbox") is not True:
         fail("signatures", rel(part), "no enabled app sandbox entitlement")
@@ -1359,6 +1489,13 @@ def check_mac_sandbox(part, entitlements):
             fail("signatures", rel(part), "no microphone sandbox entitlement, com.apple.security.device.audio-input")
         if entitlements.get("com.apple.security.files.user-selected.read-write") is not True:
             fail("signatures", rel(part), "no user-selected-files sandbox entitlement, com.apple.security.files.user-selected.read-write")
+        if mac_cli_installer and entitlements.get("com.apple.security.files.user-selected.executable") is not True:
+            fail("signatures", rel(part), "no user-selected-executables sandbox entitlement, com.apple.security.files.user-selected.executable, "
+                 "which the command-line installer of the tree needs")
+    else:
+        for key in sorted(MAC_UNRESTRICTED_SANDBOX - {"com.apple.security.app-sandbox"}):
+            if key in entitlements and entitlements[key] is not True:
+                fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, fmt_entitlement_value(entitlements[key])))
     if entitlements.get("com.apple.security.application-groups") != [group]:
         fail("signatures", rel(part), "its app group is not %s alone" % group)
     if any(key in entitlements for key in ("get-task-allow", "com.apple.security.get-task-allow")):
@@ -1424,7 +1561,7 @@ def check_signatures():
         for key, value in e.items():
             if mac and key in MAC_UNRESTRICTED_SANDBOX:
                 if value is not True:
-                    fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, json.dumps(value)))
+                    fail("signatures", rel(part), "it is signed with %s %s, not true" % (key, fmt_entitlement_value(value)))
                 elif key in permits and not allowed(value, permits[key]):
                     fail("signatures", rel(part), "it is signed with %s, which its provisioning profile does not allow" % key)
                 continue
@@ -1488,7 +1625,8 @@ def check_signatures():
     if len(teams) > 1:
         fail("signatures", rel(app), "its parts are signed for more than one team")
     if failures == before and mac:
-        ok("signatures", "verified %d code objects; the Mac app and CLI share the archive's team, sandbox and app group; the app's profile permits its certificate and entitlements" % len(signed))
+        ok("signatures", "verified %d code objects; the Mac app and CLI share the archive's team, sandbox and app group; the app's profile permits its certificate and entitlements%s" % (
+            len(signed), "; the app may write the command-line installer's executable, com.apple.security.files.user-selected.executable" if mac_cli_installer else ""))
     elif failures == before:
         ok("signatures", "every signature of its %d code objects verified; each part signed by the archive's team with a certificate its profile lists; each signed entitlement allowed by its part's profile; push and iCloud in production, %s and %s, no get-task-allow, profiles with no device list that allow no debugging" % (len(signed), group, container))
 
@@ -1509,7 +1647,8 @@ check_product() {
             container="$WANT_CONTAINER" flavour="$FLAVOUR" level="$LEVEL" build="$BUILD" version="$WANT_VERSION" \
             xcode="$PINNED_BUILD" reasons="$REASONS" nm="$NM" assetutil=/usr/bin/assetutil codesign=/usr/bin/codesign signed_archive="$APP" \
             security=/usr/bin/security checks="$checks" product="$product" tool="$(setting "KNOT_TOOL_FILE_$FAMILY")" \
-            milestone_bundle="$MILESTONE_BUNDLE" sync_available="$sync_available" otool="${OTOOL:-}" lipo="${LIPO:-}" 2>&1
+            milestone_bundle="$MILESTONE_BUNDLE" sync_available="$sync_available" otool="${OTOOL:-}" lipo="${LIPO:-}" \
+            mac_cli_installer="$MAC_CLI_INSTALLER" 2>&1
         echo "checks ended $?"
     )
     [[ $ended == 0 ]] || status=1
