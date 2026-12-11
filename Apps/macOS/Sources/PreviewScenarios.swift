@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
     import KnotCore
+    import SwiftUI
 
     extension Shell {
         // The optional operand belongs to the existing debug-only launch argument.
@@ -14,6 +15,8 @@
 
         var debugDropTarget: Bool { previewScenario == "drag" }
         var debugFocusProbe: Bool { previewScenario == "capture-focus" }
+        /// Opens Settings with command-line access on, for a UI test that reads its row.
+        var debugOpensCommandLineSettings: Bool { previewScenario == "command-line-settings" }
 
         func runPreviewScenario() async {
             guard composition.live == nil, !ranPreviewScenario else { return }
@@ -33,6 +36,9 @@
                 {
                     previewAction = "Capture finished"
                 }
+            } else if scenario == "command-line-settings" {
+                await settingsModel.load()
+                await settingsModel.setCommandLineAccess(true)
             } else if scenario == "late-capture" {
                 let past = now.addingTimeInterval(-3600)
                 _ = try? await seedLine(
@@ -106,6 +112,19 @@
                         source: .device(device ?? composition.context.thisDevice), surface: .macWindow),
                     launchID: environment.ids.make(), placement: placement, arrival: arrival,
                     startedAt: date, endedAt: date, body: .text(text)))
+        }
+    }
+
+    /// Opens the Settings scene at launch in the `command-line-settings` scenario, through the
+    /// scene's own action: no event is synthesized.
+    struct PreviewSettingsOpener: ViewModifier {
+        @Environment(\.openSettings) private var openSettings
+        let opens: Bool
+
+        func body(content: Content) -> some View {
+            content.task {
+                if opens { openSettings() }
+            }
         }
     }
 #endif

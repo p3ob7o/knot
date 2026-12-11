@@ -87,6 +87,7 @@ targets:
       - UnitTests
       - Sources/GateWindowAccessibility.swift
       - Sources/CarbonHotkeys.swift
+      - Sources/CommandLineInstaller.swift
       - Sources/HotkeyGesture.swift
       - Sources/MacCaptureCoordinator.swift
       - Sources/MainWindowLifecycle.swift

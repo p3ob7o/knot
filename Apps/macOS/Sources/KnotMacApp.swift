@@ -28,6 +28,9 @@ struct KnotMacApp: App {
         Window(MainWindowOpener.title, id: MainWindowOpener.sceneID) {
             MainWindow(shell: delegate.shell)
                 .frame(minWidth: 420, minHeight: 320)
+                #if DEBUG
+                    .modifier(PreviewSettingsOpener(opens: delegate.shell.debugOpensCommandLineSettings))
+                #endif
                 .onAppear {
                     NSApp.setActivationPolicy(.regular)
                     delegate.shell.mainWindowWillShow()
