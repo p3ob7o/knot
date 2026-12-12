@@ -309,6 +309,87 @@ import Testing
             #expect(await FocusProbe.eventually { MacCaptureFocusRequest.captureHasFocus(in: window) })
             #expect(!FocusProbe.hasFocus(searchField, in: window))
         }
+
+        @Test
+        func staleAccessibilityFrameOverTitleNeverStealsFocusFromCaptureField() async throws {
+            let window = TestKeyWindow(
+                contentRect: NSRect(x: 100, y: 100, width: 480, height: 320),
+                styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 320))
+            window.contentView = container
+            defer {
+                window.contentView = nil
+                window.close()
+            }
+
+            let titleField = NSTextField(frame: NSRect(x: 20, y: 220, width: 320, height: 24))
+            titleField.isEditable = true
+            titleField.placeholderString = "Title"
+            titleField.setAccessibilityLabel("Title")
+
+            // A stale accessibility element overlapping Title's exact rect, as happens during a
+            // .capture -> .note switch before segments push Capture field down.
+            let staleAX = NSView(frame: titleField.frame)
+            staleAX.setAccessibilityElement(true)
+            staleAX.setAccessibilityLabel("Capture field")
+
+            let captureField = NSTextField(frame: NSRect(x: 20, y: 80, width: 320, height: 24))
+            captureField.isEditable = true
+            captureField.placeholderString = "Type a thought"
+            captureField.setAccessibilityLabel("Capture field")
+
+            // 1. With only Title and the stale AX proxy present, FocusRequestView refuses Title
+            // and keeps wantsFocus pending; captureHasFocus rejects Title even if focused.
+            container.addSubview(staleAX)
+            container.addSubview(titleField)
+            let requester = MacCaptureFocusRequest.FocusRequestView(
+                fieldReady: true, allowed: true, request: 0, focusOnAppear: true, requireKeyWindow: false)
+            requester.frame = container.bounds
+            var focusedCount = 0
+            requester.onFocused = { focusedCount += 1 }
+            container.addSubview(requester)
+
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(!FocusProbe.hasFocus(titleField, in: window))
+            #expect(requester.wantsFocus)
+            #expect(focusedCount == 0)
+
+            try #require(window.makeFirstResponder(titleField))
+            try #require(FocusProbe.hasFocus(titleField, in: window))
+            #expect(!MacCaptureFocusRequest.captureHasFocus(in: window))
+
+            // 2. Once Capture field mounts elsewhere in the same column, direct identity wins over
+            // the stale AX rect and moves focus from Title to Capture field.
+            container.addSubview(captureField)
+            requester.update(fieldReady: true, allowed: true, request: 1, requireKeyWindow: false)
+            #expect(await FocusProbe.eventually { FocusProbe.hasFocus(captureField, in: window) })
+            #expect(!FocusProbe.hasFocus(titleField, in: window))
+            #expect(MacCaptureFocusRequest.captureHasFocus(in: window))
+            #expect(focusedCount == 1)
+        }
+
+        @Test
+        func isNonCaptureInputDistinguishesNamedEditorsFromCaptureAndUnlabeledInputs() {
+            let title = NSTextField()
+            title.setAccessibilityLabel("Title")
+            #expect(MacCaptureFocusRequest.isNonCaptureInput(title))
+
+            let segment = NSTextField()
+            segment.placeholderString = "Text"
+            #expect(MacCaptureFocusRequest.isNonCaptureInput(segment))
+
+            let byLabel = NSTextField()
+            byLabel.setAccessibilityLabel("Capture field")
+            #expect(!MacCaptureFocusRequest.isNonCaptureInput(byLabel))
+
+            let byPlaceholder = NSTextField()
+            byPlaceholder.placeholderString = "Type a thought"
+            #expect(!MacCaptureFocusRequest.isNonCaptureInput(byPlaceholder))
+
+            let unlabeled = NSTextField()
+            #expect(!MacCaptureFocusRequest.isNonCaptureInput(unlabeled))
+        }
     }
 
     @MainActor
