@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
     import KnotCore
+    import SwiftUI
 
     extension Shell {
         // The optional operand belongs to the existing debug-only launch argument.
@@ -14,6 +15,8 @@
 
         var debugDropTarget: Bool { previewScenario == "drag" }
         var debugFocusProbe: Bool { previewScenario == "capture-focus" }
+        /// Opens Settings with command-line access on, for a UI test that reads its row.
+        var debugOpensCommandLineSettings: Bool { previewScenario == "command-line-settings" }
 
         func runPreviewScenario() async {
             guard composition.live == nil, !ranPreviewScenario else { return }
@@ -106,6 +109,28 @@
                         source: .device(device ?? composition.context.thisDevice), surface: .macWindow),
                     launchID: environment.ids.make(), placement: placement, arrival: arrival,
                     startedAt: date, endedAt: date, body: .text(text)))
+        }
+    }
+
+    /// In-memory settings store for the `command-line-settings` UI test preview scenario so the
+    /// Settings row loads with command-line access enabled without touching live defaults.
+    actor PreviewCommandLineSettingsStore: SettingsStore {
+        private var current: KnotCore.Settings
+
+        init() {
+            var initial = KnotCore.Settings()
+            initial.commandLineAccess = true
+            self.current = initial
+        }
+
+        func load() async throws(KnotError) -> KnotCore.Settings { current }
+
+        func save(_ settings: KnotCore.Settings) async throws(KnotError) {
+            current = settings
+        }
+
+        nonisolated func changes() -> AsyncStream<KnotCore.Settings> {
+            AsyncStream { $0.finish() }
         }
     }
 #endif

@@ -11,11 +11,39 @@ struct MacSettings: View {
     let shell: Shell
     @State private var destination: SettingsRow?
     @State private var permission = MacMicrophone.status
+    @State private var installer: CommandLineInstallModel
+
+    init(shell: Shell) {
+        self.shell = shell
+        _installer = State(initialValue: Self.makeInstaller(for: shell))
+    }
 
     private var model: SettingsViewModel { shell.settingsModel }
 
+    /// The command-line installer of this build. `.preview` and test launches keep its bookmark
+    /// in memory and never ask with the folder picker on their own.
+    static func makeInstaller(for shell: Shell) -> CommandLineInstallModel {
+        let tool = CommandLineTool(flavour: LiveConfiguration.currentFlavour())
+        let allowsLiveInstall = !shell.isTestLaunch && shell.composition.live != nil
+        let saved: (any CommandLineBookmarkStore)? =
+            allowsLiveInstall
+            ? shell.composition.live.flatMap {
+                DefaultsCommandLineBookmarkStore(suiteName: $0.configuration.settingsSuite)
+            }
+            : nil
+        return CommandLineInstallModel(
+            tool: tool, toolPath: Bundle.main.url(forAuxiliaryExecutable: tool.file)?.path,
+            store: saved ?? MemoryCommandLineBookmarkStore(), promptsOnTurnOn: allowsLiveInstall)
+    }
+
     static func makeModel(for shell: Shell) -> SettingsViewModel {
         var environment = shell.environment
+        #if DEBUG
+            if shell.debugOpensCommandLineSettings {
+                environment.settings = PreviewCommandLineSettingsStore()
+                environment.gates = MilestoneGates(level: nil)
+            }
+        #endif
         if !shell.isTestLaunch {
             environment.settings = MacDeviceSettings(settings: environment.settings, gates: environment.gates)
         }
@@ -50,9 +78,7 @@ struct MacSettings: View {
                         Text("Settings can’t be read right now.")
                     }
                     if let note = model.cleanupNote { Text(note) }
-                    if commandLineAvailable {
-                        if model.settings.commandLineAccess { CommandLineInstructions() }
-                    } else {
+                    if !commandLineAvailable {
                         Text("Command-line access is unavailable in this build.")
                     }
                 }
@@ -74,6 +100,7 @@ struct MacSettings: View {
         .frame(width: 540, height: 640)
         .task { await model.load() }
         .task { await model.observeSync() }
+        .task { installer.refresh() }
         .background {
             SettingsWindowReader { window in
                 shell.settingsWindowOpen = window != nil
@@ -92,6 +119,7 @@ struct MacSettings: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             permission = MacMicrophone.status
+            installer.refresh()
             Task { await model.load() }
         }
         .sheet(item: $destination, onDismiss: reload) { row in
@@ -110,7 +138,12 @@ struct MacSettings: View {
         }
     }
 
-    private var commandLineAvailable: Bool { shell.environment.gates.isOpen(.commandLine) }
+    private var commandLineAvailable: Bool {
+        #if DEBUG
+            if shell.debugOpensCommandLineSettings { return true }
+        #endif
+        return shell.environment.gates.isOpen(.commandLine)
+    }
 
     private func isDestination(_ row: SettingsRow) -> Bool {
         row == .exportAll || row == .recentlyDeleted || row == .about
@@ -129,9 +162,13 @@ struct MacSettings: View {
         case .cleanup:
             Toggle(row.title, isOn: binding(model.settings.cleanupEnabled, model.setCleanupEnabled))
         case .englishVariant:
-            Picker(row.title, selection: binding(model.settings.englishVariant, model.setEnglishVariant)) {
-                ForEach(SettingsViewModel.englishVariants, id: \.self) { variant in
-                    Text(SettingsViewModel.label(of: variant)).tag(variant)
+            LabeledContent(row.title) {
+                EnglishVariantPopUp(
+                    label: row.title,
+                    variants: SettingsViewModel.englishVariants,
+                    selection: model.settings.englishVariant
+                ) { variant in
+                    Task { await model.setEnglishVariant(variant) }
                 }
             }
         case .sync:
@@ -146,7 +183,10 @@ struct MacSettings: View {
         case .launchAtLogin:
             Toggle(row.title, isOn: binding(model.settings.launchAtLogin, model.setLaunchAtLogin))
         case .commandLineAccess:
-            Toggle(row.title, isOn: binding(model.settings.commandLineAccess, model.setCommandLineAccess))
+            Toggle(row.title, isOn: binding(model.settings.commandLineAccess, setCommandLineAccess))
+            if model.settings.commandLineAccess {
+                CommandLineInstallRow(installer: installer)
+            }
         case .exportAll, .recentlyDeleted, .about:
             let count = row == .recentlyDeleted ? shell.recentlyDeleted.items.count : 0
             Button {
@@ -179,6 +219,53 @@ struct MacSettings: View {
     }
 
     private func reload() { Task { await model.load() } }
+
+    /// Turning access on asks to install the command, unless this build's command already works.
+    private func setCommandLineAccess(_ enabled: Bool) async {
+        await installer.applyAccessChange(
+            enabled,
+            isEnabled: { model.settings.commandLineAccess },
+            save: { target in
+                await model.setCommandLineAccess(target)
+                return model.saveProblem == nil && model.settings.commandLineAccess == target
+            },
+            pick: CommandLinePickerOptions.runPanel)
+    }
+}
+
+/// Where the command is installed, why a new shell may not run it, and the folder picker.
+/// It shows no shell command to paste.
+private struct CommandLineInstallRow: View {
+    let installer: CommandLineInstallModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(verbatim: installer.statusText)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                if let action = installer.actionTitle {
+                    Button(action) { installer.choose(pick: CommandLinePickerOptions.runPanel) }
+                }
+            }
+            if let note = installer.noteText {
+                Label {
+                    Text(verbatim: note)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle")
+                }
+                .font(.callout)
+            }
+            if let problem = installer.problem {
+                Text(verbatim: problem)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.command-line")
+    }
 }
 
 enum MacMicrophone {
@@ -246,62 +333,6 @@ private final class MacDeviceSettings: SettingsStore {
             }
         } catch {
             throw .unexpected
-        }
-    }
-}
-
-private struct CommandLineInstructions: View {
-    private var tool: URL? {
-        let name = LiveConfiguration.currentFlavour() == .milestone ? "knot-cli" : "knot-dev"
-        return Bundle.main.url(forAuxiliaryExecutable: name)
-    }
-
-    var body: some View {
-        if let tool {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Paste this into zsh or Bash to install the command and add it to your PATH.")
-                commandLine(shim(tool.path), label: "Copy shell command")
-                Text("Run this from your project folder to register Knot with Claude Code.")
-                commandLine(
-                    "claude mcp add --scope local --transport stdio \(command) -- \(quoted(tool.path)) mcp",
-                    label: "Copy MCP command")
-                Text("For other unsandboxed MCP clients, use this executable and the argument `mcp`.")
-                commandLine(tool.path, label: "Copy executable path")
-            }
-            .font(.callout)
-        }
-    }
-
-    private var command: String { LiveConfiguration.currentFlavour() == .milestone ? "knot" : "knot-dev" }
-
-    private func shim(_ path: String) -> String {
-        return "mkdir -p \"$HOME/.local/bin\" && printf '%s\\n' '#!/bin/sh' "
-            + quoted("exec \(quoted(path)) \"$@\"")
-            + " > \"$HOME/.local/bin/\(command)\" && chmod +x \"$HOME/.local/bin/\(command)\""
-            + " && { if [ -n \"${ZSH_VERSION:-}\" ]; then knot_profile=\"${ZDOTDIR:-$HOME}/.zshrc\"; "
-            + "elif [ -f \"$HOME/.bash_profile\" ] && [ -r \"$HOME/.bash_profile\" ]; then knot_profile=\"$HOME/.bash_profile\"; "
-            + "elif [ -f \"$HOME/.bash_login\" ] && [ -r \"$HOME/.bash_login\" ]; then knot_profile=\"$HOME/.bash_login\"; "
-            + "elif [ -f \"$HOME/.profile\" ] && [ -r \"$HOME/.profile\" ]; then knot_profile=\"$HOME/.profile\"; "
-            + "else knot_profile=\"$HOME/.bash_profile\"; fi; "
-            + "knot_path_line='export PATH=\"$HOME/.local/bin:$PATH\"'; "
-            + "{ grep -qxF \"$knot_path_line\" \"$knot_profile\" 2>/dev/null || printf '\\n%s\\n' \"$knot_path_line\" >> \"$knot_profile\"; }; }"
-            + " && export PATH=\"$HOME/.local/bin:$PATH\""
-    }
-
-    private func quoted(_ text: String) -> String {
-        "'" + text.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
-
-    private func commandLine(_ line: String, label: String) -> some View {
-        HStack(alignment: .top) {
-            Text(verbatim: line).font(.caption.monospaced()).textSelection(.enabled)
-            Spacer()
-            Button(label, systemImage: "document.on.document") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(line, forType: .string)
-            }
-            .labelStyle(.iconOnly)
-            .help(label)
         }
     }
 }
@@ -393,6 +424,67 @@ private struct HotkeyEventReader: NSViewRepresentable {
                     return nil
                 }
             }
+        }
+    }
+}
+
+/// Native AppKit pop-up button for the English variant setting. Its `NSPopUpButtonCell` exposes
+/// both `AXShowMenu` and `AXPress` so macOS accessibility actions and audits succeed.
+private struct EnglishVariantPopUp: NSViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
+    let label: String
+    let variants: [EnglishVariant]
+    let selection: EnglishVariant
+    let onSelect: (EnglishVariant) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onSelect: onSelect) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.changed(_:))
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .vertical)
+        updateNSView(button, context: context)
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        let choices = variants.contains(selection) ? variants : variants + [selection]
+        let titles = choices.map { SettingsViewModel.label(of: $0) }
+        let existingVariants = button.itemArray.compactMap { $0.representedObject as? EnglishVariant }
+        if existingVariants != choices || button.itemTitles != titles {
+            // Add NSMenuItems directly so distinct variants sharing a display label (such as
+            // en_AU and en_Latn_AU) are never deduplicated by NSPopUpButton.addItems(withTitles:).
+            let menu = NSMenu()
+            for (variant, title) in zip(choices, titles) {
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.representedObject = variant
+                menu.addItem(item)
+            }
+            button.menu = menu
+        }
+        if let item = button.itemArray.first(where: { ($0.representedObject as? EnglishVariant) == selection }),
+            button.selectedItem !== item
+        {
+            button.select(item)
+        }
+        button.isEnabled = isEnabled
+        button.setAccessibilityLabel(label)
+        context.coordinator.onSelect = onSelect
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onSelect: (EnglishVariant) -> Void
+
+        init(onSelect: @escaping (EnglishVariant) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @objc func changed(_ sender: NSPopUpButton) {
+            guard let variant = sender.selectedItem?.representedObject as? EnglishVariant else { return }
+            onSelect(variant)
         }
     }
 }

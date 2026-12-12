@@ -40,7 +40,7 @@ struct KnotMacApp: App {
         }
         .defaultSize(width: 960, height: 640)
         .restorationBehavior(.disabled)
-        .defaultLaunchBehavior(delegate.shell.isTestLaunch ? .presented : .suppressed)
+        .defaultLaunchBehavior(delegate.shell.presentsMainWindowAtLaunch ? .presented : .suppressed)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("New note") {

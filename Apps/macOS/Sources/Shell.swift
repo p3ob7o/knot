@@ -329,6 +329,16 @@ final class Shell {
         mainWindowLifecycle.windowClosed()
     }
 
+    /// Whether the main window should open automatically at launch. Normal launches stay in the
+    /// menu bar; test launches open the main window unless a debug scenario opens Settings alone.
+    var presentsMainWindowAtLaunch: Bool {
+        #if DEBUG
+            isTestLaunch && !debugOpensCommandLineSettings
+        #else
+            isTestLaunch
+        #endif
+    }
+
     func mainWindowWillShow() {
         mainWindowLifecycle.windowWillShow()
     }
@@ -451,12 +461,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shell.surfaces.attach { [weak self] in self?.navigate($0) }
         shell.panel.openSettings = { [weak self] in self?.showSettings() }
         shell.start()
-        if shell.isTestLaunch {
+        if shell.presentsMainWindowAtLaunch {
             Task { @MainActor in
                 await Task.yield()
                 MainWindowOpener.openIfNone()
             }
         }
+        #if DEBUG
+            if shell.debugOpensCommandLineSettings {
+                Task { @MainActor in
+                    await Task.yield()
+                    openSettings?()
+                }
+            }
+        #endif
     }
 
     func showMainWindow() {
