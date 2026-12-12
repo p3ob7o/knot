@@ -66,11 +66,14 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
         else { return false }
         if isCaptureInput(responder) { return true }
         if let editor = responder as? NSTextView, editor.isFieldEditor,
-            let delegate = editor.delegate as? NSView, isCaptureInput(delegate)
+            let delegate = editor.delegate as? NSView
         {
-            return true
+            if isCaptureInput(delegate) { return true }
+            if isNonCaptureInput(delegate) { return false }
         }
-        guard let field = captureElement(in: window.contentView) else { return false }
+        guard !isNonCaptureInput(responder),
+            let field = captureElement(in: window.contentView)
+        else { return false }
         return matches(responder, field.accessibilityFrame(), in: window)
     }
 
@@ -100,6 +103,18 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
 
     static func isCaptureInput(_ view: NSView) -> Bool {
         isCaptureField(view) || isCapturePlaceholder(view)
+    }
+
+    /// True when `view` identifies itself as another editor (such as Title or a segment field),
+    /// so stale accessibility geometry during a layout change can never match it as the capture field.
+    static func isNonCaptureInput(_ view: NSView) -> Bool {
+        if isCaptureInput(view) { return false }
+        if let label = view.accessibilityLabel(), !label.isEmpty { return true }
+        if let field = view as? NSTextField {
+            if let placeholder = field.placeholderString, !placeholder.isEmpty { return true }
+            if let placeholder = field.placeholderAttributedString?.string, !placeholder.isEmpty { return true }
+        }
+        return false
     }
 
     private static func isCaptureField(_ element: Any?) -> Bool {
@@ -313,18 +328,25 @@ struct MacCaptureFocusRequest: NSViewRepresentable {
                 let frame = place.convert(place.bounds, to: nil)
                 return anchor.contains(NSPoint(x: frame.midX, y: frame.midY))
             }
+            // Prefer direct capture-field identity over accessibility geometry so a stale frame
+            // during a note switch or layout pass can never steal focus into Title or a segment.
+            if let direct =
+                inputs
+                .filter({ MacCaptureFocusRequest.isCaptureInput($0) })
+                .min(by: { $0.convert($0.bounds, to: nil).midY < $1.convert($1.bounds, to: nil).midY })
+            {
+                return direct
+            }
             if let element = MacCaptureFocusRequest.captureElement(in: content) {
                 let frame = element.accessibilityFrame()
-                if let field = inputs.first(where: { MacCaptureFocusRequest.matches($0, frame, in: window) }) {
+                if let field = inputs.first(where: {
+                    !MacCaptureFocusRequest.isNonCaptureInput($0)
+                        && MacCaptureFocusRequest.matches($0, frame, in: window)
+                }) {
                     return field
                 }
             }
-            // Identify the capture field explicitly; leave focus pending rather than picking a
-            // title or segment editor if the capture field has not mounted yet.
-            return
-                inputs
-                .filter { MacCaptureFocusRequest.isCaptureInput($0) }
-                .min { $0.convert($0.bounds, to: nil).midY < $1.convert($1.bounds, to: nil).midY }
+            return nil
         }
     }
 }
